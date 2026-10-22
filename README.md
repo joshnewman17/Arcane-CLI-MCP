@@ -1,0 +1,410 @@
+# arcane-cli-mcp
+
+A small, self-hosted **remote MCP server** that lets Claude manage a Docker homelab through
+[Arcane](https://getarcane.app). It wraps the official `arcane-cli` (pinned and baked into the
+image) instead of calling the REST API endpoint by endpoint. It exposes four generic tools, and the
+safe operational workflows live in [skills](#skills).
+
+```
+Claude (claude.ai connector / Claude Code)
+   │  MCP over Streamable HTTP (or stdio)
+   ▼
+arcane-cli-mcp container ── Python MCP server ── policy table ── subprocess (argv list, no shell)
+   │                                                         └─ arcane-cli v2.17.0
+   │  HTTP(S) + X-Api-Key
+   ▼
+Arcane instance (LAN)
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `arcane_run(args, env_id?, confirm=false, compact=true, allow_self=false, exclude_types?, filter_state?, filter_has_update?, filter_project?, name_contains?)` | Runs `arcane-cli <args> --env <id> --json` (`--env` only for environment-scoped commands). Policy-checked. Returns `{ok, exit_code, data, error, stderr_tail, command}`. With `compact=true`, list commands return one short summary per item ([`compact.py`](src/arcane_mcp/compact.py)), so 85 containers come to about 18K characters instead of 197K; `volumes sizes`, `jobs list` and `containers get` are reshaped too, and `activities list` folds repeats. The `filter_*` / `name_contains` parameters filter list items server-side; `exclude_types` drops noisy activity types. `--help` is answered like `arcane_help`. |
+| `arcane_help(command=[])` | `arcane-cli <command> --help`, so Claude can discover flags instead of guessing. Tokens must be subcommand words; unknown subcommands get a warning. |
+| `arcane_api_get(path, query?, fields?, compact=true)` | Read-only `GET /api/...` escape hatch for data the CLI doesn't expose. The spec lives at `/api/openapi.json`. `fields` keeps only the named (dotted) fields; `compact` reuses the list summaries for matching paths. |
+| `arcane_environments()` | `{id, name, status}` for each environment, so Claude can pick an `env_id`. Every tool accepts the environment's id or its name; an unknown one is rejected with the list of known environments (cached for 5 minutes). |
+| `arcane_project_compose(project, compose?, env_id?, confirm=false)` | Reads a project's compose file, or replaces it with the full new content. A write first returns `needs_confirmation` with a diff, and only runs with `confirm=true`. The project's `.env` is never read or written here, and nothing is redeployed. |
+
+### Safety model (enforced in code: [`policy.py`](src/arcane_mcp/policy.py))
+
+- **Confirmation only via `confirm=true`.** `--yes`, `-y`, `--force` (and `-f` where it means force),
+  `--json` and `--output` are stripped from `args`. The server appends `--json`, plus `--yes` only when
+  `confirm=true`.
+- **Blocked entirely, even with `confirm=true`:** `auth login/logout/refresh/password/api-keys/federated/oidc`,
+  `self-update *`, `system upgrade` (but `--check` / `--status` are allowed), `generate *`,
+  `admin users|roles|federated|oidc|api-keys`, `admin backups restore|recovery`, settings and
+  notification-settings writes, `config set|show|init|backup`, and commands that read or write the MCP
+  container's own filesystem (`images upload|export`, `* workspace download|put`,
+  `volumes backups download|upload`, `templates download`).
+- **Need `confirm=true`:** `projects destroy|down`, `system prune`, `system containers stop`,
+  `images prune|remove`, `volumes delete|prune`, `volumes backups restore`, `containers delete|kill`,
+  `networks delete|prune`, `activities clear`, `podman secrets create|update`, and any other command
+  whose last word is `delete/remove/prune/destroy/clear/restore`. Without `confirm`, nothing runs and the
+  result is `{ok:false, needs_confirmation:true, command}`. If the CLI itself asks for confirmation
+  (`confirmation required: re-run with --yes`), the result is the same.
+- **Read-only mode** (`ARCANE_MCP_READONLY=true`): an explicit allowlist of `list/get/status/updates/
+  sizes/usage/history/summary/image/me/test/doctor/version/...` commands, plus `--help`.
+  Anything else is denied by default.
+- **Self-protection:** mutating commands aimed at the MCP server's own deployment (`SELF_PROJECT`,
+  `SELF_CONTAINERS`, or its own container id, in `SELF_ENV`) return `{ok:false, self_target:true}` and run
+  nothing, because restarting the server drops the call that asked for it. Covered: `containers
+  update|redeploy|restart|stop|kill|delete|pause|edit`, `projects redeploy|down|up|pull|restart|destroy|upgrade|
+  archive|build`, plus `system containers stop` and `updater run`. They only run with `confirm=true` **and**
+  `allow_self=true`.
+- **Rejected flags:** `--config`/`-c` (the server owns the CLI config), `--env` (use `env_id`), and
+  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, ...). Bundled short flags
+  (`-yf`) and control characters are rejected too.
+- **Compose edits** go through `arcane_project_compose` instead of `projects update -f`. The caller sends
+  content, and the server writes it to its own private temp file and uploads exactly that. A local-file flag
+  could upload anything in the container (e.g. the CLI config holding the API key), so those stay rejected.
+  The content must parse as compose YAML with `services`. Writes need `confirm=true` (after a diff) and are
+  blocked in read-only mode. Content containing `[REDACTED]` is refused, so a value hidden on read can't be
+  written back over the real one. Project `.env` files (secrets) are never returned or written: Arcane's
+  compose endpoint includes `envContent`, which the redactor withholds.
+- **Secrets:** the API key is written to a `0600` CLI config file on a tmpfs and passed with
+  `--config`. The CLI child process gets a minimal environment (no key, no MCP token). All tool
+  output and audit lines go through a redactor ([`audit.py`](src/arcane_mcp/audit.py)) that removes the key,
+  the MCP token, and credentials found by key name or by value, anywhere in the (recursively walked) JSON,
+  in env arrays, labels, `cmd`/`entrypoint` arrays and compose YAML:
+  - secret-named keys and `KEY=value` / `KEY: value` lines (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`,
+    `*_PASS`, `*_PWD`, `*_DSN`, ...), and label keys like traefik's `*.basicauth.users`;
+  - URL userinfo in any scheme (`postgresql://user:[REDACTED]@db`, `redis://:[REDACTED]@cache`, `mongodb+srv://...`);
+  - credential query parameters (`?token=`, `password=`, `key=`, `secret=`, `apikey=`, `access_token=`, `sig=`);
+  - `Authorization: Bearer|Basic ...` and `X-Api-Key:`;
+  - token shapes: GitHub `ghp_…`/`github_pat_…`, `sk-…`, AWS `AKIA…`, GitLab `glpat-…`, Slack `xox…`, JWTs,
+    PEM private keys, and htpasswd hashes (`$apr1$`, bcrypt, ...).
+
+  `${VAR}` placeholders are left alone, so compose files stay readable.
+- **Global cleanup:** every response drops `$schema` (it leaks Arcane's internal URL) and `grandTotalItems: 0`,
+  and timestamps are normalised to UTC `YYYY-MM-DDTHH:MM:SSZ`.
+
+Note that `--force` on `containers delete` / `volumes delete` also means "remove even if running or in use".
+Because it's always stripped, Claude has to stop a container before deleting it. That's deliberate.
+
+## How the CLI is authenticated
+
+The arcane-cli has **no documented environment variables** for the server URL or API key
+([config docs](https://getarcane.app/docs/reference/cli/config)). It reads a YAML file
+(`~/.config/arcanecli.yml` by default) with `server_url`, `api_key` and `default_environment`, and
+takes `--config <path>`. When an `api_key` is set, the CLI ignores saved sessions and sends it as
+`X-Api-Key`. At startup, arcane-cli-mcp writes `$ARCANE_MCP_STATE_DIR/arcanecli.yml` (default
+`/tmp/arcane-cli-mcp`, a tmpfs in the compose file) from `ARCANE_URL` / `ARCANE_API_KEY` and passes
+`--config` on every call.
+
+## Configuration
+
+| Var | Purpose | Default |
+|---|---|---|
+| `ARCANE_URL` | Arcane URL as seen from the container | **required** |
+| `ARCANE_API_KEY` | API key for a scoped, non-admin user | **required** (or `ARCANE_API_KEY_FILE`) |
+| `ARCANE_API_KEY_FILE` | Read the key from a file (Docker secret) | – |
+| `ARCANE_DEFAULT_ENV` | Default environment id | `0` |
+| `MCP_HOST` / `MCP_PORT` | Listen address | `0.0.0.0` / `8080` |
+| `MCP_PATH` | MCP endpoint path | `/mcp` |
+| `MCP_AUTH_TOKEN` | Required `Authorization: Bearer` token. Ignored in Cloudflare Access mode. A loud warning is logged if neither auth mode is configured. | – |
+| `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` | Cloudflare Access mode: every MCP request must carry a valid `Cf-Access-Jwt-Assertion` JWT for this team and application AUD tag (see [Connect Claude](#claudeai-custom-connector)). Set both or neither. | – |
+| `ARCANE_MCP_READONLY` | Only allow read-only commands | `false` |
+| `MAX_OUTPUT_CHARS` | Truncation limit for tool results | `40000` |
+| `DEFAULT_TIMEOUT_S` / `LONG_TIMEOUT_S` | Normal / streaming-op timeouts | `120` / `1800` |
+| `AUDIT_LOG_PATH` | JSONL audit log (empty disables the file; stdout always gets it) | `/data/audit.log` |
+| `ARCANE_VERIFY_TLS` | TLS verification for `arcane_api_get` | `true` |
+| `SELF_PROJECT` | The MCP server's own Arcane project, protected from restart/stop (empty disables) | `arcane-cli-mcp` |
+| `SELF_CONTAINERS` | Comma-separated container names also protected (e.g. the tunnel sidecar) | `arcane-cli-mcp,arcane-cli-mcp-tunnel` |
+| `SELF_ENV` | Environment the MCP server runs in | `ARCANE_DEFAULT_ENV` |
+| `ARCANE_CLI_PATH` / `ARCANE_MCP_STATE_DIR` | Set by the image; override for local dev | – |
+
+`/healthz` (unauthenticated) runs `arcane-cli doctor --json`, caches the result for 60s, and returns 200 or 503.
+
+## 1. Create a scoped Arcane user and API key
+
+Don't give Claude an admin key.
+
+1. In Arcane, open **Settings → Roles & Permissions** and create a role, e.g. `claude-operator`.
+   Grant it only what you want Claude to do: read access to environments, containers, projects,
+   images, volumes, networks, activities and vulnerabilities, plus write access to the operations you
+   want it to perform (container update/restart, project up/down/redeploy, image pull, GitOps sync,
+   prune...). Leave out user, role, settings, OIDC and backup permissions.
+   For a look-but-don't-touch setup, grant read-only permissions *and* set `ARCANE_MCP_READONLY=true`.
+2. Create a user (e.g. `claude`) and assign it that role (optionally only on specific environments).
+3. Sign in as that user, open **Settings → API Keys**, and create a key. Copy it now, because it's shown once.
+
+   Alternative: an admin can mint a permission-scoped key directly, with no extra user. Each grant
+   is `resource:action[:envId]`, and a key can't exceed its creator's permissions. Run this from your
+   own machine (it's deliberately blocked through MCP):
+
+   ```bash
+   arcane-cli admin api-keys create claude-mcp --description "arcane-cli-mcp" -p <resource:action> -p <resource:action:envId>
+   ```
+
+   Run `arcane-cli admin api-keys create --help` and `arcane-cli admin roles permissions` to see the available permission names.
+4. Check it: `ARCANE_URL=... ARCANE_API_KEY=... arcane-cli-mcp --transport stdio` and call `arcane_run`
+   with `["auth","me"]`, or just watch `/healthz` after starting the container.
+
+The Arcane role is the real security boundary. This server's policy layer is defence in depth on top of it.
+
+## 2. Run with Docker Compose
+
+```bash
+cp .env.example .env    # fill in ARCANE_URL, ARCANE_API_KEY, MCP_AUTH_TOKEN
+```
+
+```bash
+openssl rand -hex 32    # a good MCP_AUTH_TOKEN
+```
+
+```bash
+mkdir -p data && sudo chown 99:100 data   # the container runs as 99:100 (Unraid nobody:users)
+```
+
+```bash
+docker compose up -d --build
+```
+
+```bash
+curl -s localhost:8080/healthz
+```
+
+The compose file runs the container with a read-only root filesystem, a tmpfs `/tmp` (where the CLI
+config with the key lives), no capabilities, and `no-new-privileges`.
+
+## 3. Deploy on Unraid
+
+Either use the compose file with the Compose Manager plugin, or add a container by hand
+(**Docker → Add Container**):
+
+| Field | Value |
+|---|---|
+| Repository | `arcane-cli-mcp:latest` (build it on the server: `docker build -t arcane-cli-mcp:latest .` from a clone in `/mnt/user/appdata/arcane-cli-mcp-src`), or your registry image |
+| Network | `bridge` (or the custom network Arcane is on) |
+| Port | container `8080` → host `8080` (or any free port) |
+| Path | container `/data` → host `/mnt/user/appdata/arcane-cli-mcp` (audit log) |
+| Variables | `ARCANE_URL`, `ARCANE_API_KEY`, `MCP_AUTH_TOKEN`, optionally `ARCANE_DEFAULT_ENV`, `ARCANE_MCP_READONLY` |
+| Extra parameters | `--read-only --tmpfs /tmp:mode=1777,size=16m --cap-drop ALL --security-opt no-new-privileges:true` |
+
+The image runs as `99:100` (`nobody:users`), so appdata permissions work as usual. The Docker
+`HEALTHCHECK` shows up as healthy/unhealthy in the Unraid UI. If Arcane runs on the same Unraid
+box, `ARCANE_URL` is usually `http://<unraid-ip>:3552` (or the container name if both containers
+share a custom network).
+
+## 3b. Deploy as an Arcane project
+
+GitHub Actions ([`.github/workflows/image.yml`](.github/workflows/image.yml)) runs the tests and pushes
+`ghcr.io/joshnewman17/arcane-cli-mcp:latest` (amd64 + arm64) on every push to `main`. Arcane pulls that
+image, so nothing is built on the host.
+
+1. **Registry access:** under **Customization → Container Registries → ghcr.io**, the token must be a
+   **classic** PAT with **`read:packages`**. GHCR doesn't accept fine-grained tokens, and a token with
+   only `repo` passes Arcane's Test button but every private pull fails with `denied`.
+2. **Create the project** in the Arcane UI (**Projects → Create**), named `arcane-cli-mcp`. This is how
+   it runs on homelab: in the DMZ (`dmz`, VLAN 50) with static IPs and **no published ports**, reached
+   only through its own `cloudflared` sidecar, with Cloudflare Access in front. It's the same pattern as the
+   other MCP servers.
+
+   ```yaml
+   services:
+     arcane-cli-mcp:
+       image: ghcr.io/joshnewman17/arcane-cli-mcp:latest
+       container_name: arcane-cli-mcp
+       restart: unless-stopped
+       dns: [192.168.50.1]
+       environment:
+         ARCANE_URL: ${ARCANE_URL:?set ARCANE_URL in .env}
+         ARCANE_API_KEY: ${ARCANE_API_KEY:?set ARCANE_API_KEY in .env}
+         CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:?set CF_ACCESS_TEAM_DOMAIN in .env}
+         CF_ACCESS_AUD: ${CF_ACCESS_AUD:?set CF_ACCESS_AUD in .env}
+         AUDIT_LOG_PATH: /data/audit.log
+         TZ: ${TZ:-America/Chicago}
+       volumes:
+         - data:/data
+       tmpfs:
+         - /tmp:mode=1777,size=16m
+       read_only: true
+       security_opt:
+         - no-new-privileges:true
+       cap_drop:
+         - ALL
+       networks:
+         dmz:
+           ipv4_address: 192.168.50.10
+
+     cloudflared:
+       image: cloudflare/cloudflared:latest
+       container_name: arcane-cli-mcp-tunnel
+       restart: unless-stopped
+       command: tunnel run
+       environment:
+         TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+         TZ: ${TZ:-America/Chicago}
+       dns: [192.168.50.1]
+       depends_on: [arcane-cli-mcp]
+       networks:
+         dmz:
+           ipv4_address: 192.168.50.11
+
+   networks:
+     dmz:
+       external: true
+
+   volumes:
+     data:
+   ```
+
+   Its **.env** in Arcane (values are substituted into the compose file; a missing one fails the deploy with a clear message):
+
+   ```
+   # Arcane itself on VLAN 60 (OPNsense rule: DMZ 192.168.50.10 -> 192.0.2.10:3552)
+   ARCANE_URL=http://192.0.2.10:3552
+   ARCANE_API_KEY=<scoped Arcane API key>
+   CF_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com
+   CF_ACCESS_AUD=<Access application AUD tag>
+   TUNNEL_TOKEN=<tunnel connector token>
+   TZ=America/Chicago
+   ```
+
+   Each value goes only to the container that needs it, so the tunnel token never reaches the MCP server.
+   (`projects create -f` is blocked through arcane-cli-mcp because it reads a local file, so this step happens in the UI.)
+3. **OPNsense:** a pass rule on the DMZ interface: `192.168.50.10/32` → `192.0.2.10/32` TCP `3552`, placed
+   above any DMZ → private-network block rule.
+4. Start it, through arcane-cli-mcp or the UI: `projects up arcane-cli-mcp`. The container's healthcheck runs
+   `arcane-cli doctor` against Arcane.
+5. **Updates:** after CI publishes a new image, run `projects redeploy arcane-cli-mcp`, which pulls `:latest`
+   and recreates the container. Arcane's image-update checks also flag it, and auto-update can pick it up
+   if you've enabled it for the container.
+
+## 4. Connect Claude
+
+### claude.ai custom connector
+
+claude.ai connects from Anthropic's cloud, so the server must be reachable over **public HTTPS**,
+e.g. through a reverse proxy (SWAG/NPM/Caddy/Traefik) or a Cloudflare Tunnel pointing at
+`http://<unraid-ip>:8080`. Then **Settings → Connectors → Add custom connector** with URL
+`https://mcp.example.com/mcp`.
+
+Authentication has two modes:
+
+- **Cloudflare Access (recommended for claude.ai).** Put the hostname behind an Access self-hosted application
+  with **Managed OAuth** (`oauth_configuration.enabled`, plus Dynamic Client Registration allowing
+  `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`). Claude signs in
+  through Access, and Access forwards a signed JWT in `Cf-Access-Jwt-Assertion`. Set
+  `CF_ACCESS_TEAM_DOMAIN` (e.g. `myteam` or `myteam.cloudflareaccess.com`) and `CF_ACCESS_AUD` (the
+  application's AUD tag). The server then verifies every request's JWT signature (against
+  `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`), audience, issuer and expiry, which is what
+  [Cloudflare requires](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)
+  for MCP servers behind Managed OAuth. Requests that skip Access, e.g. from a neighbour on the same network,
+  get a 401. The caller's email is recorded as `user` in every audit entry.
+- **Bearer token.** For clients that can send a static header (Claude Code, MCP Inspector):
+  `Authorization: Bearer $MCP_AUTH_TOKEN`.
+
+Never expose this server to the internet without one of these. It can stop and delete your containers.
+
+### Claude Code (local)
+
+Over HTTP:
+
+```bash
+claude mcp add --transport http arcane https://mcp.example.com/mcp --header "Authorization: Bearer $MCP_AUTH_TOKEN"
+```
+
+Or over stdio from a checkout (needs `arcane-cli` on PATH):
+
+```bash
+claude mcp add arcane --env ARCANE_URL=http://192.168.1.10:3552 --env ARCANE_API_KEY=arc_... --env AUDIT_LOG_PATH=./audit.log -- uv run --directory /path/to/arcane-cli-mcp arcane-cli-mcp --transport stdio
+```
+
+In stdio mode, logs and audit lines go to stderr so stdout stays clean for the protocol.
+
+## Skills
+
+[`skills/`](skills/) holds Claude skills that encode safe workflows on top of the tools:
+
+| Skill | Use |
+|---|---|
+| [`arcane-safe-updates`](skills/arcane-safe-updates/SKILL.md) | Find image updates, update one container at a time, verify health + activities |
+| [`arcane-project-triage`](skills/arcane-project-triage/SKILL.md) | Diagnose a broken stack, propose a fix, redeploy only after confirmation |
+| [`arcane-vuln-review`](skills/arcane-vuln-review/SKILL.md) | Prioritise critical/high CVEs, recommend update/accept/ignore |
+| [`arcane-disk-cleanup`](skills/arcane-disk-cleanup/SKILL.md) | Measure volumes/images before pruning anything |
+| [`arcane-gitops`](skills/arcane-gitops/SKILL.md) | Inspect and trigger GitOps syncs, follow the activity to completion |
+| [`arcane-health-check`](skills/arcane-health-check/SKILL.md) | One read-only pass: environments, failed activities/jobs (no noise), unhealthy containers, pending updates. Good as a scheduled morning check |
+| [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
+
+To install them: in claude.ai, upload each folder as a zip under **Settings → Capabilities → Skills**.
+In Claude Code, copy them to `~/.claude/skills/` (or a project's `.claude/skills/`).
+
+All of them resolve `env_id` first, treat `needs_confirmation` as "stop and ask", and suggest
+recording significant changes in your Obsidian homelab docs.
+
+## Audit log
+
+Every tool call is one JSON line on stdout and in `/data/audit.log`:
+
+```json
+{"ts":"2026-10-22T03:52:32.589+00:00","tool":"arcane_run","argv":["projects","destroy","foo","--env","0","--json"],"env_id":"0","confirm":false,"outcome":"needs_confirmation","exit_code":null,"duration_ms":0}
+```
+
+`outcome` is one of `ok`, `error`, `blocked`, `rejected`, `needs_confirmation` or `self_target`. The log isn't rotated,
+so rotate it with logrotate or the Unraid CA tooling if it grows.
+
+## Development and testing
+
+```bash
+uv venv --python 3.12 && uv pip install -e ".[dev]"
+```
+
+```bash
+.venv/bin/pytest -q
+```
+
+The unit tests cover every blocked, confirm and read-only rule, argument sanitisation, timeout
+selection, JSON parsing and truncation, `needs_confirmation` detection, API path validation, and
+redaction. They mock `subprocess.run` with canned output. `tests/test_server.py` runs a real MCP
+client against the server in-process, with `tests/fake_arcane_cli.py` standing in for the binary.
+It covers bearer auth, `/healthz`, and the stdio transport.
+
+Integration tests are opt-in and read-only (`doctor`, `environments list`, `containers list`, `containers updates`):
+
+```bash
+ARCANE_IT=1 ARCANE_URL=http://192.168.1.10:3552 ARCANE_API_KEY=arc_... .venv/bin/pytest -m integration
+```
+
+### MCP Inspector
+
+stdio:
+
+```bash
+npx @modelcontextprotocol/inspector -e ARCANE_URL=http://192.168.1.10:3552 -e ARCANE_API_KEY=arc_... -e AUDIT_LOG_PATH=./audit.log .venv/bin/arcane-cli-mcp --transport stdio
+```
+
+HTTP: start the container (or `.venv/bin/arcane-cli-mcp`), run `npx @modelcontextprotocol/inspector`,
+choose **Streamable HTTP**, URL `http://localhost:8080/mcp`, and add the header
+`Authorization: Bearer <MCP_AUTH_TOKEN>`.
+
+## Upgrading the pinned CLI
+
+The CLI is in early development and renames flags between releases (e.g. `--env` → `--env-var`,
+`--disabled` → `--enabled=false`, `templates download --output` → `--output-file`; the old names go
+away in v3). To upgrade:
+
+1. Check the [release notes](https://github.com/getarcaneapp/arcane/releases).
+2. Bump `ARCANE_CLI_VERSION` in the `Dockerfile` and `docker-compose.yml`. Optionally set
+   `ARCANE_CLI_SHA256` to the tarball's checksum.
+3. Dump the new command tree (`arcane-cli <group> --help` for every group, or ask Claude to walk
+   `arcane_help`) into `tests/fixtures/cli-commands.txt`. `test_known_commands_match_pinned_cli` fails until
+   `KNOWN_COMMANDS` in `policy.py` matches it exactly.
+   Review every new path: look for destructive verbs, credential- or settings-related commands (block them),
+   and anything that reads a local file, whether as a flag or a positional argument (block it).
+4. Update `policy.py` and the tests, run `pytest`, then push. CI publishes the image, and Arcane picks it up.
+
+Also check the scan in Arcane afterwards (`images vulnerabilities image ghcr.io/joshnewman17/arcane-cli-mcp:latest`).
+CLI releases are the usual fix for Go standard-library CVEs, since each release is built with a newer Go.
+
+The image downloads the release tarball (`arcane-cli_linux_<arch>.tar.gz`) directly rather than
+piping `install-cli.sh` to `sh`. Current releases ship tarballs, while the install script
+downloads a bare binary name.
+
+## Known gaps
+
+- Podman commands that take a local file (`kube play|down`, `quadlets install`) and podman secret
+  create/update are blocked. Use the Arcane UI for those.
+- Swarm workflows, webhook creation, and REST writes are out of scope.
+- Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
