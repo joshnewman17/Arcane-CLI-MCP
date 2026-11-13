@@ -68,7 +68,7 @@ def test_readme_project_compose_parses():
     service, tunnel = compose["services"]["arcane-cli-mcp"], compose["services"]["cloudflared"]
     assert service["image"] == "ghcr.io/joshnewman17/arcane-cli-mcp:latest"
     assert service["read_only"] is True and "build" not in service
-    # DMZ pattern: static IPs on dmz, nothing published, Access mode on.
+    # Isolated-network pattern: static IPs on an external network, nothing published, Access mode on.
     assert "ports" not in service and "ports" not in tunnel
     assert service["networks"]["dmz"]["ipv4_address"] == "192.168.50.10"
     assert tunnel["networks"]["dmz"]["ipv4_address"] == "192.168.50.11"

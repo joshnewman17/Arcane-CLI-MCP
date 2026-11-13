@@ -1,4 +1,4 @@
-"""P1-P3 output shaping: compactors from real homelab payloads, filters, activities, env names, errors."""
+"""P1-P3 output shaping: compactors from real Arcane payloads, filters, activities, env names, errors."""
 
 import io
 import json
