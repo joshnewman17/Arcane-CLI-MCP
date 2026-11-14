@@ -68,7 +68,7 @@ from pathlib import Path  # noqa: E402
 from mcp import Client  # noqa: E402
 
 from arcane_mcp import server as server_mod  # noqa: E402
-from arcane_mcp.screens import updates  # noqa: E402
+from arcane_mcp.screens import disk, updates  # noqa: E402
 from arcane_mcp.ui import load_view  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -229,6 +229,7 @@ def test_updates_cli_failure(runner, cli):  # noqa: F811
 
 SCREENS = {
     "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}),
+    "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}),
 }
 
 
@@ -261,3 +262,128 @@ async def test_updates_tool_returns_text_and_structured_content(settings, update
     r = await call_tool(settings, "arcane_updates_board")
     assert not r.is_error and r.content[0].text.startswith("Updates in homelab")
     assert r.structured_content["counts"]["updates"] == 5
+
+
+# -- disk review ---------------------------------------------------------------------------------------------
+
+
+def img(tag, mb, in_use, ident="a"):
+    return {"id": f"sha256:{ident * 64}", "repoTags": [tag] if tag else [], "size": mb * 1_000_000, "inUse": in_use,
+            "usedBy": [], "updateInfo": {"hasUpdate": False}}
+
+
+DISK_IMAGES = {"data": [img("mealie:1", 300, True), img("old/thing:1", 120, False, "b"), img(None, 40, False, "c")]}
+DISK_CONTAINERS = {"data": [ctr("mealie", project="mealie"), ctr("watchtower", state="exited"),
+                            ctr("leftover", state="created")]}
+
+
+@pytest.fixture
+def disk_cli(cli):  # noqa: F811
+    sizes = json.loads((FIXTURES / "sample-volumes-sizes.json").read_text())
+    usage = json.loads((FIXTURES / "synthetic-volumes-usage.json").read_text())
+    return cli(responses={("volumes", "sizes"): (0, sizes, ""), ("images", "list"): (0, DISK_IMAGES, ""),
+                          ("containers", "list"): (0, DISK_CONTAINERS, ""),
+                          ("images", "counts"): (0, {"data": {"total": 3, "inUse": 1, "unused": 2}}, ""),
+                          ("volumes", "usage"): (0, usage, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def test_disk_candidates_from_real_volume_sizes(runner, disk_cli):
+    p = disk.collect(runner)
+    assert p["ok"] and p["volumes"]["summary"]["anonymous_unreferenced_empty"] == 41
+    named = {v["name"]: v for v in p["volumes"]["named"]}
+    assert named["hermes_shared_volume"]["candidate"] is True
+    assert named["arcane-trivy-cache"]["candidate"] is False and named["arcane-trivy-cache"]["why"] == "a container uses it"
+    # This server's own volume is never a candidate.
+    assert named["arcane-cli-mcp_data"]["candidate"] is False and named["arcane-cli-mcp_data"]["self"] is True
+    titles = [c["title"] for c in p["candidates"]]
+    assert "arcane-cli-mcp_data" not in titles and "hermes_shared_volume" in titles
+    group = next(c for c in p["candidates"] if c["kind"] == "anonymous_volumes")
+    assert group["count"] == p["volumes"]["summary"]["anonymous_unreferenced_empty"]
+    assert group["title"] == "41 empty anonymous volumes (0 B)"
+    assert group["handoff"]["args"] == ["volumes", "prune"] and group["handoff"]["approval"] == "asks first"
+    assert "removes every unused volume" in group["warning"]
+    volume = next(c for c in p["candidates"] if c["title"] == "hermes_shared_volume")
+    assert volume["handoff"]["args"] == ["volumes", "delete", "hermes_shared_volume"]
+    assert volume["handoff"]["approval"] == "asks first" and volume["handoff"]["reason"] == "Deletes a volume and its data."
+
+
+def test_disk_images_and_stopped_containers(runner, disk_cli):
+    p = disk.collect(runner)
+    images = next(c for c in p["candidates"] if c["kind"] == "images")
+    assert images["count"] == 2 and images["mb"] == 160 and images["title"] == "2 unused images (160 MB)"
+    assert images["items"][0] == {"name": "old/thing:1", "mb": 120}
+    assert images["handoff"]["args"] == ["images", "prune"] and images["handoff"]["approval"] == "asks first"
+    stopped = next(c for c in p["candidates"] if c["kind"] == "containers")
+    assert [i["name"] for i in stopped["items"]] == ["watchtower", "leftover"]
+    assert "handoff" not in stopped  # review only
+    assert p["images"]["counts"] == {"total": 3, "inUse": 1, "unused": 2}
+    assert [h["args"] for h in p["handoffs"]] == [["images", "prune", "--dangling"], ["images", "prune"],
+                                                  ["networks", "prune"], ["volumes", "prune"]]
+    assert all(h["approval"] == "asks first" for h in p["handoffs"])
+    assert p["reclaimable"]["volumes_size"] == "1.3 GB" and p["reclaimable"]["images_mb"] == 160
+
+
+def test_disk_keep_hint_for_data_like_names(runner, cli):  # noqa: F811
+    sizes = [{"name": "app_postgres_data", "size": 5_000_000, "refCount": 0},
+             {"name": "scratch", "size": 10, "refCount": 0}]
+    cli(responses={("volumes", "sizes"): (0, sizes, ""), ("images", "list"): (0, {"data": []}, ""),
+                   ("containers", "list"): (0, {"data": []}, "")})
+    p = disk.collect(runner)
+    by = {c["title"]: c for c in p["candidates"]}
+    assert "keep_hint" in by["app_postgres_data"] and "keep_hint" not in by["scratch"]
+    assert "the name suggests real data" in disk.render_text(p)
+
+
+def test_disk_volume_usage_drilldown(runner, disk_cli):
+    p = disk.collect(runner, volume="hermes_shared_volume")
+    assert p["usage"]["ok"] and p["usage"]["in_use_by"] == ["hermes-api", "hermes-worker"]
+    assert ["volumes", "usage", "hermes_shared_volume", "--env", "0", "--json"] in disk_cli.command_calls()
+    assert "Volume hermes_shared_volume is used by: hermes-api, hermes-worker" in disk.render_text(p)
+    assert "usage" not in disk.collect(runner)
+
+
+def test_disk_rejects_odd_volume_names(runner, disk_cli):
+    p = disk.collect(runner, volume="x; rm -rf /")
+    assert p["usage"]["ok"] is False and "volume must be" in p["usage"]["error"]
+    assert not any(a[:2] == ["volumes", "usage"] for a in disk_cli.command_calls())
+
+
+def test_disk_text(runner, disk_cli):
+    text = disk.render_text(disk.collect(runner))
+    assert text.startswith("Disk in homelab: 53 volumes (4.7 GB), 47 unreferenced (1.3 GB); 2 of 3 images unused (160 MB)")
+    assert '- volume hermes_shared_volume (1.3 GB): no container references it | run: arcane_run ' \
+           '{"args":["volumes","delete","hermes_shared_volume"],"env_id":"0"} [asks first]' in text
+    assert "- 41 empty anonymous volumes (0 B)" in text and "Warning: `volumes prune` removes every unused" in text
+    assert "- 2 stopped containers (review only): watchtower (exited), leftover (created)" in text
+    assert "Other options, safest first" in text and '"images","prune","--dangling"' in text
+
+
+def test_disk_only_runs_read_only_commands(runner, disk_cli):
+    p = disk.collect(runner, volume="hermes_shared_volume")
+    assert_only_read_only(disk_cli)
+    secret_free(p, disk.render_text(p))
+
+
+def test_disk_secrets_are_redacted(runner, cli):  # noqa: F811
+    leaky = ctr("leaky", state="exited", labels={"note": f"token={API_KEY}"})
+    leaky["status"] = f"Exited token={API_KEY}"
+    cli(responses={("volumes", "sizes"): (0, [], ""), ("images", "list"): (0, {"data": []}, ""),
+                   ("containers", "list"): (0, {"data": [leaky]}, "")})
+    p = disk.collect(runner)
+    assert p["candidates"] and API_KEY not in json.dumps(p) and API_KEY not in disk.render_text(p)
+
+
+def test_disk_cli_failure(runner, cli):  # noqa: F811
+    cli(responses={("volumes", "sizes"): (1, "", "Error\nconnection refused"),
+                   ("images", "list"): (0, DISK_IMAGES, ""), ("containers", "list"): (0, DISK_CONTAINERS, "")})
+    p = disk.collect(runner)
+    assert p["ok"] is False and "connection refused" in p["error"]
+    assert "connection refused" in disk.render_text(p)
+
+
+@pytest.mark.anyio
+async def test_disk_tool_returns_text_and_structured_content(settings, disk_cli):
+    r = await call_tool(settings, "arcane_disk_board", {"volume": "hermes_shared_volume"})
+    assert not r.is_error and r.content[0].text.startswith("Disk in homelab")
+    assert r.structured_content["usage"]["in_use_by"] == ["hermes-api", "hermes-worker"]

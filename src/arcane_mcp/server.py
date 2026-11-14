@@ -31,7 +31,7 @@ from .config import ConfigError, Settings, load_settings, write_cli_config
 from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
-from .screens import updates
+from .screens import disk, updates
 from .status import StatusBoard, render_text
 from .ui import load_view
 
@@ -43,6 +43,7 @@ USER_HEADER = "x-arcane-cli-mcp-user"
 T = TypeVar("T")
 STATUS_BOARD_URI = "ui://arcane-cli-mcp/status-board.html"
 UPDATES_BOARD_URI = "ui://arcane-cli-mcp/updates-board.html"
+DISK_BOARD_URI = "ui://arcane-cli-mcp/disk-board.html"
 
 INSTRUCTIONS = """\
 Manage a Docker homelab through Arcane (https://getarcane.app) via the official arcane-cli.
@@ -50,6 +51,8 @@ Manage a Docker homelab through Arcane (https://getarcane.app) via the official 
 Workflow:
 - Call arcane_environments first when more than one environment may exist, and pass env_id explicitly.
 - For "how is everything running" / "what's down or needs updating", call arcane_status_board (read-only).
+- Before cleaning up disk space, call arcane_disk_board: volume and image sizes, cleanup candidates and the
+  command for each (read-only; commands it shows are suggestions, not actions).
 - Before updating, call arcane_updates_board: what has a newer image, risk tags, and the command to run for each
   (read-only; commands it shows are suggestions, not actions).
 - Use arcane_cli_help to discover subcommands and flags before guessing; the CLI is young and flags change.
@@ -298,6 +301,23 @@ Examples:
 - {"env_id": "homelab"}
 """
 
+DISK_DESCRIPTION = """\
+Read-only disk review for one environment: volume sizes (largest first, with whether any container uses
+each), unused images, stopped containers, and cleanup candidates: unreferenced named volumes (one each),
+the empty anonymous volumes as one group, and unused images. Each candidate carries the `arcane_run`
+command that would remove it; it is only shown, never run, and arcane_run asks before running any of
+them. Prefer this over arcane_run when the user asks what is using disk space or what can be cleaned up,
+then follow the arcane-disk-cleanup playbook. In Claude apps that render interactive connectors it is a
+sized, sortable list; elsewhere the text answer lists the same things.
+
+- env_id: an environment id or name; omit it for the default environment.
+- volume: a volume name to also report which containers use it (`volumes usage`).
+
+Examples:
+- {}
+- {"env_id": "homelab", "volume": "hermes_shared_volume"}
+"""
+
 ENV_DESCRIPTION = """\
 List Arcane environments (Docker hosts) as a small payload of {id, name, status}, plus the server's
 default env_id. Call this first and pass the chosen id (or the environment's name) as `env_id` to
@@ -387,6 +407,13 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     _view(UPDATES_BOARD_URI, "arcane_updates_board", "Arcane update review", UPDATES_DESCRIPTION,
           "updates_board", arcane_updates_board)
+
+    def arcane_disk_board(env_id: str | None = None, volume: str | None = None,
+                          ctx: Context | None = None) -> CallToolResult:
+        return _screen(ctx, lambda: disk.collect(runner, env_id, volume), disk.render_text)
+
+    _view(DISK_BOARD_URI, "arcane_disk_board", "Arcane disk review", DISK_DESCRIPTION, "disk_board",
+          arcane_disk_board)
 
     mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS, extensions=[apps])
 
