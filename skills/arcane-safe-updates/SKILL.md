@@ -20,6 +20,8 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp se
   `unmetPrerequisites`, nothing is updated automatically; say so.
 
 ## Steps
+In apps that render MCP Apps, start with `arcane_updates_board` (read-only review table with risk tags and the command for each update); it shows the same data as step 1 and 2.
+
 1. **Find updates.** `arcane_run {"args": ["containers", "updates", "--all"]}`
    (or `{"args": ["containers", "list", "--all"], "filter_has_update": true}`).
    For background, check `["jobs", "list"]` (is the Auto Update job enabled?), `["updater", "status"]` and

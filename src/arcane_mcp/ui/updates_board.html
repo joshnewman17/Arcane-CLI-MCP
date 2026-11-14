@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane update review</title>
+<!--
+  MCP App view for the arcane_updates_board tool. Read-only: the only tool it ever calls is
+  arcane_updates_board itself (Refresh). Hand-offs are displayed or copied, never run. Everything
+  from Arcane is rendered with textContent, and nothing is loaded from the network.
+-->
+<style>/*@shared-css*/</style>
+</head>
+<body>
+<header>
+  <h1>Update review</h1>
+  <span class="stamp" id="stamp"></span>
+  <button id="refresh" type="button" hidden>Refresh</button>
+  <button id="expand" type="button" hidden>Expand</button>
+</header>
+<div class="controls" id="controls"></div>
+<main id="board"><div class="empty">Waiting for data…</div></main>
+<script>/*@shared-js*/</script>
+<script>
+const TOOL = "arcane_updates_board";
+const APP = "arcane-updates-board";
+(() => {
+  "use strict";
+  let board = null;
+  let mode = "all";
+  let needle = "";
+
+  const columns = [
+    { key: "name", label: "Name", render: (r) => nameCell(r) },
+    { key: "project", label: "Project", value: (r) => r.project || "" },
+    { key: "image", label: "Image", render: (r) => imageCell(r), value: (r) => r.image || "" },
+    { key: "risk", label: "Risk (heuristic)", value: (r) => (r.risk || []).length, render: (r) => riskCell(r) },
+  ];
+  const table = sortableTable(columns, [], { key: (r) => r.kind + ":" + r.name, expand: detail });
+
+  function nameCell(r) {
+    const box = el("div");
+    box.append(el("span", "name", r.name));
+    box.append(el("span", "sub", " " + r.kind));
+    return box;
+  }
+
+  function imageCell(r) {
+    const box = el("div");
+    box.append(el("div", null, r.image || "?"));
+    if (r.latestVersion) box.append(el("div", "sub", "latest: " + r.latestVersion));
+    return box;
+  }
+
+  function riskCell(r) {
+    const box = el("div", "chips");
+    for (const tag of r.risk || []) box.append(chip(tag, tag === "moving tag" ? "info" : "warn"));
+    if (r.updateError) box.append(chip("check failed", "bad"));
+    if (r.autoUpdate) box.append(chip("auto-update", "muted"));
+    if (r.self) box.append(chip("this server", "warn"));
+    return box;
+  }
+
+  function detail(r) {
+    const box = el("div");
+    if (r.updateError) box.append(el("div", "error", "Update check failed: " + r.updateError));
+    if ((r.containers || []).length) box.append(el("div", "sub", "Containers: " + r.containers.join(", ")));
+    if (r.handoff) box.append(handoffBlock(r.handoff));
+    return box;
+  }
+
+  function visible(r) {
+    if (mode === "risky" && !(r.risk || []).length) return false;
+    if (mode === "errors" && !r.updateError) return false;
+    if (!needle) return true;
+    return [r.name, r.project, r.image, (r.risk || []).join(" ")].join(" ").toLowerCase().includes(needle);
+  }
+
+  function draw() {
+    const main = document.getElementById("board");
+    main.replaceChildren();
+    if (!board) return;
+    const items = board.items || [];
+    const counts = board.counts || {};
+    const tiles = el("div", "tiles");
+    tiles.append(tile(counts.updates || 0, "updates"), tile(counts.risky || 0, "risky"),
+      tile(counts.errors || 0, "check errors"), tile(counts.untagged || 0, "untagged"));
+    main.append(tiles);
+    if (board.error) main.append(el("div", "error", board.error));
+    if (board.truncated) main.append(el("div", "note", "Some items were cut to fit the server's limit."));
+    if (!items.length && !board.error) main.append(el("div", "empty", "Everything is up to date."));
+    if (items.length) {
+      table.setRows(items.filter(visible));
+      main.append(table.node);
+      main.append(el("div", "note",
+        "Risk tags are heuristics from the safe-updates playbook (moving tag, database, core infra), "
+        + "not a compatibility or security check."));
+    }
+    const untagged = board.untagged || [];
+    if (untagged.length) {
+      const list = el("div", "note", untagged.map((u) => u.name + " (" + u.image + ")").join(", "));
+      main.append(expandable("Untagged images: Arcane can't check these for updates (" + untagged.length + ")", list));
+    }
+    if (board.auto_update) {
+      const a = board.auto_update;
+      let line = "Auto-update job: " + (a.enabled ? "on" : "off");
+      if ((a.unmet || []).length) line += " (needs: " + a.unmet.join(", ") + ")";
+      main.append(el("div", "note", line));
+    }
+    bridge.reportSize();
+  }
+
+  function render(payload, text) {
+    const main = document.getElementById("board");
+    if (!payload) {
+      board = null;
+      main.replaceChildren(el("pre", "note", text || "No data."));
+      return;
+    }
+    board = payload;
+    document.getElementById("stamp").textContent = payload.generated_at
+      ? (payload.env_name || "") + " as of "
+        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : "";
+    draw();
+  }
+
+  const controls = document.getElementById("controls");
+  controls.append(
+    chipFilter([{ value: "all", label: "All" }, { value: "risky", label: "Risky" }, { value: "errors", label: "Errors" }],
+      "all", (v) => { mode = v; draw(); }),
+    filterBox((v) => { needle = v; draw(); }, "Filter by name, project, image…"),
+  );
+
+  bridge.start({
+    tool: TOOL,
+    onResult: render,
+    refreshArgs: () => (board && board.env_id ? { env_id: String(board.env_id) } : {}),
+  });
+})();
+</script>
+</body>
+</html>

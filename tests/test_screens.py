@@ -59,3 +59,205 @@ def test_envelope(runner, cli):  # noqa: F811
     assert env == "0" and payload["env_name"] == "homelab" and payload["ok"]
     bad, env = common.envelope(runner, "nope")
     assert env is None and bad["ok"] is False and "unknown env_id" in bad["error"]
+
+
+# -- helpers shared by the screen tests -----------------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+from mcp import Client  # noqa: E402
+
+from arcane_mcp import server as server_mod  # noqa: E402
+from arcane_mcp.screens import updates  # noqa: E402
+from arcane_mcp.ui import load_view  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+READ_ONLY_PATHS = {r.prefix for r in policy.READONLY}
+
+
+def assert_only_read_only(fake):
+    calls = fake.command_calls()
+    assert calls
+    for args in calls:
+        assert policy.command_path(args) in READ_ONLY_PATHS, args
+        assert "--yes" not in args
+
+
+def secret_free(payload, text):
+    assert API_KEY not in json.dumps(payload) and API_KEY not in text
+
+
+def ctr(name, image=None, project=None, update=False, latest=None, error=None, state="running", labels=None):
+    labels = {**(labels or {}), **({"com.docker.compose.project": project} if project else {})}
+    info = {"hasUpdate": update, "currentVersion": "current"}
+    if latest:
+        info["latestVersion"] = latest
+    if error:
+        info["error"] = error
+    return {"id": f"{name}-0123456789abcdef", "names": [f"/{name}"], "image": image or f"example/{name}:1.0",
+            "state": state, "status": "Up 2 days", "labels": labels, "updateInfo": info, "ports": []}
+
+
+def proj(name, update=False, errors=0, running=1, total=1):
+    return {"id": f"id-{name}", "name": name, "status": "running", "runningCount": running, "serviceCount": total,
+            "updateInfo": {"hasUpdate": update, "errorCount": errors, "imagesWithUpdates": 1 if update else 0}}
+
+
+async def call_tool(settings, name, args=None):
+    async with Client(server_mod.build_server(settings)) as c:
+        return await c.call_tool(name, args or {})
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+# -- update review ----------------------------------------------------------------------------------------
+
+UPDATE_CONTAINERS = {"data": [
+    ctr("mealie", "ghcr.io/mealie-recipes/mealie:v1.0.0", update=True, latest="v2.0.0"),
+    ctr("db", "postgres:latest", project="paperless", update=True),
+    ctr("paperless-web", "ghcr.io/paperless-ngx/paperless-ngx:2.1", project="paperless", update=True, latest="2.2"),
+    ctr("arcane-cli-mcp", "ghcr.io/joshnewman17/arcane-cli-mcp:latest", project="arcane-cli-mcp", update=True),
+    ctr("flaky", "example/flaky:1.0", update=False, error=f"registry said no token={API_KEY}"),
+    ctr("tunnel", "sha256:" + "b" * 64),
+    ctr("fine", "example/fine:1.0"),
+    ctr("traefik", "traefik:v3.1", update=True, latest="v3.2"),
+]}
+UPDATE_PROJECTS = {"data": [proj("paperless", update=True, total=2), proj("arcane-cli-mcp", update=True),
+                            proj("fine")]}
+
+
+@pytest.fixture
+def update_cli(cli):  # noqa: F811
+    return cli(responses={("containers", "list"): (0, UPDATE_CONTAINERS, ""),
+                          ("projects", "list"): (0, UPDATE_PROJECTS, ""),
+                          ("jobs", "list"): (0, json.loads((FIXTURES / "sample-jobs-list.json").read_text()), "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def test_updates_items_risk_and_order(runner, update_cli):
+    p = updates.collect(runner)
+    assert p["ok"] and p["env_id"] == "0" and p["env_name"] == "homelab"
+    by_name = {i["name"]: i for i in p["items"]}
+    # Leaf items first; databases, then core infrastructure last.
+    assert [i["name"] for i in p["items"]] == ["arcane-cli-mcp", "flaky", "mealie", "paperless", "traefik"]
+    assert by_name["mealie"]["risk"] == []
+    assert by_name["traefik"]["risk"] == ["core infra"]
+    assert by_name["paperless"]["risk"] == ["moving tag", "database"]  # postgres:latest in the project
+    assert by_name["paperless"]["kind"] == "project" and by_name["paperless"]["containers"] == ["db", "paperless-web"]
+    assert by_name["paperless"]["handoff"]["args"] == ["projects", "upgrade", "paperless"]
+    assert {i["name"] for i in p["items"]} == set(by_name)
+    # Containers that are just in a flagged project aren't listed twice.
+    assert "db" not in by_name and "paperless-web" not in by_name
+    assert p["counts"] == {"updates": 5, "risky": 3, "errors": 1, "untagged": 1}
+    assert p["untagged"] == [{"name": "tunnel", "image": "b" * 12}]
+
+
+def test_updates_traefik_is_core_infra(runner, update_cli):
+    item = next(i for i in updates.collect(runner)["items"] if i["name"] == "traefik")
+    assert updates.risk_tags("traefik:v3.1") == ["core infra"]
+    assert item["risk"] == ["core infra"]
+
+
+@pytest.mark.parametrize("image,tags", [
+    ("postgres:latest", ["moving tag", "database"]), ("redis", ["moving tag", "database"]),
+    ("redis:7.2", ["database"]), ("ghcr.io/x/app:main-abc123", ["moving tag"]), ("x/app:develop", ["moving tag"]),
+    ("registry.local:5000/team/app", ["moving tag"]), ("registry.local:5000/team/app:1.2", []),
+    ("x/app:nightly", ["moving tag"]), ("x/app:edge", ["moving tag"]), ("x/app:1.2.3@sha256:" + "a" * 64, []),
+    ("lscr.io/linuxserver/pihole:2024.1", ["core infra"]), ("x/mariadb:11", ["database"]), (None, []),
+])
+def test_risk_tags(image, tags):
+    assert updates.risk_tags(image) == tags
+
+
+def test_updates_handoff_for_loose_container_is_routine(runner, update_cli):
+    mealie = next(i for i in updates.collect(runner)["items"] if i["name"] == "mealie")
+    assert mealie["kind"] == "container" and mealie["latestVersion"] == "v2.0.0" and mealie["self"] is False
+    assert mealie["handoff"]["args"] == ["containers", "update", "mealie"]
+    assert mealie["handoff"]["approval"] == "routine" and mealie["handoff"]["env_id"] == "0"
+
+
+def test_updates_self_project_has_no_command(runner, update_cli):
+    p = updates.collect(runner)
+    me = next(i for i in p["items"] if i["name"] == "arcane-cli-mcp")
+    assert me["self"] is True and me["handoff"]["self"] is True
+    text = updates.render_text(p)
+    assert "arcane-cli-mcp (project): " in text and "(MCP server: use Arcane UI)" in text and "Arcane UI" in text
+    assert 'arcane_run {"args":["projects","upgrade","arcane-cli-mcp"]' not in text
+
+
+def test_updates_auto_update_from_jobs(runner, update_cli):
+    assert updates.collect(runner)["auto_update"] == {"enabled": False, "unmet": ["Auto update enabled"]}
+    assert "Auto-update job: off (needs: Auto update enabled)" in updates.render_text(updates.collect(runner))
+
+
+def test_updates_text(runner, update_cli):
+    text = updates.render_text(updates.collect(runner))
+    assert text.splitlines()[0] == "Updates in homelab: 5 containers, 3 risky, 1 check errors"
+    assert ('- mealie: ghcr.io/mealie-recipes/mealie:v1.0.0 -> v2.0.0 | run: '
+            'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}') in text
+    assert "- paperless (project): postgres:latest, ghcr.io/paperless-ngx/paperless-ngx:2.1 -> 2.2 " \
+           "[moving tag, database]" in text
+    assert "Untagged images" in text and "heuristics" in text
+
+
+def test_updates_check_error_is_counted_and_redacted(runner, update_cli):
+    p = updates.collect(runner)
+    flaky = next(i for i in p["items"] if i["name"] == "flaky")
+    assert p["counts"]["errors"] == 1 and "registry said no" in flaky["updateError"]
+    secret_free(p, updates.render_text(p))
+
+
+def test_updates_only_runs_read_only_commands(runner, update_cli):
+    updates.collect(runner)
+    assert_only_read_only(update_cli)
+    assert {tuple(a[:2]) for a in update_cli.command_calls()} == {("containers", "list"), ("projects", "list"),
+                                                                  ("jobs", "list")}
+
+
+def test_updates_cli_failure(runner, cli):  # noqa: F811
+    cli(responses={("containers", "list"): (1, "", "Error\nconnection refused"),
+                   ("projects", "list"): (0, UPDATE_PROJECTS, ""), ("jobs", "list"): (1, "", "nope")})
+    p = updates.collect(runner)
+    assert p["ok"] is False and "connection refused" in p["error"]
+    assert "connection refused" in updates.render_text(p)
+
+
+# -- MCP wiring (every screen) ---------------------------------------------------------------------------
+
+SCREENS = {
+    "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}),
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", SCREENS)
+async def test_screen_wiring(tool, settings, update_cli):
+    uri, view, props = SCREENS[tool]
+    async with Client(server_mod.build_server(settings)) as c:
+        t = {x.name: x for x in (await c.list_tools()).tools}[tool]
+        assert t.meta["ui"]["resourceUri"] == uri
+        assert t.annotations.read_only_hint is True
+        assert set(t.input_schema["properties"]) == props  # nothing can approve or override a guard
+        assert "Example" in t.description
+        read = await c.read_resource(uri)
+    assert read.contents[0].mime_type == "text/html;profile=mcp-app"
+    assert read.contents[0].meta["ui"]["permissions"]["clipboardWrite"] == {}
+    assert read.contents[0].text == load_view(view)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", SCREENS)
+async def test_screen_unknown_env_is_flagged(tool, settings, cli):  # noqa: F811
+    cli()
+    r = await call_tool(settings, tool, {"env_id": "nope"})
+    assert r.is_error and "unknown env_id" in r.content[0].text
+
+
+@pytest.mark.anyio
+async def test_updates_tool_returns_text_and_structured_content(settings, update_cli):
+    r = await call_tool(settings, "arcane_updates_board")
+    assert not r.is_error and r.content[0].text.startswith("Updates in homelab")
+    assert r.structured_content["counts"]["updates"] == 5

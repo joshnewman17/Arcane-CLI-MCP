@@ -10,6 +10,7 @@ from arcane_mcp.ui import load_view
 # view name -> the one tool it may call
 VIEWS = {
     "status_board": "arcane_status_board",
+    "updates_board": "arcane_updates_board",
 }
 SHARED_JS = ui._read("_shared.js")
 

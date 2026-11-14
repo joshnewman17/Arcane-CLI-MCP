@@ -16,10 +16,8 @@
   .env > summary::-webkit-details-marker { display: none; }
   .env-title { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .env-name { font-weight: 600; }
-  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 6px; margin-top: 8px; }
-  .tile { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 8px; }
-  .tile b { display: block; font-size: 18px; font-weight: 600; }
-  .tile span { color: var(--muted); font-size: 12px; }
+  .env .tiles { margin: 8px 0 0; }
+  .env .tile { background: var(--bg); }
   .body { padding: 4px 12px 10px; }
   .proj { border-top: 1px solid var(--border); padding: 8px 0; }
   .proj:first-child { border-top: 0; }
@@ -84,12 +82,6 @@ const APP = "arcane-status-board";
     block.append(head);
     for (const c of containers) block.append(containerRow(c));
     return block;
-  }
-
-  function tile(value, label) {
-    const t = el("div", "tile");
-    t.append(el("b", null, value), el("span", null, label));
-    return t;
   }
 
   function envSection(env, single) {
