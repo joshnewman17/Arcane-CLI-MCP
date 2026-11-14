@@ -68,7 +68,7 @@ from pathlib import Path  # noqa: E402
 from mcp import Client  # noqa: E402
 
 from arcane_mcp import server as server_mod  # noqa: E402
-from arcane_mcp.screens import disk, updates  # noqa: E402
+from arcane_mcp.screens import disk, updates, vulns  # noqa: E402
 from arcane_mcp.ui import load_view  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -230,6 +230,7 @@ def test_updates_cli_failure(runner, cli):  # noqa: F811
 SCREENS = {
     "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}),
     "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}),
+    "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board", {"env_id", "image"}),
 }
 
 
@@ -387,3 +388,144 @@ async def test_disk_tool_returns_text_and_structured_content(settings, disk_cli)
     r = await call_tool(settings, "arcane_disk_board", {"volume": "hermes_shared_volume"})
     assert not r.is_error and r.content[0].text.startswith("Disk in homelab")
     assert r.structured_content["usage"]["in_use_by"] == ["hermes-api", "hermes-worker"]
+
+
+# -- vulnerability review --------------------------------------------------------------------------------------
+
+
+def vimg(tag, used_by, scan=None, update=False, ident="a", in_use=None):
+    raw = {"id": f"sha256:{ident * 64}", "repoTags": [tag], "size": 50_000_000,
+           "inUse": bool(used_by) if in_use is None else in_use,
+           "usedBy": [{"name": n} for n in used_by], "updateInfo": {"hasUpdate": update}}
+    if scan is not None:
+        raw["vulnerabilityScan"] = {"summary": {"critical": scan[0], "high": scan[1]}}
+    return raw
+
+
+VULN_IMAGES = {"data": [
+    vimg("redis:7", [], scan=(3, 0), ident="b"),
+    vimg("app:1", ["app"], scan=(0, 9), ident="c"),
+    vimg("nginx:1", ["web"], scan=(1, 5), update=True, ident="d"),
+    vimg("clean:1", ["clean"], scan=(0, 0), ident="e"),
+    vimg("unscanned:1", ["u"], ident="f"),
+]}
+VULN_CONTAINERS = {"data": [ctr("web", "nginx:1"), ctr("app", "app:1"), ctr("clean", "clean:1"), ctr("u", "unscanned:1"),
+                            ctr("cache", "redis:7", state="exited")]}
+
+
+@pytest.fixture
+def vuln_cli(cli):  # noqa: F811
+    summary = json.loads((FIXTURES / "synthetic-vuln-summary.json").read_text())
+    image = json.loads((FIXTURES / "synthetic-vuln-image.json").read_text())
+    return cli(responses={("images", "vulnerabilities", "summary"): (0, summary, ""),
+                          ("images", "vulnerabilities", "image"): (0, image, ""),
+                          ("images", "list"): (0, VULN_IMAGES, ""), ("containers", "list"): (0, VULN_CONTAINERS, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def test_vulns_ranks_running_first_then_critical(runner, vuln_cli):
+    p = vulns.collect(runner)
+    assert p["ok"] and [r["image"] for r in p["images"]] == ["nginx:1", "app:1", "redis:7"]
+    assert [r["running"] for r in p["images"]] == [True, True, False]
+    assert p["images"][0] == {"image": "nginx:1", "tags": ["nginx:1"], "critical": 1, "high": 5, "running": True,
+                              "usedBy": ["web"], "hasUpdate": True}
+    assert p["counts"] == {"images": 5, "affected": 3, "running_affected": 2, "not_scanned": 1, "clean": 1}
+    assert p["summary"] == {"critical": 4, "high": 31, "medium": 120, "low": 9, "total": 164, "scanned": 5,
+                            "notScanned": 2}
+    assert p["totals"] == {"critical": 4, "high": 14}
+
+
+def test_vulns_text_without_image(runner, vuln_cli):
+    text = vulns.render_text(vulns.collect(runner))
+    assert text.splitlines()[0] == ("Vulnerabilities in homelab: 4 critical, 31 high; 3 of 5 images affected "
+                                    "(2 running), 1 not scanned")
+    assert "- nginx:1 1C/5H running-by web update available" in text
+    assert "- redis:7 3C/0H unused" in text
+
+
+def test_vulns_top_list_is_capped(runner, cli):  # noqa: F811
+    many = {"data": [vimg(f"img{i}:1", [], scan=(1, 1), ident=f"{i % 10}") for i in range(60)]}
+    cli(responses={("images", "list"): (0, many, ""), ("containers", "list"): (0, {"data": []}, "")})
+    p = vulns.collect(runner)
+    assert len(p["images"]) == 50 and p["truncated"] is True and p["counts"]["affected"] == 60
+
+
+def test_vulns_summary_is_read_defensively(runner, cli):  # noqa: F811
+    cli(responses={("images", "vulnerabilities", "summary"): (0, {"weird": {"critical": 2, "nested": {"high": "x", "low": 1}}}, ""),
+                   ("images", "list"): (0, {"data": []}, ""), ("containers", "list"): (0, {"data": []}, "")})
+    assert vulns.collect(runner)["summary"] == {"critical": 2, "low": 1}
+
+
+def test_vulns_summary_failure_is_a_warning(runner, cli):  # noqa: F811
+    cli(responses={("images", "vulnerabilities", "summary"): (1, "", "Error\nno scans yet"),
+                   ("images", "list"): (0, VULN_IMAGES, ""), ("containers", "list"): (0, VULN_CONTAINERS, "")})
+    p = vulns.collect(runner)
+    assert p["ok"] and "no scans yet" in p["warnings"][0] and p["summary"] == {}
+    assert "4 critical, 14 high" in vulns.render_text(p) and "Note: vulnerability summary unavailable" in vulns.render_text(p)
+
+
+def test_vulns_image_drilldown(runner, vuln_cli):
+    p = vulns.collect(runner, image="nginx:1")
+    assert ["images", "vulnerabilities", "image", "nginx:1", "--severity", "critical,high", "--all", "--env", "0",
+            "--json"] in vuln_cli.command_calls()
+    assert [v["id"] for v in p["cves"]] == ["CVE-2024-0001", "CVE-2024-0003", "CVE-2024-0002"]
+    assert p["cves"][0] == {"id": "CVE-2024-0001", "severity": "CRITICAL", "package": "openssl", "installed": "3.0.1",
+                            "fixed": "3.0.9", "cvss": 9.8, "title": "openssl RCE"}
+    assert p["fixable"] == 2 and p["cves_total"] == 3
+    scan, update, ignore = p["handoffs"]
+    assert scan["args"] == ["images", "vulnerabilities", "scan", "nginx:1"] and scan["approval"] == "routine"
+    assert update["args"] == ["containers", "update", "web"] and update["approval"] == "routine"
+    assert ignore["args"] == ["images", "vulnerabilities", "ignore", "CVE-2024-0001", "--image", "nginx:1",
+                              "--package", "openssl", "--version", "3.0.1", "--reason", "<your reason>"]
+    assert ignore["approval"] == "asks first"
+    text = vulns.render_text(p)
+    assert "nginx:1: 3 critical/high CVEs, 2 with a fix" in text and "- CVE-2024-0001 CRITICAL openssl 3.0.1 -> 3.0.9" in text
+    assert "- CVE-2024-0002 HIGH zlib 1.2.0 (no fix)" in text
+
+
+def test_vulns_cve_text_is_data_not_a_command(runner, vuln_cli):
+    p = vulns.collect(runner, image="nginx:1")
+    # A scan title that tries to give instructions is only ever shown as a title.
+    assert any("volumes prune" in c["title"] for c in p["cves"])
+    assert all(["volumes", "prune"] != h["args"] for h in p["handoffs"])
+    assert all(a[:2] != ["volumes", "prune"] for a in vuln_cli.command_calls())
+
+
+def test_vulns_no_update_handoff_without_update(runner, vuln_cli):
+    p = vulns.collect(runner, image="app:1")
+    assert [h["args"][:3] for h in p["handoffs"]] == [["images", "vulnerabilities", "scan"],
+                                                      ["images", "vulnerabilities", "ignore"]]
+
+
+@pytest.mark.parametrize("bad", ["x" * 257, "nginx 1", "a;b", "$(id)", "nginx:1\n--yes", "a b/c"])
+def test_vulns_rejects_invalid_image(runner, vuln_cli, bad):
+    p = vulns.collect(runner, image=bad)
+    assert p["ok"] is False and "image must be" in p["error"]
+    assert vuln_cli.command_calls() == []
+
+
+def test_vulns_only_runs_read_only_commands(runner, vuln_cli):
+    p = vulns.collect(runner, image="nginx:1")
+    assert_only_read_only(vuln_cli)
+    secret_free(p, vulns.render_text(p))
+
+
+def test_vulns_secrets_are_redacted(runner, cli):  # noqa: F811
+    leaky = vimg(f"leak:{API_KEY}", ["web"], scan=(1, 1))
+    cli(responses={("images", "list"): (0, {"data": [leaky]}, ""), ("containers", "list"): (0, {"data": []}, "")})
+    p = vulns.collect(runner)
+    assert p["images"] and API_KEY not in json.dumps(p) and API_KEY not in vulns.render_text(p)
+
+
+def test_vulns_cli_failure(runner, cli):  # noqa: F811
+    cli(responses={("images", "list"): (1, "", "Error\nconnection refused"), ("containers", "list"): (0, VULN_CONTAINERS, "")})
+    p = vulns.collect(runner)
+    assert p["ok"] is False and "connection refused" in p["error"] and "connection refused" in vulns.render_text(p)
+
+
+@pytest.mark.anyio
+async def test_vulns_tool_rejects_bad_image_and_returns_cves(settings, vuln_cli):
+    bad = await call_tool(settings, "arcane_vuln_board", {"image": "a;b"})
+    assert bad.is_error and "image must be" in bad.content[0].text
+    ok = await call_tool(settings, "arcane_vuln_board", {"image": "nginx:1"})
+    assert not ok.is_error and ok.structured_content["fixable"] == 2

@@ -1,0 +1,4 @@
+{
+  "_synthetic": "Hand-written to match the shape we expect from `images vulnerabilities summary --json`; NOT captured from a real Arcane. The renderer only picks known numeric keys, wherever they sit.",
+  "data": {"summary": {"critical": 4, "high": 31, "medium": 120, "low": 9, "total": 164, "scanned": 5, "notScanned": 2}}
+}
