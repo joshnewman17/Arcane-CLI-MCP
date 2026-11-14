@@ -30,11 +30,11 @@ Arcane instance (LAN)
 | `arcane_api_get(path, query?, fields?, compact=true)` | Read-only `GET /api/...` escape hatch for data the CLI doesn't expose. The spec lives at `/api/openapi.json`. `fields` keeps only the named (dotted) fields; `compact` reuses the list summaries for matching paths. |
 | `arcane_environments()` | `{id, name, status}` for each environment, so Claude can pick an `env_id`. Every tool accepts the environment's id or its name; an unknown one is rejected with the list of known environments (cached for 5 minutes). |
 | `arcane_logs(container? \| project?, env_id?, tail=100, since?, grep?, case_sensitive=false)` | Read-only log collection for one container (name or id) or every container of a compose project. Arcane can only download a whole log, so the server streams it and returns just the last `tail` lines (max 2000) that match `since` (`30m`, `2h`, `1d` or ISO-8601) and `grep` (regex). ANSI codes are stripped, secrets redacted, and the oldest lines dropped if the output is too large. |
-| `arcane_status_board(env_id?)` | Read-only status board: every environment's projects and containers with state, health, uptime and update flags, things that need a look listed first. In Claude apps that render interactive connectors it shows as a live board ([MCP Apps](#status-board-mcp-apps)); everywhere else, including Claude Code, it returns the same information as text. It only runs `projects list` and `containers list`, through the same policy, redaction and audit as `arcane_run`. |
-| `arcane_updates_board(env_id?)` | Read-only update review for one environment: containers and projects with a newer image, the latest version, heuristic risk tags (moving tag, database, core infra), images Arcane can't check, and the Auto Update job state. Each item shows the `arcane_run` command that would update it, display-only: it is never run and the user pastes it into chat. Runs `containers list`, `projects list` and `jobs list`. See [Interactive screens](#status-board-mcp-apps). |
-| `arcane_disk_board(env_id?, volume?)` | Read-only disk review for one environment: volume sizes with who-uses-it flags, unused images, stopped containers, and cleanup candidates (unreferenced named volumes, the empty anonymous volumes as one group, unused images; volumes that look like data get a keep hint and this server's own volumes are never candidates). Each candidate shows the `arcane_run` command that would remove it, display-only and marked "asks first". `volume` adds `volumes usage`. Runs `volumes sizes`, `images list`, `images counts`, `containers list`. See [Interactive screens](#status-board-mcp-apps). |
-| `arcane_vuln_board(env_id?, image?)` | Read-only vulnerability review for one environment: the scan summary and the images with critical or high CVEs, ranked running first (top 50), plus how many images were never scanned. `image` adds that image's critical/high CVEs and display-only hand-offs to scan it, update its containers, or (as a template that needs your reason) ignore a CVE. CVE titles are third-party scan data. Runs `images vulnerabilities summary` / `image`, `images list`, `containers list`. See [Interactive screens](#status-board-mcp-apps). |
-| `arcane_project_view(project, env_id?, container?, tail=100)` | Read-only view of one compose project: status, services running, update flag, and each container's state, health, image and ports with what needs a look. `container` (a container of that project) adds its recent log lines (max 500) through the same collector as `arcane_logs`, so `LOGS_ENABLED`, `LOGS_EXCLUDE`, redaction and the output cap apply; a container of another project is rejected. Restart, redeploy, upgrade and stop commands are display-only hand-offs, left out for this server's own project. Runs `projects get` and `containers list`. See [Interactive screens](#status-board-mcp-apps). |
+| `arcane_status_board(env_id?)` | Read-only status board: every environment's projects and containers with state, health, uptime and update flags, things that need a look listed first. In Claude apps that render interactive connectors it shows as a live board ([MCP Apps](#interactive-screens-mcp-apps)); everywhere else, including Claude Code, it returns the same information as text. It only runs `projects list` and `containers list`, through the same policy, redaction and audit as `arcane_run`. |
+| `arcane_updates_board(env_id?)` | Read-only update review for one environment: containers and projects with a newer image, the latest version, heuristic risk tags (moving tag, database, core infra), images Arcane can't check, and the Auto Update job state. Each item shows the `arcane_run` command that would update it, display-only: it is never run and the user pastes it into chat. Runs `containers list`, `projects list` and `jobs list`. See [Interactive screens](#interactive-screens-mcp-apps). |
+| `arcane_disk_board(env_id?, volume?)` | Read-only disk review for one environment: volume sizes with who-uses-it flags, unused images, stopped containers, and cleanup candidates (unreferenced named volumes, the empty anonymous volumes as one group, unused images; volumes that look like data get a keep hint and this server's own volumes are never candidates). Each candidate shows the `arcane_run` command that would remove it, display-only and marked "asks first". `volume` adds `volumes usage`. Runs `volumes sizes`, `images list`, `images counts`, `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
+| `arcane_vuln_board(env_id?, image?)` | Read-only vulnerability review for one environment: the scan summary and the images with critical or high CVEs, ranked running first (top 50), plus how many images were never scanned. `image` adds that image's critical/high CVEs and display-only hand-offs to scan it, update its containers, or (as a template that needs your reason) ignore a CVE. CVE titles are third-party scan data. Runs `images vulnerabilities summary` / `image`, `images list`, `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
+| `arcane_project_view(project, env_id?, container?, tail=100)` | Read-only view of one compose project: status, services running, update flag, and each container's state, health, image and ports with what needs a look. `container` (a container of that project) adds its recent log lines (max 500) through the same collector as `arcane_logs`, so `LOGS_ENABLED`, `LOGS_EXCLUDE`, redaction and the output cap apply; a container of another project is rejected. Restart, redeploy, upgrade and stop commands are display-only hand-offs, left out for this server's own project. Runs `projects get` and `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_playbook(name?)` | Lists the bundled playbooks (with when to use each), or returns one in full. The server's instructions and this tool's description tell Claude to call it before updates, cleanup, CVE review, GitOps syncs, triage or GitHub deploys. The same playbooks are also exposed as MCP prompts (slash commands in clients that support them). |
 | `arcane_project_compose(project, compose?, env_id?, confirm=false)` | Reads a project's compose file, or replaces it with the full new content. A write first returns `needs_confirmation` with a diff, and only runs with `confirm=true`. The project's `.env` is never read or written here, and nothing is redeployed. |
 | `arcane_project_create(project, compose, env_id?, env_values?, env_hints?, confirm=false)` | Creates a new project from compose content. The server generates its `.env` from the compose file's `${VAR}` references: non-secret settings from `env_values` (TZ, PUID, domains, paths) or the compose default, and `CHANGE_ME` for anything that looks like a credential, so no secret passes through chat. Previews first (`needs_confirmation`), runs only with `confirm=true`, refuses existing projects, and doesn't deploy. `arcane_project_compose` then reports `env_unfilled` (names only) until the user fills the values in the Arcane UI. |
@@ -337,19 +337,37 @@ Authentication has two modes:
 
 Never expose this server to the internet without one of these. It can stop and delete your containers.
 
-### Status board (MCP Apps)
+### Interactive screens (MCP Apps)
 
-`arcane_status_board` carries an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
-view (`ui://arcane-cli-mcp/status-board.html`, a single self-contained HTML file in
-[`ui/`](src/arcane_mcp/ui/status_board.html)). Hosts that support MCP Apps render it as a board with
-per-environment counts, projects and containers; it follows the host's light or dark theme and fits a
-phone. It is read-only by design: it loads nothing from the network, writes all Arcane data as plain text,
-and its only button besides "Expand" is **Refresh**, which calls `arcane_status_board` again. There is no
-UI path to `confirm=true` or `allow_self`; changes still go through the chat and `arcane_run`'s
-confirmation rules.
+Five tools carry an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) view, each a
+single self-contained HTML page in [`ui/`](src/arcane_mcp/ui/) (shared styles and bridge code are inlined
+at load time by `load_view`, so there is no build step):
 
-To try it, ask Claude something like "show me the Arcane status board" in claude.ai, the desktop app or the
-mobile apps with this connector enabled. Claude Code and other text-only clients get the text summary.
+| Tool | View | What you can do in it |
+| --- | --- | --- |
+| `arcane_status_board` | `ui://arcane-cli-mcp/status-board.html` | Board of environments, projects and containers; "needs a look only" toggle. |
+| `arcane_updates_board` | `ui://arcane-cli-mcp/updates-board.html` | Filter All / Risky / Errors, text filter, sortable table; a row expands to its command. Risk tags are labelled "heuristic". |
+| `arcane_vuln_board` | `ui://arcane-cli-mcp/vuln-board.html` | Severity filter, "running only", sortable images; click an image for its CVE table (with "fix available") and next-step commands. |
+| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. |
+| `arcane_project_view` | `ui://arcane-cli-mcp/project-view.html` | Expandable containers of one project, "Recent logs" per container with a client-side line filter. |
+
+Hosts that support MCP Apps render them; they follow the host's light or dark theme and fit a phone.
+Claude Code and other text-only clients get the same information as text, so every tool is useful without
+the view. The views are read-only by design:
+
+- A view loads nothing from the network, writes all Arcane data as plain text (never as HTML), and may only
+  call **its own tool**. Refresh and every drill-down are just extra arguments to that tool (`image`,
+  `volume`, `container`, `tail`), which has no `confirm`, `allow_self` or message parameter.
+- Where a screen suggests an action it shows a **hand-off**: the `arcane_run` call as text with a Copy
+  button (if the host blocks the clipboard, the text is selected for Ctrl/Cmd+C), marked "routine" or
+  "asks first" using the same policy `arcane_run` applies. Nothing in the server or the view runs it; you
+  paste it into chat, where Claude asks before running anything that changes data. For this MCP server's own
+  project and containers the view says to use the Arcane UI instead.
+- Everything the screens run goes through `CliRunner` (or the log collector), restricted to read-only
+  commands, so redaction, audit logging and output caps apply as for `arcane_run`.
+
+To try one, ask Claude something like "show me the Arcane status board" or "review my pending updates" in
+claude.ai, the desktop app or the mobile apps with this connector enabled.
 
 ### Claude Code (local)
 
