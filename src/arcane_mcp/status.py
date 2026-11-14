@@ -14,22 +14,13 @@ from typing import Any
 
 from . import policy
 from .cli import CliRunner
+from .screens._common import _items, _pick  # noqa: F401 - shared with the screens, re-exported here
 
 Item = dict[str, Any]
 
 CONTAINER_FIELDS = ("name", "image", "image_untagged", "state", "status", "health", "hasUpdate")
 PROJECT_FIELDS = ("name", "status", "running", "hasUpdate", "imagesWithUpdates", "updateErrors")
 MAX_ATTENTION_LINES = 15
-
-
-def _items(result: Item) -> list[Item]:
-    data = result.get("data")
-    items = data.get("data") if isinstance(data, dict) else data
-    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
-
-
-def _pick(item: Item, fields: tuple[str, ...]) -> Item:
-    return {k: item[k] for k in fields if item.get(k) not in (None, "", [], {})}
 
 
 def container_issues(c: Item) -> list[str]:
