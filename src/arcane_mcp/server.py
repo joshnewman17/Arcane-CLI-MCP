@@ -11,11 +11,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from importlib import resources
 from typing import Any, TextIO, TypeVar
 
 import anyio.to_thread
+from mcp.server.apps import Apps
 from mcp.server.mcpserver import Context, MCPServer
-from mcp_types import ToolAnnotations
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -30,6 +32,7 @@ from .config import ConfigError, Settings, load_settings, write_cli_config
 from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
+from .status import StatusBoard, render_text
 
 log = logging.getLogger("arcane_mcp")
 
@@ -37,12 +40,14 @@ HEALTH_CACHE_S = 60
 # Set by AuthMiddleware after the Access JWT is verified; any client-supplied copy is stripped first.
 USER_HEADER = "x-arcane-cli-mcp-user"
 T = TypeVar("T")
+STATUS_BOARD_URI = "ui://arcane-cli-mcp/status-board.html"
 
 INSTRUCTIONS = """\
 Manage a Docker homelab through Arcane (https://getarcane.app) via the official arcane-cli.
 
 Workflow:
 - Call arcane_environments first when more than one environment may exist, and pass env_id explicitly.
+- For "how is everything running" / "what's down or needs updating", call arcane_status_board (read-only).
 - Use arcane_cli_help to discover subcommands and flags before guessing; the CLI is young and flags change.
   For how Arcane works or how to set something up (concepts, guides, settings), use arcane_docs.
 - Destructive commands return needs_confirmation=true. That means STOP and ask the user to approve
@@ -245,6 +250,21 @@ Examples:
 - {"page": "get-started/installation"}
 """
 
+STATUS_DESCRIPTION = """\
+Read-only status board for the whole homelab: every Arcane environment with its projects and
+containers, their state, health, uptime and whether an image update is available. Use it when the
+user asks how things are running, what's down or unhealthy, or what needs updating. In Claude apps
+that support interactive connectors it renders as a live board; elsewhere the text answer lists the
+counts and everything that needs a look. It never changes anything; to act on what it shows, use
+arcane_run (and follow its confirmation rules).
+
+- env_id: an environment id or name to show only that one; omit it for every environment.
+
+Examples:
+- {}
+- {"env_id": "homelab"}
+"""
+
 ENV_DESCRIPTION = """\
 List Arcane environments (Docker hosts) as a small payload of {id, name, status}, plus the server's
 default env_id. Call this first and pass the chosen id (or the environment's name) as `env_id` to
@@ -283,7 +303,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     docs = docs or DocsClient(settings, redactor, audit)
 
     playbooks = playbooks if playbooks is not None else Playbooks()
-    mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS)
+    status_board = StatusBoard(runner)
 
     def as_caller(ctx: Context | None, fn: Callable[[], T]) -> T:
         """Run ``fn`` with the verified caller (if any) attached to its audit records."""
@@ -297,6 +317,33 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
             return fn()
         finally:
             current_user.reset(token)
+
+    # MCP Apps (io.modelcontextprotocol/ui): hosts that support it render the board's HTML view from
+    # structuredContent; every other client gets the plain-text content. The view is read-only and
+    # can only call this same tool again (Refresh).
+    apps = Apps()
+
+    @apps.tool(
+        resource_uri=STATUS_BOARD_URI,
+        name="arcane_status_board",
+        title="Arcane status board",
+        description=STATUS_DESCRIPTION,
+        annotations=ToolAnnotations(title="Arcane status board", read_only_hint=True, open_world_hint=False),
+    )
+    def arcane_status_board(env_id: str | None = None, ctx: Context | None = None) -> CallToolResult:
+        board = as_caller(ctx, lambda: status_board.collect(env_id))
+        return CallToolResult(content=[TextContent(type="text", text=render_text(board))],
+                              structured_content=board, is_error=not board.get("ok"))
+
+    apps.add_html_resource(
+        STATUS_BOARD_URI,
+        resources.files("arcane_mcp").joinpath("ui/status_board.html").read_text(encoding="utf-8"),
+        name="arcane-status-board",
+        title="Arcane status board",
+        description="Read-only board of Arcane environments, projects and containers.",
+    )
+
+    mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS, extensions=[apps])
 
     @mcp.tool(
         name="arcane_run",

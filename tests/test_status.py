@@ -1,0 +1,189 @@
+"""arcane_status_board: the read-only board, its text fallback and its MCP Apps view."""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from mcp import Client
+
+from arcane_mcp.server import STATUS_BOARD_URI, build_server
+from arcane_mcp.status import StatusBoard, render_text
+
+from .conftest import API_KEY
+from .test_shaping import cli  # noqa: F401 - fixture
+
+HTML = (Path(__file__).parent.parent / "src" / "arcane_mcp" / "ui" / "status_board.html").read_text()
+
+
+def container(name, project=None, state="running", status="Up 2 days", health=None, has_update=False, image=None):
+    labels = {"com.docker.compose.project": project, "com.docker.compose.service": name} if project else {}
+    if health:
+        status = f"{status} ({health})"
+    return {"id": f"{name}-0123456789abcdef", "names": [f"/{name}"], "image": image or f"example/{name}:latest",
+            "state": state, "status": status, "labels": labels, "updateInfo": {"hasUpdate": has_update},
+            "ports": [{"privatePort": 80, "publicPort": 8080, "type": "tcp"}]}
+
+
+def project(name, status="running", running=1, total=1, has_update=False):
+    return {"id": f"id-{name}", "name": name, "status": status, "runningCount": running, "serviceCount": total,
+            "updateInfo": {"hasUpdate": has_update}}
+
+
+PROJECTS = {"data": [project("immich", running=2, total=2), project("mealie", has_update=True),
+                     project("old", status="stopped", running=0)]}
+CONTAINERS = {"data": [
+    container("immich_server", "immich"),
+    container("immich_ml", "immich", health="unhealthy"),
+    container("mealie", "mealie", has_update=True),
+    container("watchtower", state="exited", status="Exited (0) 3 hours ago"),
+    container("tika"),
+    container("stray", "compose-by-hand"),
+]}
+
+
+@pytest.fixture
+def scripted(cli):  # noqa: F811
+    return cli(responses={("projects", "list"): (0, PROJECTS, ""), ("containers", "list"): (0, CONTAINERS, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"},
+                     {"id": "e5c1", "name": "AWS ARM Micro", "status": "offline"}])
+
+
+def test_board_groups_and_counts(runner, scripted):
+    board = StatusBoard(runner).collect()
+    assert board["ok"] and board["default_env_id"] == "0"
+    home, aws = board["environments"]
+    assert home["ok"] and home["counts"] == {"projects": 4, "containers": 6, "running": 5, "stopped": 1,
+                                             "unhealthy": 1, "updates": 1}
+    names = [p["name"] for p in home["projects"]]
+    # Projects that need a look come first; containers from a project Arcane doesn't manage are kept.
+    assert names == ["immich", "mealie", "old", "compose-by-hand"]
+    immich = home["projects"][0]
+    assert [c["name"] for c in immich["containers"]] == ["immich_ml", "immich_server"]
+    assert immich["containers"][0] == {"name": "immich_ml", "image": "example/immich_ml:latest",
+                                       "state": "running", "status": "Up 2 days (unhealthy)",
+                                       "health": "unhealthy", "hasUpdate": False, "issues": ["unhealthy"]}
+    assert home["projects"][1]["issues"] == ["update available"]
+    assert home["projects"][2]["issues"] == ["stopped"]
+    assert home["projects"][3]["external"] is True
+    assert [c["name"] for c in home["containers"]] == ["watchtower", "tika"]
+    assert home["containers"][0]["issues"] == ["exited"]
+    # Only the fields the board needs: no ids, ports, networks or labels.
+    assert not {"id", "ports", "networks", "labels"} & set(immich["containers"][1])
+    # The offline environment is reported but not queried.
+    assert aws == {"id": "e5c1", "name": "AWS ARM Micro", "status": "offline", "ok": False,
+                   "error": "environment is offline"}
+    assert all("--env" not in a or a[a.index("--env") + 1] == "0" for a in scripted.command_calls())
+    assert {tuple(a[:2]) for a in scripted.command_calls()} == {("projects", "list"), ("containers", "list")}
+
+
+def test_board_only_runs_read_only_list_commands(runner, scripted):
+    StatusBoard(runner).collect()
+    for args in scripted.command_calls():
+        assert args[:3] in (["projects", "list", "--all"], ["containers", "list", "--all"])
+        assert "--yes" not in args
+
+
+def test_single_environment_by_name(runner, scripted):
+    board = StatusBoard(runner).collect("homelab")
+    assert [e["id"] for e in board["environments"]] == ["0"]
+
+
+def test_unknown_environment(runner, scripted):
+    board = StatusBoard(runner).collect("nope")
+    assert board["ok"] is False and "unknown env_id" in board["error"] and board["environments"] == []
+    assert "unavailable" in render_text(board)
+
+
+def test_cli_failure_is_reported_per_environment(runner, cli):  # noqa: F811
+    cli(responses={("projects", "list"): (1, "", "Error\nconnection refused"),
+                   ("containers", "list"): (0, CONTAINERS, "")})
+    env = StatusBoard(runner).collect()["environments"][0]
+    assert env["ok"] is False and "connection refused" in env["error"]
+    assert env["counts"]["containers"] == 6  # what did load is still shown
+    assert "Partial data: connection refused" in render_text({"ok": True, "environments": [env]})
+
+
+def test_secrets_are_redacted(runner, cli):  # noqa: F811
+    leaky = container("leaky", status=f"Up 1 hour token={API_KEY}")
+    cli(responses={("projects", "list"): (0, {"data": []}, ""), ("containers", "list"): (0, {"data": [leaky]}, "")})
+    board = StatusBoard(runner).collect()
+    assert API_KEY not in json.dumps(board) and API_KEY not in render_text(board)
+
+
+def test_render_text(runner, scripted):
+    text = render_text(StatusBoard(runner).collect())
+    assert text.startswith("Arcane status, 2 environments")
+    assert "homelab [0]: 5/6 containers running, 1 stopped, 1 unhealthy, 1 with updates, 4 projects" in text
+    assert "- immich_ml (immich): unhealthy" in text
+    assert "- project mealie: update available" in text
+    assert "- watchtower: exited" in text
+    assert "AWS ARM Micro [e5c1]: not checked, environment is offline" in text
+    assert "Projects: immich running 2/2, mealie running 1/1, old stopped 0/1" in text
+
+
+def test_render_text_all_good(runner, cli):  # noqa: F811
+    cli(responses={("projects", "list"): (0, {"data": [project("a")]}, ""),
+                   ("containers", "list"): (0, {"data": [container("a", "a")]}, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    assert "Everything is running, healthy and up to date." in render_text(StatusBoard(runner).collect())
+
+
+# -- MCP Apps wiring ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_tool_is_linked_to_the_ui_resource(settings, scripted):
+    server = build_server(settings)
+    async with Client(server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        tool = tools["arcane_status_board"]
+        assert tool.meta["ui"]["resourceUri"] == STATUS_BOARD_URI
+        assert tool.annotations.read_only_hint is True
+        # Nothing on this tool can confirm or override a guard.
+        assert set(tool.input_schema["properties"]) == {"env_id"}
+        listed = {str(r.uri): r for r in (await c.list_resources()).resources}
+        assert listed[STATUS_BOARD_URI].mime_type == "text/html;profile=mcp-app"
+        read = await c.read_resource(STATUS_BOARD_URI)
+        assert read.contents[0].mime_type == "text/html;profile=mcp-app"
+        assert read.contents[0].text == HTML
+
+
+@pytest.mark.anyio
+async def test_tool_returns_text_and_structured_content(settings, scripted):
+    server = build_server(settings)
+    async with Client(server) as c:
+        r = await c.call_tool("arcane_status_board", {})
+    assert not r.is_error
+    assert r.content[0].type == "text" and "immich_ml (immich): unhealthy" in r.content[0].text
+    assert r.structured_content["environments"][0]["counts"]["unhealthy"] == 1
+
+
+@pytest.mark.anyio
+async def test_tool_error_is_flagged(settings, cli):  # noqa: F811
+    cli()
+    server = build_server(settings)
+    async with Client(server) as c:
+        r = await c.call_tool("arcane_status_board", {"env_id": "nope"})
+    assert r.is_error and "unknown env_id" in r.content[0].text
+
+
+# -- The view itself ------------------------------------------------------------------------------
+
+def test_view_is_self_contained_and_read_only():
+    # No external scripts, styles or network calls (the resource declares no CSP domains).
+    assert not re.search(r"<(script|link|img|iframe)[^>]+(src|href)=", HTML)
+    assert "fetch(" not in HTML and "XMLHttpRequest" not in HTML and "WebSocket" not in HTML
+    # Arcane data is only ever written with textContent.
+    assert "innerHTML" not in HTML and "insertAdjacentHTML" not in HTML and "document.write" not in HTML
+    # The only tool the view can call is the board itself, with nothing but env_id.
+    assert re.findall(r'request\("tools/call", \{ name: (\w+)', HTML) == ["TOOL"]
+    assert 'const TOOL = "arcane_status_board";' in HTML
+    assert "confirm" not in HTML and "allow_self" not in HTML
+    # It never posts into the chat.
+    assert "ui/message" not in HTML
