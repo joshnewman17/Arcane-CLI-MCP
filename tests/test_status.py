@@ -1,19 +1,17 @@
-"""arcane_status_board: the read-only board, its text fallback and its MCP Apps view."""
+"""arcane_status_board: the read-only board, its text fallback and its MCP Apps wiring (view checks: test_views)."""
 
 import json
-import re
-from pathlib import Path
 
 import pytest
 from mcp import Client
 
 from arcane_mcp.server import STATUS_BOARD_URI, build_server
 from arcane_mcp.status import StatusBoard, render_text
+from arcane_mcp.ui import load_view
 
 from .conftest import API_KEY
 from .test_shaping import cli  # noqa: F401 - fixture
 
-HTML = (Path(__file__).parent.parent / "src" / "arcane_mcp" / "ui" / "status_board.html").read_text()
 
 
 def container(name, project=None, state="running", status="Up 2 days", health=None, has_update=False, image=None):
@@ -151,7 +149,7 @@ async def test_tool_is_linked_to_the_ui_resource(settings, scripted):
         assert listed[STATUS_BOARD_URI].mime_type == "text/html;profile=mcp-app"
         read = await c.read_resource(STATUS_BOARD_URI)
         assert read.contents[0].mime_type == "text/html;profile=mcp-app"
-        assert read.contents[0].text == HTML
+        assert read.contents[0].text == load_view("status_board")
 
 
 @pytest.mark.anyio
@@ -171,19 +169,3 @@ async def test_tool_error_is_flagged(settings, cli):  # noqa: F811
     async with Client(server) as c:
         r = await c.call_tool("arcane_status_board", {"env_id": "nope"})
     assert r.is_error and "unknown env_id" in r.content[0].text
-
-
-# -- The view itself ------------------------------------------------------------------------------
-
-def test_view_is_self_contained_and_read_only():
-    # No external scripts, styles or network calls (the resource declares no CSP domains).
-    assert not re.search(r"<(script|link|img|iframe)[^>]+(src|href)=", HTML)
-    assert "fetch(" not in HTML and "XMLHttpRequest" not in HTML and "WebSocket" not in HTML
-    # Arcane data is only ever written with textContent.
-    assert "innerHTML" not in HTML and "insertAdjacentHTML" not in HTML and "document.write" not in HTML
-    # The only tool the view can call is the board itself, with nothing but env_id.
-    assert re.findall(r'request\("tools/call", \{ name: (\w+)', HTML) == ["TOOL"]
-    assert 'const TOOL = "arcane_status_board";' in HTML
-    assert "confirm" not in HTML and "allow_self" not in HTML
-    # It never posts into the chat.
-    assert "ui/message" not in HTML

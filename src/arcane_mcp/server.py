@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from importlib import resources
 from typing import Any, TextIO, TypeVar
 
 import anyio.to_thread
@@ -33,6 +32,7 @@ from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
 from .status import StatusBoard, render_text
+from .ui import load_view
 
 log = logging.getLogger("arcane_mcp")
 
@@ -350,7 +350,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     apps.add_html_resource(
         STATUS_BOARD_URI,
-        resources.files("arcane_mcp").joinpath("ui/status_board.html").read_text(encoding="utf-8"),
+        load_view("status_board"),
         name="arcane-status-board",
         title="Arcane status board",
         description="Read-only board of Arcane environments, projects and containers.",
