@@ -30,6 +30,7 @@ Arcane instance (LAN)
 | `arcane_api_get(path, query?, fields?, compact=true)` | Read-only `GET /api/...` escape hatch for data the CLI doesn't expose. The spec lives at `/api/openapi.json`. `fields` keeps only the named (dotted) fields; `compact` reuses the list summaries for matching paths. |
 | `arcane_environments()` | `{id, name, status}` for each environment, so Claude can pick an `env_id`. Every tool accepts the environment's id or its name; an unknown one is rejected with the list of known environments (cached for 5 minutes). |
 | `arcane_logs(container? \| project?, env_id?, tail=100, since?, grep?, case_sensitive=false)` | Read-only log collection for one container (name or id) or every container of a compose project. Arcane can only download a whole log, so the server streams it and returns just the last `tail` lines (max 2000) that match `since` (`30m`, `2h`, `1d` or ISO-8601) and `grep` (regex). ANSI codes are stripped, secrets redacted, and the oldest lines dropped if the output is too large. |
+| `arcane_status_board(env_id?)` | Read-only status board: every environment's projects and containers with state, health, uptime and update flags, things that need a look listed first. In Claude apps that render interactive connectors it shows as a live board ([MCP Apps](#status-board-mcp-apps)); everywhere else, including Claude Code, it returns the same information as text. It only runs `projects list` and `containers list`, through the same policy, redaction and audit as `arcane_run`. |
 | `arcane_playbook(name?)` | Lists the bundled playbooks (with when to use each), or returns one in full. The server's instructions and this tool's description tell Claude to call it before updates, cleanup, CVE review, GitOps syncs, triage or GitHub deploys. The same playbooks are also exposed as MCP prompts (slash commands in clients that support them). |
 | `arcane_project_compose(project, compose?, env_id?, confirm=false)` | Reads a project's compose file, or replaces it with the full new content. A write first returns `needs_confirmation` with a diff, and only runs with `confirm=true`. The project's `.env` is never read or written here, and nothing is redeployed. |
 | `arcane_project_create(project, compose, env_id?, env_values?, env_hints?, confirm=false)` | Creates a new project from compose content. The server generates its `.env` from the compose file's `${VAR}` references: non-secret settings from `env_values` (TZ, PUID, domains, paths) or the compose default, and `CHANGE_ME` for anything that looks like a credential, so no secret passes through chat. Previews first (`needs_confirmation`), runs only with `confirm=true`, refuses existing projects, and doesn't deploy. `arcane_project_compose` then reports `env_unfilled` (names only) until the user fills the values in the Arcane UI. |
@@ -331,6 +332,20 @@ Authentication has two modes:
   `Authorization: Bearer $MCP_AUTH_TOKEN`.
 
 Never expose this server to the internet without one of these. It can stop and delete your containers.
+
+### Status board (MCP Apps)
+
+`arcane_status_board` carries an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
+view (`ui://arcane-cli-mcp/status-board.html`, a single self-contained HTML file in
+[`ui/`](src/arcane_mcp/ui/status_board.html)). Hosts that support MCP Apps render it as a board with
+per-environment counts, projects and containers; it follows the host's light or dark theme and fits a
+phone. It is read-only by design: it loads nothing from the network, writes all Arcane data as plain text,
+and its only button besides "Expand" is **Refresh**, which calls `arcane_status_board` again. There is no
+UI path to `confirm=true` or `allow_self`; changes still go through the chat and `arcane_run`'s
+confirmation rules.
+
+To try it, ask Claude something like "show me the Arcane status board" in claude.ai, the desktop app or the
+mobile apps with this connector enabled. Claude Code and other text-only clients get the text summary.
 
 ### Claude Code (local)
 
