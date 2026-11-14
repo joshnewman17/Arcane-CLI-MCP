@@ -147,8 +147,6 @@ READONLY_DENY = [
     ["updater", "run"],
     ["webhooks", "trigger", "tok"],
     ["variables", "sync"],
-    ["containers", "brand-new-verb"],  # default deny for unknown commands
-    ["newgroup", "list"],
     ["podman", "autoupdate"],
     ["podman", "pods", "restart", "p"],
 ]
@@ -164,8 +162,9 @@ def test_readonly_denies(args):
     r = ev(*args, readonly=True, confirm=True)
     assert r.decision is Decision.BLOCK
     assert "read-only" in r.reason
-    # ...but they are fine (no confirm needed) in normal mode
-    assert ev(*args).decision is Decision.ALLOW
+    # ...in normal mode routine operations run, everything else asks for confirmation
+    expected = Decision.ALLOW if r.command_path in policy.ROUTINE else Decision.NEEDS_CONFIRM
+    assert ev(*args).decision is expected
 
 
 def test_every_readonly_rule_is_a_known_command():
@@ -265,7 +264,7 @@ def test_args_must_be_strings():
 
 
 def test_empty_command_rejected():
-    with pytest.raises(PolicyError, match="No command"):
+    with pytest.raises(PolicyError, match="command words"):
         ev("--all")
 
 
@@ -298,5 +297,5 @@ def test_every_policy_rule_targets_a_real_command():
     for table in (policy.BLOCKED, policy.READONLY, policy.CONFIRM):
         for rule in table:
             assert rule.prefix in policy.KNOWN_COMMANDS, rule.prefix
-    for path in policy.LONG_RUNNING | policy.FORCE_SHORT_F:
+    for path in policy.LONG_RUNNING | policy.FORCE_SHORT_F | policy.ROUTINE | policy.RUNNABLE_GROUPS:
         assert path in policy.KNOWN_COMMANDS, path

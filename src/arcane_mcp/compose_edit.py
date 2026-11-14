@@ -10,6 +10,10 @@ private temp file of its own and runs ``projects update -f`` on exactly that fil
 - Writes need ``confirm=true``. Without it the result is ``needs_confirmation`` with a diff
   against the current file. They're blocked in read-only mode.
 - Content is validated as a YAML mapping with ``services`` before anything is sent.
+- Settings that give a container control of the Docker host (privileged mode, host PID namespace,
+  dangerous capabilities, mounts of the Docker socket or system paths; see ``hostsafety``) are refused,
+  even with ``confirm=true``. A write is refused only for such settings it *adds*, so editing a stack
+  that already has one keeps working; ``create`` refuses them outright.
 - The project is not redeployed: that stays a separate, visible step.
 
 ``create`` makes a new project the same way (``projects create -f <compose> --env-file <env>``). Its
@@ -32,6 +36,7 @@ from typing import Any
 
 import yaml
 
+from . import hostsafety
 from .api import ApiClient
 from .audit import REDACTED, AuditLog, Redactor
 from .cli import CliRunner, parse_json, tail
@@ -54,6 +59,20 @@ _SECRET_NAME = re.compile(
     r"auth|salt|hash|cookie|session|license|dsn|webhook)"
 )
 _VALUE_CHARS = re.compile(r"^[^\r\n\x00]*$")
+
+
+def parse_env(text: str) -> dict[str, str]:
+    """Variables in a .env text (later lines win), with surrounding quotes removed."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        m = _ENV_LINE.match(line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        value = m.group(2)
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        out[m.group(1)] = value
+    return out
 
 
 def is_secret_name(name: str) -> bool:
@@ -180,18 +199,23 @@ class ComposeEditor:
         """Redact a generated .env for display, leaving placeholder lines readable."""
         return "\n".join(line if unfilled(line) else self.redactor.text(line) for line in env.split("\n"))
 
-    def _env_unfilled(self, env: str, project_id: str) -> list[str] | None:
-        """Placeholder names still in the project's .env, or None if it can't be checked.
-
-        Reads the raw .env server-side; only variable names leave this method, never values.
-        """
+    def _env_content(self, env: str, project_id: str) -> str | None:
+        """The project's raw .env, server-side only. None if it can't be read."""
         try:
             data = self.api.get_private(f"/api/environments/{env}/projects/{project_id}/compose")
             data = data.get("data", data) if isinstance(data, dict) else {}
             content = data.get("envContent") if isinstance(data, dict) else None
         except Exception:  # noqa: BLE001 - best effort; never surface raw content in errors
             return None
-        return unfilled(content) if isinstance(content, str) else []
+        return content if isinstance(content, str) else ""
+
+    def _env_unfilled(self, env: str, project_id: str) -> list[str] | None:
+        """Placeholder names still in the project's .env, or None if it can't be checked.
+
+        Only variable names leave this method, never values.
+        """
+        content = self._env_content(env, project_id)
+        return None if content is None else unfilled(content)
 
     @staticmethod
     def validate(compose: Any) -> None:
@@ -213,6 +237,20 @@ class ComposeEditor:
             raise ValueError(f"compose is not valid YAML: {str(exc).splitlines()[0]}") from exc
         if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict) or not doc["services"]:
             raise ValueError("compose must be a mapping with a non-empty 'services' section")
+
+    @staticmethod
+    def host_risks(compose: str, env_text: str | None) -> list[str]:
+        """Host-takeover settings in ``compose``, resolving variables from a .env text (values never leave)."""
+        return hostsafety.compose_risks(yaml.safe_load(compose), parse_env(env_text or ""))
+
+    def _refuse_risks(self, audit: dict[str, Any], risks: list[str], what: str) -> dict[str, Any]:
+        self.audit.record(**audit, outcome="blocked", reason="host-level settings: " + "; ".join(risks))
+        return {
+            "ok": False, "blocked": True, "risks": risks,
+            "error": (f"{what} settings that give a container control of the Docker host. These can't be approved "
+                      "through MCP, even with confirm=true. If the user really needs them, they can make this "
+                      "change in the Arcane web UI. Otherwise remove them and try again."),
+        }
 
     # -- tool entry points -----------------------------------------------------------------------
 
@@ -256,6 +294,15 @@ class ComposeEditor:
 
         digest = hashlib.sha256(compose.encode()).hexdigest()[:16]
         audit.update(sha256=digest, bytes=len(compose.encode()))
+        if compose != current["compose"]:
+            env_text = self._env_content(env, current["project_id"])
+            try:
+                before = set(self.host_risks(current["compose"], env_text))
+            except yaml.YAMLError:
+                before = set()
+            added = [r for r in self.host_risks(compose, env_text) if r not in before]
+            if added:
+                return self._refuse_risks(audit, added, "This change adds")
         diff = "\n".join(difflib.unified_diff(
             current["compose"].splitlines(), compose.splitlines(),
             f"{project}/{current['compose_file'] or 'compose.yaml'} (current)", f"{project} (new)", lineterm="", n=2,
@@ -328,6 +375,10 @@ class ComposeEditor:
             self.audit.record(**audit, outcome="rejected", reason="project exists")
             return {"ok": False, "error": f"Project {project!r} already exists. Use arcane_project_compose to "
                                           "change its compose file."}
+
+        risks = self.host_risks(compose, env_text)
+        if risks:
+            return self._refuse_risks(audit, risks, "This compose file has")
 
         doc = yaml.safe_load(compose)
         services = list(doc["services"])

@@ -6,13 +6,17 @@ subcommand words of an ``arcane-cli`` invocation, e.g. ``("projects", "destroy")
 
 Evaluation order (first match wins):
 
-1. Argument sanitisation: confirmation and output flags are stripped, and
-   unsafe flags are rejected (see ``sanitize_args``).
+1. Argument sanitisation: confirmation and output flags are stripped, unsafe
+   flags are rejected, and the command words must come first, spelled out in
+   full (see ``sanitize_args``). This keeps the path the policy sees identical
+   to the command the CLI will run.
 2. ``BLOCKED``: always rejected, even with ``confirm=true`` ("do it in the UI").
+   So are container settings that hand over the Docker host (``host_takeover``).
 3. Read-only mode: when ``ARCANE_MCP_READONLY=true``, only ``READONLY`` paths
    run. Everything else is denied by default.
-4. ``CONFIRM``, plus any command whose final word is in ``CONFIRM_VERBS``:
-   these need ``confirm=true``. Without it the command does not run.
+4. ``READONLY`` and ``ROUTINE`` paths run without confirmation. Every other
+   command needs ``confirm=true`` (default deny); ``CONFIRM`` only supplies a
+   more specific reason for some of them.
 
 Verified against ``arcane-cli`` v2.17.0 ``--help``. Re-check this file when you
 bump ``ARCANE_CLI_VERSION``; ``tests/test_policy.py`` covers every rule.
@@ -23,6 +27,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum
+
+from . import hostsafety
 
 Path = tuple[str, ...]
 
@@ -81,6 +87,12 @@ BLOCKED: tuple[Rule, ...] = (
         unless_flags=("--check", "--status"),
     ),
     Rule(_p("generate"), "Generating secrets and certificates is out of scope."),
+    # Connections to Docker hosts and backup storage carry credentials and decide where data goes.
+    Rule(_p("environments create"), f"Adding Docker hosts is out of scope. {_UI}"),
+    Rule(_p("environments update"), f"Changing a Docker host connection is out of scope. {_UI}"),
+    Rule(_p("environments switch"), "The CLI config is managed by the MCP server. Pass `env_id` instead."),
+    Rule(_p("admin backups s3 create"), f"Backup storage credentials are out of scope. {_UI}"),
+    Rule(_p("admin backups s3 update"), f"Backup storage credentials are out of scope. {_UI}"),
     # Local filesystem of the MCP container.
     Rule(_p("images upload"), _LOCAL_FS),
     Rule(_p("images export"), _LOCAL_FS),
@@ -104,7 +116,8 @@ READONLY: tuple[Rule, ...] = tuple(
     Rule(_p(s))
     for s in (
         "activities get", "activities list",
-        "admin backups discover", "admin backups list", "admin backups s3 get", "admin backups s3 list",
+        "admin backups discover", "admin backups list", "admin backups policies",
+        "admin backups s3 get", "admin backups s3 list",
         "admin events list", "admin events stats", "admin notifications settings get",
         "auth me",
         "config path", "config test",
@@ -112,7 +125,8 @@ READONLY: tuple[Rule, ...] = tuple(
         "doctor",
         "environments get", "environments list", "environments test", "environments version",
         "gitops files", "gitops get", "gitops list", "gitops status",
-        "images attestations", "images builds get", "images counts", "images get", "images history",
+        "images attestations", "images builds", "images builds get", "images counts", "images get",
+        "images history",
         "images list", "images search", "images updates summary",
         "images vulnerabilities ignored", "images vulnerabilities image", "images vulnerabilities list",
         "images vulnerabilities status", "images vulnerabilities summary",
@@ -124,11 +138,13 @@ READONLY: tuple[Rule, ...] = tuple(
         "repos branches", "repos files", "repos get", "repos list", "repos test",
         "settings list", "settings public",
         "system info",
-        "templates content", "templates get", "templates list",
+        "templates content", "templates default", "templates get", "templates list",
+        "templates registries",
         "updater history", "updater status",
         "variables list",
         "version",
-        "volumes backups files", "volumes backups list", "volumes counts", "volumes get", "volumes list",
+        "volumes backups files", "volumes backups list", "volumes backups policy", "volumes counts",
+        "volumes get", "volumes list",
         "volumes sizes", "volumes usage", "volumes workspace cat",
         "webhooks list",
         "podman status", "podman pods list", "podman pods inspect", "podman quadlets list", "podman quadlets get",
@@ -140,7 +156,24 @@ READONLY: tuple[Rule, ...] = tuple(
     Rule(_p("podman autoupdate"), requires_flags=("--dry-run",)),
 )
 
-# --- 4. Require confirm=true ---------------------------------------------------
+# --- 4. Routine changes that run without confirm=true ---------------------------
+# Day-to-day operations the playbooks use: start/stop/restart, pull and redeploy, update checks and scans.
+# They don't delete data and are easy to undo. Everything else outside READONLY needs confirm=true.
+# (Aimed at the MCP server itself, these still need confirm=true and allow_self=true; see SELF_MUTATING.)
+ROUTINE: frozenset[Path] = frozenset(
+    _p(s)
+    for s in (
+        "containers start", "containers stop", "containers restart", "containers pause", "containers unpause",
+        "containers update", "containers redeploy",
+        "projects up", "projects redeploy", "projects restart", "projects pull", "projects upgrade",
+        "images pull", "images updates check", "images vulnerabilities scan",
+        "gitops sync", "activities cancel", "system convert",
+    )
+)
+
+# --- 5. Specific reasons for confirm=true ----------------------------------------
+# Default reason for commands that change something and aren't listed here.
+CONFIRM_DEFAULT_REASON = "This command changes your setup and isn't on the routine list."
 CONFIRM: tuple[Rule, ...] = (
     Rule(_p("projects destroy"), "Removes the project's containers and, by default, its files."),
     Rule(_p("projects down"), "Stops every service in the project."),
@@ -158,7 +191,7 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("activities clear"), "Clears activity history."),
 )
 
-# Any command whose final word is one of these also needs confirm=true.
+# Commands whose final word is one of these get the "removes data" reason.
 CONFIRM_VERBS = frozenset({"delete", "remove", "prune", "destroy", "clear", "restore"})
 
 # Commands that stream progress and can run for a long time (LONG_TIMEOUT_S).
@@ -253,6 +286,12 @@ podman status
 """.replace("\n", "").split(";")
     if s.strip()
 )
+
+# Command groups: paths that have subcommands of their own.
+GROUPS: frozenset[Path] = frozenset(c[:-1] for c in KNOWN_COMMANDS if len(c) > 1)
+# Groups that also run on their own with positional arguments or value flags. After any other group, the
+# next word must be one of its subcommands, so an alias or a flag placed early can't change which command runs.
+RUNNABLE_GROUPS: frozenset[Path] = frozenset({_p("images builds"), _p("volumes backups policy")})
 
 # --- Argument sanitisation tables ---------------------------------------------
 
@@ -353,8 +392,25 @@ def positionals(args: list[str], path: Path) -> list[str]:
     return [a for a in args[len(path):] if not a.startswith("-")]
 
 
+_SHORT = re.compile(r"^-[A-Za-z]")
+
+
 def _flag_name(token: str) -> str:
-    return token.split("=", 1)[0] if token.startswith("-") else ""
+    """The flag a token sets: ``--name=v`` -> ``--name``; ``-fVALUE`` / ``-f=v`` -> ``-f`` (pflag's attached form)."""
+    if token.startswith("--"):
+        return token.split("=", 1)[0]
+    if _SHORT.match(token):
+        return token[:2]
+    return ""
+
+
+def _inline_value(token: str) -> str | None:
+    """The value attached to a flag token (``--a=v``, ``-a=v``, ``-av``), or None."""
+    if token.startswith("--"):
+        return token.split("=", 1)[1] if "=" in token else None
+    if _SHORT.match(token) and len(token) > 2:
+        return token[3:] if token[2] == "=" else token[2:]
+    return None
 
 
 def _matches(path: Path, rule: Rule) -> bool:
@@ -363,6 +419,47 @@ def _matches(path: Path, rule: Rule) -> bool:
 
 def _has_flag(args: list[str], names: tuple[str, ...]) -> bool:
     return any(_flag_name(a) in names for a in args)
+
+
+def check_command_shape(args: list[str]) -> None:
+    """Require the full command words first, so the CLI runs exactly the command the policy checked.
+
+    The CLI's parser skips flags while it looks for subcommands and also accepts aliases, so
+    ``group --flag sub`` or an abbreviated subcommand would otherwise run a different command than the
+    one the policy saw.
+    """
+    if not args:
+        return
+    if args[0].startswith("-"):
+        raise PolicyError("Start with the command words, then the flags, e.g. ['containers', 'list', '--all'].")
+    path = command_path(args)
+    if path not in KNOWN_COMMANDS:
+        raise PolicyError(
+            f"`{args[0]}` is not an arcane-cli command group. Use the full names that arcane_cli_help lists "
+            "(aliases and abbreviations aren't accepted)."
+        )
+    if path not in GROUPS:
+        return
+    rest = args[len(path):]
+    if not rest:
+        return
+    children = {c[-1] for c in KNOWN_COMMANDS if len(c) == len(path) + 1 and c[: len(path)] == path}
+    where = " ".join(path)
+    if not rest[0].startswith("-") and path not in RUNNABLE_GROUPS:
+        raise PolicyError(
+            f"`{rest[0]}` is not a subcommand of `{where}`. Use the full name from arcane_cli_help "
+            f"(one of: {', '.join(sorted(children))}); aliases and abbreviations aren't accepted."
+        )
+    if path in RUNNABLE_GROUPS:
+        # The group takes its own arguments; only a subcommand name further on would change the command.
+        misplaced = [a for a in rest if not a.startswith("-") and a in children]
+    else:
+        misplaced = [a for a in rest[1:] if not a.startswith("-")]
+    if misplaced:
+        example = ", ".join(f"'{w}'" for w in (*path, "<subcommand>"))
+        raise PolicyError(
+            f"Put flags after the full command: the command words must come first, e.g. [{example}, ..., '--flag']."
+        )
 
 
 def check_tokens(args: list[str]) -> None:
@@ -385,6 +482,7 @@ def sanitize_args(args: list[str]) -> tuple[list[str], list[str]]:
     check_tokens(args)
     if args and args[0] in {"arcane-cli", "arcane"}:
         raise PolicyError("Do not include the binary name; start with the command group, e.g. ['containers', 'list'].")
+    check_command_shape(args)
     path = command_path(args)
     clean: list[str] = []
     stripped: list[str] = []
@@ -392,10 +490,11 @@ def sanitize_args(args: list[str]) -> tuple[list[str], list[str]]:
     while i < len(args):
         tok = args[i]
         name = _flag_name(tok)
-        has_inline_value = "=" in tok
+        has_inline_value = _inline_value(tok) is not None
         if name in REJECT_FLAGS:
             raise PolicyError(REJECT_FLAGS[name])
-        if re.match(r"^-[A-Za-z]{2,}$", tok):
+        attached_value = path in _CONTAINER_SPEC_COMMANDS and name in _SHORT_WITH_VALUE
+        if re.match(r"^-[A-Za-z]{2,}$", tok) and not attached_value:
             # Bundled short flags like `-yf` would hide --yes/--force from the checks above.
             raise PolicyError(f"Combined short flags ({tok}) are not supported; pass each flag separately.")
         if name == "-f" and path in FORCE_SHORT_F:
@@ -428,6 +527,37 @@ def sanitize_args(args: list[str]) -> tuple[list[str], list[str]]:
     return clean, stripped
 
 
+# Short flags of ``containers create`` that take a value, so ``-eKEY`` is a value, not a bundle of short flags.
+_SHORT_WITH_VALUE = frozenset({"-e", "-l", "-p", "-v"})
+
+_BOOL_FALSE = {"false", "0", "f"}
+# Commands whose flags can create a container with host-level settings.
+_CONTAINER_SPEC_COMMANDS: frozenset[Path] = frozenset({_p("containers create")})
+
+
+def host_takeover(path: Path, args: list[str]) -> str | None:
+    """Why a command's flags would give a container control of the Docker host, or None."""
+    if path not in _CONTAINER_SPEC_COMMANDS:
+        return None
+    i = len(path)
+    while i < len(args):
+        tok = args[i]
+        name = _flag_name(tok)
+        value = _inline_value(tok)
+        if name == "--privileged":
+            if value is None or value.strip().lower() not in _BOOL_FALSE:
+                return "runs the container in privileged mode"
+        elif name in ("-v", "--volume"):
+            if value is None and i + 1 < len(args):
+                i += 1
+                value = args[i]
+            reason = hostsafety.dangerous_mount((value or "").split(":", 1)[0])
+            if reason:
+                return reason
+        i += 1
+    return None
+
+
 def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
     clean, stripped = sanitize_args(args)
     path = command_path(clean)
@@ -447,21 +577,31 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
     if is_help:
         return result(Decision.ALLOW)
 
-    if readonly:
-        allowed = any(
-            path == rule.prefix and (not rule.requires_flags or _has_flag(clean, rule.requires_flags))
-            for rule in READONLY
+    takeover = host_takeover(path, clean)
+    if takeover:
+        return result(
+            Decision.BLOCK,
+            f"`{' '.join(path)}` is blocked: it {takeover}, which gives the container control of the Docker host. "
+            f"That can't be approved through MCP, even with confirm=true. {_UI}",
         )
-        if not allowed:
+
+    read_only_ok = any(
+        path == rule.prefix and (not rule.requires_flags or _has_flag(clean, rule.requires_flags))
+        for rule in READONLY
+    )
+    if readonly:
+        if not read_only_ok:
             return result(
                 Decision.BLOCK,
                 f"`{' '.join(path)}` is not permitted: the server is in read-only mode (ARCANE_MCP_READONLY=true).",
             )
         return result(Decision.ALLOW)
 
-    needs_confirm = next((r.reason for r in CONFIRM if _matches(path, r)), None)
-    if needs_confirm is None and path and path[-1] in CONFIRM_VERBS:
-        needs_confirm = "This command removes data."
-    if needs_confirm is not None and not confirm:
-        return result(Decision.NEEDS_CONFIRM, needs_confirm)
+    if read_only_ok or path in ROUTINE:
+        return result(Decision.ALLOW)
+    if not confirm:
+        reason = next((r.reason for r in CONFIRM if _matches(path, r)), None)
+        if reason is None:
+            reason = "This command removes data." if path[-1] in CONFIRM_VERBS else CONFIRM_DEFAULT_REASON
+        return result(Decision.NEEDS_CONFIRM, reason)
     return result(Decision.ALLOW)

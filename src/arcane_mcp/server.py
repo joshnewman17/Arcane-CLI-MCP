@@ -45,11 +45,13 @@ Workflow:
 - Call arcane_environments first when more than one environment may exist, and pass env_id explicitly.
 - Use arcane_cli_help to discover subcommands and flags before guessing; the CLI is young and flags change.
   For how Arcane works or how to set something up (concepts, guides, settings), use arcane_docs.
-- Destructive commands return needs_confirmation=true. That means STOP and ask the user to approve
+- Commands that change something (other than routine start/stop/restart, update/redeploy, pulls, update checks,
+  scans and gitops sync) return needs_confirmation=true. That means STOP and ask the user to approve
   that exact command. Only after a clear yes, call again with confirm=true. Never set confirm=true
   on your own initiative.
 - Some commands are blocked (auth, users/roles, self-update, Arcane upgrades, backup restore,
-  generate). Tell the user to do those in the Arcane web UI.
+  generate, environment connections), as are privileged containers and mounts of the Docker socket or
+  system paths. Tell the user to do those in the Arcane web UI.
 - self_target=true means the command would restart this MCP server (its own project or containers) and
   the call would drop. Recommend the Arcane UI; never set allow_self=true on your own initiative.
 - For updates, cleanup, vulnerability review, health checks, GitOps syncs, broken-stack triage or deploying a
@@ -73,7 +75,9 @@ playbook to follow. They encode the confirmation rules (one change at a time, st
 RUN_DESCRIPTION = """\
 Run an arcane-cli command against the Arcane instance and return its JSON output.
 
-`args` is the command and its arguments WITHOUT the binary name. The server adds `--json`, `--env <env_id>`
+`args` is the command and its arguments WITHOUT the binary name. Start with the full command words exactly
+as arcane_cli_help lists them (no aliases or abbreviations), then the flags: a flag placed before the last
+command word is rejected. The server adds `--json`, `--env <env_id>`
 (for environment-scoped commands) and, only when confirm=true, `--yes`. Any `--yes`/`-y`/`--force`/`--json`/
 `--output` you pass is stripped. Use `env_id` (an id or an environment name such as "homelab") instead of
 `--env`. Flags that read local files (`--file`, `--env-file`, ...) are rejected: to create a project use
@@ -102,8 +106,12 @@ and with it `--limit N` (default 20) is the number of rows returned, after exclu
 Streaming commands (projects up/redeploy/pull/build, images pull/build, containers update) can take
 up to 30 minutes and return an array of progress frames when done.
 
+Read-only commands and routine operations (start/stop/restart, update/redeploy, up/pull/upgrade, image pulls,
+update checks, vulnerability scans, gitops sync) run directly. Every other command that changes something
+returns needs_confirmation=true first.
 If the result has needs_confirmation=true, NOTHING was changed: show the user the command and ask.
-Retry with confirm=true only after they approve. Blocked commands fail even with confirm=true.
+Retry with confirm=true only after they approve. Blocked commands fail even with confirm=true; that includes
+`containers create` with --privileged or a mount of the Docker socket or a system path (Arcane UI only).
 If the result has self_target=true, the command would restart this MCP server itself (its own project or
 containers) and the call would drop. Suggest the Arcane UI; only if the user explicitly insists, retry
 with confirm=true and allow_self=true.
@@ -163,6 +171,9 @@ Read or replace a project's compose file (docker-compose YAML).
   and only after they approve it, call again with the same compose and confirm=true.
 - Writing does not redeploy. Afterwards, with the user's OK, run arcane_run ['projects', 'redeploy', <project>].
 - Content containing [REDACTED] is refused, so a hidden value is never written back over the real one.
+- A write that ADDS a host-level setting (privileged, pid/userns/cgroup: host, cap_add SYS_ADMIN/ALL/...,
+  unconfined security_opt, a mount of the Docker socket, / or a system path, include, extends from a file)
+  is refused even with confirm=true (`blocked`, `risks`). Those changes are made in the Arcane UI.
 
 Examples:
 - {"project": "immich"}                                   (read)
@@ -190,6 +201,8 @@ Create a NEW compose project from a compose file, with a generated .env of place
   <project> -> .env). Then arcane_project_compose {"project": ...} must show env_unfilled: [] before you
   run, with their OK, arcane_run ['projects', 'up', <project>].
 - Existing projects are refused: use arcane_project_compose to change them.
+- Host-level settings (privileged, a mount of the Docker socket or a system path, ...) are refused
+  (`blocked`, `risks`); such stacks are created in the Arcane UI.
 
 Examples:
 - {"project": "paperless", "env_id": "homelab", "compose": "services:\\n  app:\\n    image: ...\\n    environment:\\n      SECRET: ${PAPERLESS_SECRET}\\n",

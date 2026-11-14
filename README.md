@@ -41,16 +41,24 @@ Arcane instance (LAN)
   `confirm=true`.
 - **Blocked entirely, even with `confirm=true`:** `auth login/logout/refresh/password/api-keys/federated/oidc`,
   `self-update *`, `system upgrade` (but `--check` / `--status` are allowed), `generate *`,
-  `admin users|roles|federated|oidc|api-keys`, `admin backups restore|recovery`, settings and
-  notification-settings writes, `config set|show|init|backup`, and commands that read or write the MCP
-  container's own filesystem (`images upload|export`, `* workspace download|put`,
-  `volumes backups download|upload`, `templates download`).
-- **Need `confirm=true`:** `projects destroy|down`, `system prune`, `system containers stop`,
-  `images prune|remove`, `volumes delete|prune`, `volumes backups restore`, `containers delete|kill`,
-  `networks delete|prune`, `activities clear`, `podman secrets create|update`, and any other command
-  whose last word is `delete/remove/prune/destroy/clear/restore`. Without `confirm`, nothing runs and the
-  result is `{ok:false, needs_confirmation:true, command}`. If the CLI itself asks for confirmation
-  (`confirmation required: re-run with --yes`), the result is the same.
+  `admin users|roles|federated|oidc|api-keys`, `admin backups restore|recovery`, `admin backups s3 create|update`,
+  `environments create|update|switch`, settings and notification-settings writes, `config set|show|init|backup`,
+  and commands that read or write the MCP container's own filesystem (`images upload|export`,
+  `* workspace download|put`, `volumes backups download|upload`, `templates download`).
+- **Host-level container settings are blocked too, even with `confirm=true`:** `containers create` with
+  `--privileged`, or a `-v/--volume` of the Docker (or Podman/containerd) socket, `/`, or a system path such as
+  `/etc`, `/root`, `/proc`, `/var/lib/docker` or `~/.ssh`. These give a container control of the Docker host,
+  so they're done in the Arcane UI. Ordinary bind mounts (appdata, media, `/etc/localtime`) are fine.
+- **Everything else that changes something needs `confirm=true` (default deny).** Only the read-only
+  allowlist below and a short routine list run without it: `containers start|stop|restart|pause|unpause|update|
+  redeploy`, `projects up|redeploy|restart|pull|upgrade`, `images pull`, `images updates check`,
+  `images vulnerabilities scan`, `gitops sync`, `activities cancel` and `system convert`. Without `confirm`,
+  nothing runs and the result is `{ok:false, needs_confirmation:true, command}`, with a specific reason for
+  removals (`projects destroy|down`, prunes, deletes, `containers kill`, ...). If the CLI itself asks for
+  confirmation (`confirmation required: re-run with --yes`), the result is the same.
+- **Command words first, in full.** `args` must start with the complete command path, as
+  `arcane_cli_help` lists it, before any flag. Aliases, abbreviations and flags placed between command words
+  are rejected, so the command the CLI runs is always the one the policy checked.
 - **Read-only mode** (`ARCANE_MCP_READONLY=true`): an explicit allowlist of `list/get/status/updates/
   sizes/usage/history/summary/image/me/test/doctor/version/...` commands, plus `--help`.
   Anything else is denied by default.
@@ -61,8 +69,8 @@ Arcane instance (LAN)
   archive|build`, plus `system containers stop` and `updater run`. They only run with `confirm=true` **and**
   `allow_self=true`.
 - **Rejected flags:** `--config`/`-c` (the server owns the CLI config), `--env` (use `env_id`), and
-  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, ...). Bundled short flags
-  (`-yf`) and control characters are rejected too.
+  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, ...), in every spelling (`-f path`,
+  `-f=path`, `-fpath`). Bundled short flags (`-yf`) and control characters are rejected too.
 - **Compose edits** go through `arcane_project_compose` instead of `projects update -f`. The caller sends
   content, and the server writes it to its own private temp file and uploads exactly that. A local-file flag
   could upload anything in the container (e.g. the CLI config holding the API key), so those stay rejected.
@@ -70,12 +78,17 @@ Arcane instance (LAN)
   blocked in read-only mode. Content containing `[REDACTED]` is refused, so a value hidden on read can't be
   written back over the real one. Project `.env` files (secrets) are never returned or written: Arcane's
   compose endpoint includes `envContent`, which the redactor withholds. The read only reports the names of
-  `.env` variables still set to `CHANGE_ME` (`env_unfilled`).
+  `.env` variables still set to `CHANGE_ME` (`env_unfilled`). A write that *adds* a host-level setting
+  (`privileged`, `pid`/`userns_mode`/`cgroup: host`, `cap_add` of `SYS_ADMIN`/`ALL`/..., an unconfined
+  `security_opt`, a bind mount of the Docker socket, `/` or a system path, `include`, or `extends` from another
+  file) is refused even with `confirm=true`; variables are resolved from the project's `.env` server-side, and
+  a mount whose source can't be resolved counts as risky. Stacks that already have such a setting stay editable.
 - **Project creation** goes through `arcane_project_create` instead of `projects create -f/--env-file`, with the
   same private-temp-file upload. The `.env` it uploads is generated by the server. The caller may fill
   non-secret settings (`env_values`), but a key whose name looks like a credential (PASSWORD, TOKEN, SECRET,
   API_KEY, `*_KEY`, AUTH, SALT, ...) or a value the redactor would hide is refused, and such variables are always
-  `CHANGE_ME`. The user fills those in the Arcane UI before `projects up`.
+  `CHANGE_ME`. The user fills those in the Arcane UI before `projects up`. A compose file with any of the host-level
+  settings listed above is refused.
 - **Secrets:** the API key is written to a `0600` CLI config file on a tmpfs and passed with
   `--config`. The CLI child process gets a minimal environment (no key, no MCP token). All tool
   output and audit lines go through a redactor ([`audit.py`](src/arcane_mcp/audit.py)) that removes the key,

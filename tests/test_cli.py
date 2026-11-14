@@ -124,7 +124,7 @@ def test_readonly_mode(tmp_path, fake_run, audit_stream):
 )
 def test_timeout_selection(runner, settings, fake_run, args, long):
     fr = fake_run(stdout="[]")
-    runner.run(args)
+    runner.run(args, confirm=True)
     assert fr.last.timeout == (settings.long_timeout_s if long else settings.default_timeout_s)
 
 
