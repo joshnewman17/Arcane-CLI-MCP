@@ -5,6 +5,10 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # Weekly clean rebuild so OS security fixes reach :latest without a code change.
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,7 +26,7 @@ jobs:
 
   image:
     needs: test
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,6 +53,10 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          # Always fetch the newest base image; skip the layer cache on scheduled and manual runs
+          # so package upgrades in the Dockerfile actually re-run.
+          pull: true
+          no-cache: ${{ github.event_name != 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

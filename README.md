@@ -210,8 +210,9 @@ share a custom network).
 ## 3b. Deploy as an Arcane project
 
 GitHub Actions ([`.github/workflows/image.yml`](.github/workflows/image.yml)) runs the tests and pushes
-`ghcr.io/joshnewman17/arcane-cli-mcp:latest` (amd64 + arm64) on every push to `main`. Arcane pulls that
-image, so nothing is built on the host.
+`ghcr.io/joshnewman17/arcane-cli-mcp:latest` (amd64 + arm64) on every push to `main`. It also rebuilds every
+Monday without cache, applying Debian security updates on top of the base image; **Actions → test-and-publish →
+Run workflow** does the same on demand. Arcane pulls that image, so nothing is built on the host.
 
 1. **Registry access:** under **Customization → Container Registries → ghcr.io**, the token must be a
    **classic** PAT with **`read:packages`**. GHCR doesn't accept fine-grained tokens, and a token with
@@ -433,6 +434,8 @@ with the default `GITHUB_TOKEN` don't trigger CI, so add a `BUMP_TOKEN` secret (
 
 Also check the scan in Arcane afterwards (`images vulnerabilities image ghcr.io/joshnewman17/arcane-cli-mcp:latest`).
 CLI releases are the usual fix for Go standard-library CVEs, since each release is built with a newer Go.
+Debian package CVEs (zlib, openssl, ...) clear on the next clean rebuild, weekly or via **Run workflow**, once
+Debian has published the fix.
 
 The image downloads the release tarball (`arcane-cli_linux_<arch>.tar.gz`) directly rather than
 piping `install-cli.sh` to `sh`. Current releases ship tarballs, while the install script

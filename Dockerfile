@@ -35,7 +35,7 @@ RUN python -m venv --without-pip /opt/venv \
  && pip --python /opt/venv/bin/python install .
 
 # --- 3. Runtime ------------------------------------------------------------------
-FROM python:${PYTHON_VERSION}-slim
+FROM python:${PYTHON_VERSION}-slim AS runtime
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$
 ARG ARCANE_CLI_VERSION=2.17.3
 # Unraid convention: nobody:users (99:100), so /data on the array is writable.
@@ -45,6 +45,12 @@ ARG PGID=100
 LABEL org.opencontainers.image.title="arcane-cli-mcp" \
       org.opencontainers.image.description="Remote MCP server for Arcane, wrapping arcane-cli" \
       io.getarcane.cli.version="${ARCANE_CLI_VERSION}"
+
+# Apply Debian security updates the upstream python image hasn't picked up yet (it is only rebuilt
+# now and then). CI rebuilds without cache weekly and on manual runs, so this layer stays current.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 
 # Remove pip (and the ensurepip wheels) from the runtime image; nothing installs packages at runtime.
 RUN python -m pip uninstall -y pip \
