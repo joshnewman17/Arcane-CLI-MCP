@@ -69,6 +69,7 @@ from mcp import Client  # noqa: E402
 
 from arcane_mcp import server as server_mod  # noqa: E402
 from arcane_mcp.screens import disk, updates, vulns  # noqa: E402
+from arcane_mcp.screens import project as project_screen  # noqa: E402
 from arcane_mcp.ui import load_view  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -228,16 +229,18 @@ def test_updates_cli_failure(runner, cli):  # noqa: F811
 # -- MCP wiring (every screen) ---------------------------------------------------------------------------
 
 SCREENS = {
-    "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}),
-    "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}),
-    "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board", {"env_id", "image"}),
+    "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}, {}),
+    "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}, {}),
+    "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board", {"env_id", "image"}, {}),
+    "arcane_project_view": ("ui://arcane-cli-mcp/project-view.html", "project_view",
+                            {"project", "env_id", "container", "tail"}, {"project": "shop"}),
 }
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("tool", SCREENS)
 async def test_screen_wiring(tool, settings, update_cli):
-    uri, view, props = SCREENS[tool]
+    uri, view, props, _ = SCREENS[tool]
     async with Client(server_mod.build_server(settings)) as c:
         t = {x.name: x for x in (await c.list_tools()).tools}[tool]
         assert t.meta["ui"]["resourceUri"] == uri
@@ -254,7 +257,7 @@ async def test_screen_wiring(tool, settings, update_cli):
 @pytest.mark.parametrize("tool", SCREENS)
 async def test_screen_unknown_env_is_flagged(tool, settings, cli):  # noqa: F811
     cli()
-    r = await call_tool(settings, tool, {"env_id": "nope"})
+    r = await call_tool(settings, tool, {**SCREENS[tool][3], "env_id": "nope"})
     assert r.is_error and "unknown env_id" in r.content[0].text
 
 
@@ -529,3 +532,137 @@ async def test_vulns_tool_rejects_bad_image_and_returns_cves(settings, vuln_cli)
     assert bad.is_error and "image must be" in bad.content[0].text
     ok = await call_tool(settings, "arcane_vuln_board", {"image": "nginx:1"})
     assert not ok.is_error and ok.structured_content["fixable"] == 2
+
+
+# -- project view -----------------------------------------------------------------------------------------------
+
+from .test_logs import make as make_collector  # noqa: E402
+
+PROJECT_CONTAINERS = {"data": [
+    ctr("web", "example/web:1", project="shop", update=True, latest="2"),
+    ctr("web-db", "postgres:16", project="shop"),
+    ctr("other", "example/other:1"),
+    ctr("mealie", "mealie:1", project="mealie"),
+]}
+PROJECT_CONTAINERS["data"][1]["status"] = "Up 2 days (unhealthy)"
+
+
+@pytest.fixture
+def project_cli(cli):  # noqa: F811
+    got = json.loads((FIXTURES / "synthetic-projects-get.json").read_text())
+    return cli(responses={("projects", "get"): (0, got, ""), ("containers", "list"): (0, PROJECT_CONTAINERS, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+@pytest.fixture
+def pcollector(tmp_path, runner, audit_stream):
+    return make_collector(tmp_path, runner, audit_stream)
+
+
+def test_project_view_basics(runner, pcollector, project_cli):
+    p = project_screen.collect(runner, pcollector, "shop")
+    assert p["ok"] and p["env_name"] == "homelab" and p["logs_available"] is True and p["self"] is False
+    assert p["project"] == {"name": "shop", "status": "running", "running": "1/2", "hasUpdate": True,
+                            "imagesWithUpdates": 1,
+                            "services": [{"name": "web", "status": "running", "health": "healthy", "image": "example/web:1"},
+                                         {"name": "web-db", "status": "running", "health": "unhealthy",
+                                          "image": "postgres:16"}]}
+    assert [c["name"] for c in p["containers"]] == ["web", "web-db"]  # only this project's containers
+    assert p["containers"][0]["issues"] == ["update available"]
+    assert p["containers"][1]["issues"] == ["unhealthy"] and p["containers"][1]["health"] == "unhealthy"
+    assert p["counts"] == {"containers": 2, "running": 2, "issues": 2}
+    assert [(h["args"][1], h["approval"]) for h in p["handoffs"]] == [
+        ("restart", "routine"), ("redeploy", "routine"), ("upgrade", "routine"), ("down", "asks first")]
+    assert p["handoffs"][3]["args"] == ["projects", "down", "shop"] and "logs" not in p
+    assert_only_read_only(project_cli)
+
+
+def test_project_view_text(runner, pcollector, project_cli):
+    text = project_screen.render_text(project_screen.collect(runner, pcollector, "shop"))
+    assert text.splitlines()[0] == "Project shop in homelab: running 1/2, update available (2 containers, 2 need a look)"
+    assert "- web-db: Up 2 days (unhealthy), postgres:16 [unhealthy]" in text
+    assert "Commands (shown, not run):" in text and '"args":["projects","restart","shop"]' in text
+
+
+def test_project_view_self_project_has_no_commands(runner, pcollector, cli):  # noqa: F811
+    got = {"data": {"name": "arcane-cli-mcp", "status": "running", "runningCount": 2, "serviceCount": 2}}
+    cli(responses={("projects", "get"): (0, got, ""),
+                   ("containers", "list"): (0, {"data": [ctr("arcane-cli-mcp", project="arcane-cli-mcp")]}, "")})
+    p = project_screen.collect(runner, pcollector, "arcane-cli-mcp")
+    assert p["self"] is True and p["handoffs"] == []
+    assert "Arcane UI" in project_screen.render_text(p) and "arcane_run" not in project_screen.render_text(p)
+
+
+def test_project_view_logs_are_redacted_and_capped(runner, pcollector, project_cli):
+    p = project_screen.collect(runner, pcollector, "shop", container="web", tail=3)
+    assert p["ok"] and p["logs"]["container"] == "web" and p["logs"]["tail"] == 3
+    assert len(p["logs"]["lines"]) == 3 and p["logs"]["lines"][-1].endswith("error again")
+    assert any("[REDACTED]" in line for line in project_screen.collect(runner, pcollector, "shop",
+                                                                      container="web", tail=5)["logs"]["lines"])
+    secret_free(p, project_screen.render_text(p))
+    full = project_screen.collect(runner, pcollector, "shop", container="web", tail=5)
+    secret_free(full, project_screen.render_text(full))
+    assert "Logs for web (last 5 lines, 5 returned):" in project_screen.render_text(full)
+    assert project_screen.collect(runner, pcollector, "shop", container="web")["logs"]["tail"] == 100
+
+
+def test_project_view_logs_disabled(tmp_path, runner, audit_stream, project_cli):
+    off = make_collector(tmp_path, runner, audit_stream, logs_enabled=False)
+    p = project_screen.collect(runner, off, "shop", container="web")
+    assert p["ok"] is False and "LOGS_ENABLED=false" in p["error"]
+    assert project_screen.collect(runner, off, "shop")["logs_available"] is False
+    assert "Logs are disabled" in project_screen.render_text(project_screen.collect(runner, off, "shop"))
+
+
+def test_project_view_logs_exclude_applies(tmp_path, runner, audit_stream, project_cli):
+    excl = make_collector(tmp_path, runner, audit_stream, logs_exclude=("web",))
+    p = project_screen.collect(runner, excl, "shop", container="web")
+    assert p["ok"] is False and "LOGS_EXCLUDE" in p["error"]
+
+
+@pytest.mark.parametrize("container", ["other", "mealie", "nope"])
+def test_project_view_rejects_containers_of_other_projects(runner, pcollector, project_cli, container):
+    p = project_screen.collect(runner, pcollector, "shop", container=container)
+    assert p["ok"] is False and "is not part of project 'shop'" in p["error"] and "logs" not in p
+
+
+@pytest.mark.parametrize("tail", [0, 501, -1, "5", True])
+def test_project_view_tail_is_bounded(runner, pcollector, project_cli, tail):
+    p = project_screen.collect(runner, pcollector, "shop", container="web", tail=tail)
+    assert p["ok"] is False and "tail must be" in p["error"] and project_cli.command_calls() == []
+
+
+@pytest.mark.parametrize("name", ["", "a b", "x;y", "../x", "-x"])
+def test_project_view_rejects_odd_names(runner, pcollector, project_cli, name):
+    assert project_screen.collect(runner, pcollector, name)["ok"] is False
+    assert project_screen.collect(runner, pcollector, "shop", container=name or "x y")["ok"] is False
+    assert project_cli.command_calls() == []
+
+
+def test_project_view_cli_failure(runner, pcollector, cli):  # noqa: F811
+    cli(responses={("projects", "get"): (1, "", "Error\nproject not found"), ("containers", "list"): (0, PROJECT_CONTAINERS, "")})
+    p = project_screen.collect(runner, pcollector, "ghost")
+    assert p["ok"] is False and "project not found" in p["error"]
+    assert "project not found" in project_screen.render_text(p)
+    cli(responses={("projects", "get"): (0, {"data": {"name": "shop"}}, ""), ("containers", "list"): (1, "", "Error\nconnection refused")})
+    p = project_screen.collect(runner, pcollector, "shop")
+    assert p["ok"] is False and "connection refused" in project_screen.render_text(p)
+
+
+def test_project_view_secrets_are_redacted(runner, pcollector, cli):  # noqa: F811
+    leaky = ctr("web", project="shop")
+    leaky["status"] = f"Up token={API_KEY}"
+    cli(responses={("projects", "get"): (0, {"data": {"name": "shop", "status": f"running {API_KEY}"}}, ""),
+                   ("containers", "list"): (0, {"data": [leaky]}, "")})
+    p = project_screen.collect(runner, pcollector, "shop")
+    assert p["containers"] and API_KEY not in json.dumps(p) and API_KEY not in project_screen.render_text(p)
+
+
+@pytest.mark.anyio
+async def test_project_tool_returns_text_and_structured_content(settings, project_cli):
+    r = await call_tool(settings, "arcane_project_view", {"project": "shop"})
+    assert not r.is_error and r.content[0].text.startswith("Project shop in homelab")
+    assert r.structured_content["counts"]["containers"] == 2
+    off = await call_tool(type(settings)(**{**settings.__dict__, "logs_enabled": False}), "arcane_project_view",
+                          {"project": "shop", "container": "web"})
+    assert off.is_error and "LOGS_ENABLED=false" in off.content[0].text

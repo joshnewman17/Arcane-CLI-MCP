@@ -1,0 +1,15 @@
+{
+  "_synthetic": "Hand-written to match the shape we expect from `projects get <name> --json` (the same fields compact.project() reads from `projects list`); NOT captured from a real Arcane.",
+  "data": {
+    "id": "id-shop",
+    "name": "shop",
+    "status": "running",
+    "runningCount": 1,
+    "serviceCount": 2,
+    "updateInfo": {"hasUpdate": true, "imagesWithUpdates": 1, "errorCount": 0},
+    "runtimeServices": [
+      {"name": "web", "status": "running", "health": "healthy", "image": "example/web:1"},
+      {"name": "web-db", "status": "running", "health": "unhealthy", "image": "postgres:16"}
+    ]
+  }
+}

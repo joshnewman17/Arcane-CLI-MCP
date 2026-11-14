@@ -32,6 +32,7 @@ from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
 from .screens import disk, updates, vulns
+from .screens import project as project_screen
 from .status import StatusBoard, render_text
 from .ui import load_view
 
@@ -45,6 +46,7 @@ STATUS_BOARD_URI = "ui://arcane-cli-mcp/status-board.html"
 UPDATES_BOARD_URI = "ui://arcane-cli-mcp/updates-board.html"
 DISK_BOARD_URI = "ui://arcane-cli-mcp/disk-board.html"
 VULN_BOARD_URI = "ui://arcane-cli-mcp/vuln-board.html"
+PROJECT_VIEW_URI = "ui://arcane-cli-mcp/project-view.html"
 
 INSTRUCTIONS = """\
 Manage a Docker homelab through Arcane (https://getarcane.app) via the official arcane-cli.
@@ -52,6 +54,8 @@ Manage a Docker homelab through Arcane (https://getarcane.app) via the official 
 Workflow:
 - Call arcane_environments first when more than one environment may exist, and pass env_id explicitly.
 - For "how is everything running" / "what's down or needs updating", call arcane_status_board (read-only).
+- To look into one project (state, containers, recent logs of one), call arcane_project_view (read-only; logs follow
+  the LOGS_ENABLED / LOGS_EXCLUDE rules; restart/redeploy commands it shows are suggestions, not actions).
 - For CVEs / "is anything vulnerable", call arcane_vuln_board: images ranked with running ones first, and the
   critical/high CVEs of one image (read-only; scan, update and ignore commands it shows are suggestions only).
 - Before cleaning up disk space, call arcane_disk_board: volume and image sizes, cleanup candidates and the
@@ -340,6 +344,27 @@ Examples:
 - {"env_id": "homelab", "image": "ghcr.io/example/app:1.2"}
 """
 
+PROJECT_DESCRIPTION = """\
+Read-only view of one compose project in one environment: its status, how many services run, whether an
+update is available, and each container's state, health, image, ports and what needs a look. With
+`container` (a container of that project) it also returns that container's recent log lines (default
+100, at most 500), through the same collector as arcane_logs: secrets are redacted, LOGS_EXCLUDE applies,
+and it is an error when logs are disabled or the container belongs to another project. It suggests
+restart, redeploy, upgrade and stop commands, which are only shown, never run (and left out for this MCP
+server's own project). Prefer this over arcane_run when the user wants to look into one project or why it
+is unhealthy, then follow the arcane-project-triage playbook. In Claude apps that render interactive
+connectors it is an expandable container list with a log viewer; elsewhere the text answer has the same.
+
+- project: the project (compose project) name.
+- env_id: an environment id or name; omit it for the default environment.
+- container: a container of the project whose recent logs to include.
+- tail: number of log lines, 1 to 500 (default 100); only used with container.
+
+Examples:
+- {"project": "mealie"}
+- {"project": "mealie", "env_id": "homelab", "container": "mealie", "tail": 200}
+"""
+
 ENV_DESCRIPTION = """\
 List Arcane environments (Docker hosts) as a small payload of {id, name, status}, plus the server's
 default env_id. Call this first and pass the chosen id (or the environment's name) as `env_id` to
@@ -443,6 +468,14 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     _view(VULN_BOARD_URI, "arcane_vuln_board", "Arcane vulnerability review", VULN_DESCRIPTION, "vuln_board",
           arcane_vuln_board)
+
+    def arcane_project_view(project: str, env_id: str | None = None, container: str | None = None,
+                            tail: int | None = None, ctx: Context | None = None) -> CallToolResult:
+        return _screen(ctx, lambda: project_screen.collect(runner, collector, project, env_id, container, tail),
+                       project_screen.render_text)
+
+    _view(PROJECT_VIEW_URI, "arcane_project_view", "Arcane project", PROJECT_DESCRIPTION, "project_view",
+          arcane_project_view)
 
     mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS, extensions=[apps])
 

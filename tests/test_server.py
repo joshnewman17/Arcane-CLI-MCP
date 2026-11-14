@@ -58,7 +58,8 @@ async def test_lists_tools_with_examples(e2e):
     assert set(tools) == {"arcane_run", "arcane_cli_help", "arcane_api_get", "arcane_environments",
                           "arcane_project_compose", "arcane_project_create", "arcane_logs", "arcane_playbook",
                           "arcane_docs", "arcane_status_board", "arcane_updates_board",
-                          "arcane_disk_board", "arcane_vuln_board"}
+                          "arcane_disk_board", "arcane_vuln_board",
+                          "arcane_project_view"}
     assert set(tools["arcane_project_compose"].input_schema["properties"]) == {"project", "compose", "env_id", "confirm"}
     assert set(tools["arcane_project_create"].input_schema["properties"]) == {
         "project", "compose", "env_id", "env_hints", "env_values", "confirm"}
