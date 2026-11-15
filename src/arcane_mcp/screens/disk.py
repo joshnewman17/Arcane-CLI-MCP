@@ -17,6 +17,9 @@ from . import _common as common
 from ._common import MAX_ROWS, Item, _items
 
 KEEP_HINT = re.compile(r"db|postgres|mysql|data|media|config", re.I)
+# Arcane's own volumes (system backups, scan and backup caches). No container references them between runs, so
+# "unreferenced" would otherwise offer them for deletion, but arcane-backups holds the only copy of your backups.
+ARCANE_OWN = re.compile(r"^arcane[-_]", re.I)
 _VOLUME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 MAX_USAGE_DETAIL_CHARS = 4000
 STOPPED = ("exited", "created")
@@ -34,6 +37,10 @@ def _volume_row(settings: Any, v: Item, env: str, anonymous: bool) -> Item:
         return {**row, "candidate": False, "self": True, "why": "belongs to this MCP server"}
     if v.get("refCount") != 0:
         return {**row, "candidate": False, "why": "a container uses it"}
+    if not anonymous and ARCANE_OWN.match(name):
+        return {**row, "candidate": False, "protected": True,
+                "why": "Arcane's own volume (backups or scan cache); not offered for cleanup. "
+                       "Manage it in Arcane (Settings, Backups)"}
     row["candidate"] = True
     if anonymous:
         row["why"] = "unreferenced anonymous volume with data (often a cache or a removed container's data)"
@@ -103,13 +110,18 @@ def collect(runner: CliRunner, env_id: str | None = None, volume: str | None = N
             c["keep_hint"] = v["keep_hint"]
         candidates.append(c)
 
+    protected = [v["name"] for v in named if v.get("protected")]
+    prune_warning = (f"`volumes prune` removes every unused volume ({summary.get('unreferenced_count', '?')}, "
+                     f"{summary.get('unreferenced_size', '?')}), including the named ones above"
+                     + (f" and Arcane's own ({', '.join(protected)}), which hold your backups and scan data" if protected else "")
+                     + ", not only these.")
+
     empty_anon = int(summary.get("anonymous_unreferenced_empty") or 0)
     if empty_anon:
         candidates.append({
             "kind": "anonymous_volumes", "title": f"{empty_anon} empty anonymous volumes (0 B)", "count": empty_anon,
             "why": "unreferenced and empty; they only clutter the list",
-            "warning": f"`volumes prune` removes every unused volume ({summary.get('unreferenced_count', '?')}, "
-                       f"{summary.get('unreferenced_size', '?')}), including the named ones above, not only these.",
+            "warning": prune_warning,
             "handoff": common.handoff("Delete all unused volumes", ["volumes", "prune"], env)})
 
     images = [i for i in _items(images_r)]
@@ -135,7 +147,7 @@ def collect(runner: CliRunner, env_id: str | None = None, volume: str | None = N
         common.handoff("Remove dangling images", ["images", "prune", "--dangling"], env),
         common.handoff("Remove all unused images", ["images", "prune"], env),
         common.handoff("Remove unused networks", ["networks", "prune"], env),
-        common.handoff("Delete all unused volumes", ["volumes", "prune"], env),
+        {**common.handoff("Delete all unused volumes", ["volumes", "prune"], env), "warning": prune_warning},
     ]
 
     counts_data = counts_r.get("data") if counts_r.get("ok") else None
@@ -189,6 +201,11 @@ def render_text(p: Item) -> str:
     lines.append("Other options, safest first (each asks before it runs):")
     for h in p["handoffs"]:
         lines.append(f"- {h['label']}: {common.handoff_text(h)}")
+        if h.get("warning"):
+            lines.append(f"  Warning: {h['warning']}")
+    protected = [v["name"] for v in p["volumes"]["named"] if v.get("protected")]
+    if protected:
+        lines.append(f"Not offered for cleanup (Arcane's own): {', '.join(protected)}")
     u = p.get("usage")
     if u:
         if u.get("ok"):

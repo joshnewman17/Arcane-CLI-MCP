@@ -351,7 +351,7 @@ at load time by `load_view`, so there is no build step):
 | `arcane_status_board` | `ui://arcane-cli-mcp/status-board.html` | Board of environments, projects and containers; "needs a look only" toggle. |
 | `arcane_updates_board` | `ui://arcane-cli-mcp/updates-board.html` | Filter All / Risky / Errors, text filter, sortable table; a row expands to its command. Risk tags are labelled "heuristic". |
 | `arcane_vuln_board` | `ui://arcane-cli-mcp/vuln-board.html` | Severity filter, "running only", sortable images; click an image for its CVE table (with "fix available") and next-step commands. |
-| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. |
+| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. Arcane's own `arcane-*` volumes (backups, scan caches) are never offered for deletion, and the "delete all unused volumes" command warns that it would remove them. |
 | `arcane_project_view` | `ui://arcane-cli-mcp/project-view.html` | Expandable containers of one project, "Recent logs" per container with a client-side line filter. |
 
 Hosts that support MCP Apps render them; they follow the host's light or dark theme and fit a phone.
@@ -360,12 +360,17 @@ the view. The views are read-only by design:
 
 - A view loads nothing from the network, writes all Arcane data as plain text (never as HTML), and may only
   call **its own tool**. Refresh and every drill-down are just extra arguments to that tool (`image`,
-  `volume`, `container`, `tail`), which has no `confirm`, `allow_self` or message parameter.
-- Where a screen suggests an action it shows a **hand-off**: the `arcane_run` call as text with a Copy
-  button (if the host blocks the clipboard, the text is selected for Ctrl/Cmd+C), marked "routine" or
-  "asks first" using the same policy `arcane_run` applies. Nothing in the server or the view runs it; you
-  paste it into chat, where Claude asks before running anything that changes data. For this MCP server's own
-  project and containers the view says to use the Arcane UI instead.
+  `volume`, `container`, `tail`), which has no `confirm` or `allow_self` parameter.
+- Where a screen suggests an action it shows a **hand-off**: a button with the action's name ("Update SearXNG",
+  "Delete volume X"), marked "routine" or "asks first" using the same policy `arcane_run` applies. Where the host
+  accepts messages from views (MCP Apps `ui/message`), clicking it posts "Please run this from the Arcane board:
+  <command>" into the chat as if you had typed it; the command itself sits behind "Show command" (with Copy).
+  The view runs nothing: Claude receives the message like any other and calls `arcane_run`, so the server's
+  policy and confirmation rules apply unchanged, and commands that ask first still ask first (the message also
+  tells Claude to check with you). The view can't approve anything. Without host support, for templates that need
+  your input (the "ignore this CVE" command needs a reason) and for blocked commands, the command is shown as
+  text with a Copy button to paste into chat instead. For this MCP server's own project and containers the view
+  says to use the Arcane UI.
 - Everything the screens run goes through `CliRunner` (or the log collector), restricted to read-only
   commands, so redaction, audit logging and output caps apply as for `arcane_run`.
 

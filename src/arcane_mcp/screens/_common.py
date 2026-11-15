@@ -56,10 +56,13 @@ def is_self_container(settings: Settings, name: str, project: str | None = None)
     return False
 
 
-def handoff(label: str, args: list[str], env_id: str | None, *, self_target: bool = False) -> Item:
-    """A command the user may paste into chat. It is only ever displayed; nothing here runs it.
+def handoff(label: str, args: list[str], env_id: str | None, *, self_target: bool = False,
+            needs_input: bool = False) -> Item:
+    """A command the user may paste into chat, or send there with a button in the view. Nothing here runs it.
 
     ``approval`` says how the real ``arcane_run`` would treat it (routine, or "asks first" with the reason).
+    ``needs_input`` marks a template with placeholders the user must fill in (e.g. a reason); a view must not
+    offer to send those to the chat as they are.
     """
     reason: str | None = None
     try:
@@ -73,8 +76,11 @@ def handoff(label: str, args: list[str], env_id: str | None, *, self_target: boo
             approval, reason = "asks first", result.reason
         else:
             approval, reason = "blocked", result.reason
-    return {"label": label, "tool": "arcane_run", "args": list(args), "env_id": env_id,
-            "approval": approval, "reason": reason, "self": self_target}
+    out: Item = {"label": label, "tool": "arcane_run", "args": list(args), "env_id": env_id,
+                 "approval": approval, "reason": reason, "self": self_target}
+    if needs_input:
+        out["needs_input"] = True
+    return out
 
 
 def handoff_text(h: Item) -> str:

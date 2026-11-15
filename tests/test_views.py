@@ -28,8 +28,9 @@ def test_view_is_self_contained_and_read_only(name, tool):
     # The only tool the view can call is its own, and that call lives in the shared bridge.
     assert re.findall(r'request\("tools/call", \{ name: (\w+)', html) == ["TOOL"]
     assert f'const TOOL = "{tool}";' in html
-    # Nothing can approve or override a guard, and the view never posts into the chat.
-    for banned in ("confirm", "allow_self", "ui/message"):
+    # Nothing can approve or override a guard, and the view has no other way out than its own tool and the
+    # hand-off "Send to chat" message (see test_send_to_chat_is_the_only_message_and_only_from_handoffs).
+    for banned in ("confirm", "allow_self", "ui/open-link", "ui/update-model-context", "sampling/", "resources/read"):
         assert banned not in html
     # arcane_run may only appear as display text in a hand-off, never as a call target.
     assert tool != "arcane_run" and not re.search(r"name:\s*[\"']arcane_run", html)
@@ -49,3 +50,23 @@ def test_missing_marker_is_an_error():
     with pytest.raises(ValueError):
         ui.inline_shared("/*@shared-css*//*@shared-css*//*@shared-js*/", "a", "b")
     assert ui.inline_shared("/*@shared-css*//*@shared-js*/", "a", "b") == "ab"
+
+
+def test_send_to_chat_is_the_only_message_and_only_from_handoffs():
+    # The one thing a view may post into the chat is the hand-off command the server built, as a user message.
+    assert SHARED_JS.count('request("ui/message"') == 1
+    assert 'role: "user"' in SHARED_JS
+    # Only handoffBlock calls it, and what it sends is the same text it shows and copies.
+    callers = [m.start() for m in re.finditer(r"sendToChat\(", SHARED_JS)]
+    definition = SHARED_JS.index("async function sendToChat(")
+    handoff_fn = SHARED_JS.index("function handoffBlock(")
+    assert [c for c in callers if c != definition + len("async function ")] and all(
+        c == definition + len("async function ") or c > handoff_fn for c in callers)
+    assert 'bridge.sendToChat("Please run this from the Arcane board: " + text' in SHARED_JS
+    assert 'const text = "arcane_run " + JSON.stringify(call);' in SHARED_JS
+    # Never offered for templates that need the user's input, blocked commands, or without host support.
+    assert "bridge.canMessage() && !h.needs_input && h.approval !== \"blocked\"" in SHARED_JS
+    assert "hostCaps.message && hostCaps.message.text" in SHARED_JS
+    # No view writes its own message: the shared bridge is the only place that talks to the host.
+    for name in VIEWS:
+        assert "sendToChat" not in ui._read(f"{name}.html")

@@ -140,7 +140,7 @@ def _drilldown(runner: CliRunner, payload: Item, env: str, ref: str, found: Item
         f"Ignore {top.get('id', '<cve-id>')} (template; needs your reason)",
         ["images", "vulnerabilities", "ignore", top.get("id", "<cve-id>"), "--image", ref,
          "--package", top.get("package", "<package>"), "--version", top.get("installed", "<version>"),
-         "--reason", "<your reason>"], env))
+         "--reason", "<your reason>"], env, needs_input=True))
     payload["handoffs"] = handoffs
 
 

@@ -75,6 +75,7 @@ const APP = "arcane-disk-board";
   function reviewCell(v) {
     const box = el("div", "chips");
     if (v.self) box.append(chip("this server", "warn"));
+    else if (v.protected) box.append(chip("Arcane's own", "ok"));
     else if (v.candidate) box.append(chip("candidate", "warn"));
     else box.append(chip("keep", "ok"));
     if (v.why) box.append(el("span", "sub", v.why));

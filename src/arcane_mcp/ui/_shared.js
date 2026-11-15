@@ -3,6 +3,9 @@
 // A view sets `const TOOL` and `const APP`, then calls bridge.start({ tool: TOOL, onResult: render }).
 // The only tool a view may call is TOOL (its own tool); everything from Arcane is written with
 // textContent, never parsed as HTML, and nothing is loaded from the network.
+// The one other thing a view can do is post a message into the chat (`ui/message`), and only from a
+// hand-off button: it is a user message asking Claude to run a command the server built, so Claude's
+// own tool and the server's approval rules still decide what happens. It never runs anything itself.
 const PROTOCOL_VERSION = "2026-01-26";
 
 const bridge = (() => {
@@ -112,6 +115,15 @@ const bridge = (() => {
     return res;
   }
 
+  // Posts a user message into the chat, as if the user had typed it. Only when the host says it accepts them.
+  function canMessage() { return !!(hostCaps.message && hostCaps.message.text); }
+  async function sendToChat(text) {
+    if (!canMessage()) throw new Error("this host does not accept messages from views");
+    const res = await request("ui/message", { role: "user", content: [{ type: "text", text: String(text) }] });
+    if (res && res.isError) throw new Error("the host did not accept the message");
+    return res;
+  }
+
   // --- Start: header controls and handshake ------------------------------------------------------
   function start(opts) {
     if (opts.tool !== TOOL) throw new Error("a view may only call its own tool");
@@ -157,7 +169,8 @@ const bridge = (() => {
     }).catch(() => { /* not inside an MCP Apps host */ });
   }
 
-  return { start, call, reportSize, args: () => lastArgs, canCall: () => !!hostCaps.serverTools };
+  return { start, call, sendToChat, canMessage, reportSize, args: () => lastArgs,
+           canCall: () => !!hostCaps.serverTools };
 })();
 
 // --- Rendering helpers (textContent only) ------------------------------------------------------
@@ -288,19 +301,15 @@ function sortableTable(columns, rows, opts) {
   return { node: wrap, setRows(next) { data = next || []; draw(); } };
 }
 
-// Shows a hand-off the server built. It is only displayed or copied: nothing in the view runs it.
-// The user pastes it into chat, where Claude decides whether to run it.
+// Shows a hand-off the server built as an action button (the server's label, e.g. "Update SearXNG").
+// The view never runs it: where the host allows, clicking posts the command into the chat as a message and
+// Claude decides whether to run it, with commands that "ask first" still asking. The command itself stays
+// behind "Show command". Without host support (or for templates that need the user's input, e.g. a reason),
+// the command is shown with a Copy button instead, to paste into the chat.
 function handoffBlock(h) {
   const box = el("div", "handoff");
-  const head = el("div", "row");
-  head.append(el("span", "name", h.label));
-  const chipEl = chip(h.approval, h.approval === "routine" ? "info" : "warn");
-  if (h.reason) chipEl.title = h.reason;
-  head.append(chipEl);
-  box.append(head);
-  if (h.reason) box.append(el("div", "sub", h.reason));
   if (h.self) {
-    box.append(el("div", "note", "Update from the Arcane UI"));
+    box.append(el("span", "name", h.label), el("div", "note", "Update from the Arcane UI"));
     return box;
   }
   const call = { args: h.args };
@@ -324,6 +333,46 @@ function handoffBlock(h) {
     }
     setTimeout(() => { copy.textContent = "Copy"; }, 2500);
   });
-  box.append(code, copy, el("div", "note", "Paste into chat; Claude will ask before running it."));
+  const chipEl = chip(h.approval, h.approval === "routine" ? "info" : "warn");
+  if (h.reason) chipEl.title = h.reason;
+  const head = el("div", "row");
+  const note = el("div", "note");
+  const canSend = bridge.canMessage() && !h.needs_input && h.approval !== "blocked";
+  if (canSend) {
+    const send = el("button", "primary", h.label);
+    send.type = "button";
+    send.addEventListener("click", async () => {
+      send.disabled = true;
+      try {
+        await bridge.sendToChat("Please run this from the Arcane board: " + text
+          + (h.approval === "routine" ? "" : " Check with me before you run it."));
+        send.textContent = "Sent";
+        note.textContent = h.approval === "routine"
+          ? "Sent to the chat. Claude runs it there."
+          : "Sent to the chat. Claude will ask you first.";
+      } catch (err) {
+        send.textContent = "Not sent";
+        note.textContent = err.message + ". Use Show command and paste it into the chat instead.";
+      }
+      send.disabled = false;
+      setTimeout(() => { send.textContent = h.label; }, 2500);
+    });
+    head.append(send, chipEl);
+  } else {
+    head.append(el("span", "name", h.label), chipEl);
+  }
+  box.append(head);
+  if (h.reason) box.append(el("div", "sub", h.reason));
+  if (h.warning) box.append(el("div", "error", h.warning));
+  const cmd = el("div");
+  cmd.append(code, copy);
+  if (canSend) {
+    box.append(expandable("Show command", cmd, false), note);
+  } else {
+    box.append(cmd, note);
+    note.textContent = h.needs_input
+      ? "Fill in the placeholders, then paste into chat; Claude will ask before running it."
+      : "Paste into chat; Claude will ask before running it.";
+  }
   return box;
 }

@@ -63,8 +63,10 @@ Workflow:
   command for each (read-only; commands it shows are suggestions, not actions).
 - Before updating, call arcane_updates_board: what has a newer image, risk tags, and the command to run for each
   (read-only; commands it shows are suggestions, not actions).
-- The screens above (and arcane_status_board) may show commands to run (hand-offs). They are display-only: show them to
-  the user, and run one with arcane_run only when asked to, following the usual confirmation rules.
+- The screens above (and arcane_status_board) may show commands to run (hand-offs). The view itself never runs one.
+  If you receive a message like "Please run this from the Arcane board: arcane_run {...}", the user clicked it:
+  run exactly that command with arcane_run, and follow the usual confirmation rules (ask first when the result
+  says needs_confirmation). Otherwise run one only when asked to.
 - Use arcane_cli_help to discover subcommands and flags before guessing; the CLI is young and flags change.
   For how Arcane works or how to set something up (concepts, guides, settings), use arcane_docs.
 - Commands that change something (other than routine start/stop/restart, update/redeploy, pulls, update checks,
