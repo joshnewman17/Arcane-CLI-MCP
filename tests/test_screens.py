@@ -28,6 +28,12 @@ def test_handoff_blocked_command_is_labelled():
     assert common.handoff("x", ["auth", "login"], "0")["approval"] == "blocked"
 
 
+def test_template_handoffs_are_flagged_so_views_never_send_them(runner, cli):  # noqa: F811
+    assert "needs_input" not in common.handoff("Update", ["containers", "update", "mealie"], "0")
+    assert common.handoff("Ignore", ["images", "vulnerabilities", "ignore", "CVE-1", "--reason", "<your reason>"], "0",
+                          needs_input=True)["needs_input"] is True
+
+
 def test_handoff_text():
     h = common.handoff("Update", ["containers", "update", "mealie"], "0")
     assert common.handoff_text(h) == 'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}'
@@ -515,6 +521,7 @@ def test_vulns_image_drilldown(runner, vuln_cli):
     assert ignore["args"] == ["images", "vulnerabilities", "ignore", "CVE-2024-0001", "--image", "nginx:1",
                               "--package", "openssl", "--version", "3.0.1", "--reason", "<your reason>"]
     assert ignore["approval"] == "asks first"
+    assert ignore["needs_input"] is True and "needs_input" not in scan and "needs_input" not in update
     text = vulns.render_text(p)
     assert "nginx:1: 3 critical/high CVEs, 2 with a fix" in text and "- CVE-2024-0001 CRITICAL openssl 3.0.1 -> 3.0.9" in text
     assert "- CVE-2024-0002 HIGH zlib 1.2.0 (no fix)" in text
