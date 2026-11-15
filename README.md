@@ -361,15 +361,16 @@ the view. The views are read-only by design:
 - A view loads nothing from the network, writes all Arcane data as plain text (never as HTML), and may only
   call **its own tool**. Refresh and every drill-down are just extra arguments to that tool (`image`,
   `volume`, `container`, `tail`), which has no `confirm` or `allow_self` parameter.
-- Where a screen suggests an action it shows a **hand-off**: the `arcane_run` call as text, marked "routine" or
-  "asks first" using the same policy `arcane_run` applies, with two buttons. **Send to chat** (only where the
-  host accepts messages from views, per MCP Apps `ui/message`) posts "Please run this from the Arcane board:
-  <command>" as if you had typed it, and **Copy** puts the command on the clipboard (if the host blocks the
-  clipboard, the text is selected for Ctrl/Cmd+C). Neither runs anything: Claude receives the message like any
-  other and calls `arcane_run`, so the server's policy and confirmation rules apply unchanged, and commands that
-  ask first still ask first (the message also tells Claude to check with you). The view can't approve
-  anything. Templates that need your input (the "ignore this CVE" command needs a reason), blocked commands and
-  this MCP server's own project and containers (use the Arcane UI) get no Send button.
+- Where a screen suggests an action it shows a **hand-off**: a button with the action's name ("Update SearXNG",
+  "Delete volume X"), marked "routine" or "asks first" using the same policy `arcane_run` applies. Where the host
+  accepts messages from views (MCP Apps `ui/message`), clicking it posts "Please run this from the Arcane board:
+  <command>" into the chat as if you had typed it; the command itself sits behind "Show command" (with Copy).
+  The view runs nothing: Claude receives the message like any other and calls `arcane_run`, so the server's
+  policy and confirmation rules apply unchanged, and commands that ask first still ask first (the message also
+  tells Claude to check with you). The view can't approve anything. Without host support, for templates that need
+  your input (the "ignore this CVE" command needs a reason) and for blocked commands, the command is shown as
+  text with a Copy button to paste into chat instead. For this MCP server's own project and containers the view
+  says to use the Arcane UI.
 - Everything the screens run goes through `CliRunner` (or the log collector), restricted to read-only
   commands, so redaction, audit logging and output caps apply as for `arcane_run`.
 

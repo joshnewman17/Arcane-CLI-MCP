@@ -41,8 +41,9 @@ async function scenario(hostCapabilities, handoff, reply) {
   await new Promise((r) => setImmediate(r));
   env.run("globalThis.__h = " + JSON.stringify(handoff));
   const block = env.run("handoffBlock(globalThis.__h)");
-  const send = block.button("Send to chat");
-  const out = { hasSend: !!send, hasCopy: !!block.button("Copy"), texts: block.texts() };
+  const send = block.all().find((n) => n.tag === "button" && n.className === "primary");
+  const out = { hasSend: !!send, sendLabel: send && send.textContent, hasCopy: !!block.button("Copy"), texts: block.texts(),
+                commandHidden: block.all().some((n) => n.tag === "details" && !n.open && n.all().some((c) => c.tag === "code")) };
   if (send && reply) {
     const done = send.click();
     await new Promise((r) => setImmediate(r));
@@ -51,7 +52,7 @@ async function scenario(hostCapabilities, handoff, reply) {
     env.deliver({ id: msg.id, result: reply === "error" ? { isError: true } : {} });
     await done;
     out.buttonAfter = send.textContent;
-    out.note = block.texts().filter((t) => /Sent|not accept|Copy the command/.test(t));
+    out.note = block.texts().filter((t) => /Sent to the chat|not accept|Show command and paste/.test(t));
   }
   out.messages = env.posted.filter((m) => m.method === "ui/message").length;
   return out;

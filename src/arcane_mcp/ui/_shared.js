@@ -301,21 +301,15 @@ function sortableTable(columns, rows, opts) {
   return { node: wrap, setRows(next) { data = next || []; draw(); } };
 }
 
-// Shows a hand-off the server built. The view never runs it: the user copies it, or (where the host allows)
-// clicks "Send to chat", which posts the same command as a message. Claude then decides whether to run it,
-// and commands that "ask first" still do. Templates that need the user's input (e.g. a reason) only get Copy.
+// Shows a hand-off the server built as an action button (the server's label, e.g. "Update SearXNG").
+// The view never runs it: where the host allows, clicking posts the command into the chat as a message and
+// Claude decides whether to run it, with commands that "ask first" still asking. The command itself stays
+// behind "Show command". Without host support (or for templates that need the user's input, e.g. a reason),
+// the command is shown with a Copy button instead, to paste into the chat.
 function handoffBlock(h) {
   const box = el("div", "handoff");
-  const head = el("div", "row");
-  head.append(el("span", "name", h.label));
-  const chipEl = chip(h.approval, h.approval === "routine" ? "info" : "warn");
-  if (h.reason) chipEl.title = h.reason;
-  head.append(chipEl);
-  box.append(head);
-  if (h.reason) box.append(el("div", "sub", h.reason));
-  if (h.warning) box.append(el("div", "error", h.warning));
   if (h.self) {
-    box.append(el("div", "note", "Update from the Arcane UI"));
+    box.append(el("span", "name", h.label), el("div", "note", "Update from the Arcane UI"));
     return box;
   }
   const call = { args: h.args };
@@ -324,7 +318,7 @@ function handoffBlock(h) {
   const code = el("code", "cmd", text);
   const copy = el("button", null, "Copy");
   copy.type = "button";
-  const copyIt = async () => {
+  copy.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(text);
       copy.textContent = "Copied";
@@ -338,12 +332,14 @@ function handoffBlock(h) {
       copy.textContent = "Press Ctrl/Cmd+C";
     }
     setTimeout(() => { copy.textContent = "Copy"; }, 2500);
-  };
-  copy.addEventListener("click", copyIt);
-  const canSend = bridge.canMessage() && !h.needs_input && h.approval !== "blocked";
+  });
+  const chipEl = chip(h.approval, h.approval === "routine" ? "info" : "warn");
+  if (h.reason) chipEl.title = h.reason;
+  const head = el("div", "row");
   const note = el("div", "note");
+  const canSend = bridge.canMessage() && !h.needs_input && h.approval !== "blocked";
   if (canSend) {
-    const send = el("button", "primary", "Send to chat");
+    const send = el("button", "primary", h.label);
     send.type = "button";
     send.addEventListener("click", async () => {
       send.disabled = true;
@@ -351,24 +347,32 @@ function handoffBlock(h) {
         await bridge.sendToChat("Please run this from the Arcane board: " + text
           + (h.approval === "routine" ? "" : " Check with me before you run it."));
         send.textContent = "Sent";
-        note.textContent = "Sent. See the chat for the result.";
+        note.textContent = h.approval === "routine"
+          ? "Sent to the chat. Claude runs it there."
+          : "Sent to the chat. Claude will ask you first.";
       } catch (err) {
         send.textContent = "Not sent";
-        note.textContent = err.message + ". Copy the command and paste it into the chat instead.";
-        send.disabled = false;
+        note.textContent = err.message + ". Use Show command and paste it into the chat instead.";
       }
-      setTimeout(() => { send.textContent = "Send to chat"; }, 2500);
+      send.disabled = false;
+      setTimeout(() => { send.textContent = h.label; }, 2500);
     });
-    box.append(code, send, copy);
-    note.textContent = h.approval === "routine"
-      ? "Posts this to the chat; Claude runs it."
-      : "Posts this to the chat; Claude will ask you first.";
+    head.append(send, chipEl);
   } else {
-    box.append(code, copy);
+    head.append(el("span", "name", h.label), chipEl);
+  }
+  box.append(head);
+  if (h.reason) box.append(el("div", "sub", h.reason));
+  if (h.warning) box.append(el("div", "error", h.warning));
+  const cmd = el("div");
+  cmd.append(code, copy);
+  if (canSend) {
+    box.append(expandable("Show command", cmd, false), note);
+  } else {
+    box.append(cmd, note);
     note.textContent = h.needs_input
       ? "Fill in the placeholders, then paste into chat; Claude will ask before running it."
       : "Paste into chat; Claude will ask before running it.";
   }
-  box.append(note);
   return box;
 }
