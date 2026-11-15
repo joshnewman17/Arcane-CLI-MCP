@@ -299,6 +299,7 @@ function handoffBlock(h) {
   head.append(chipEl);
   box.append(head);
   if (h.reason) box.append(el("div", "sub", h.reason));
+  if (h.warning) box.append(el("div", "error", h.warning));
   if (h.self) {
     box.append(el("div", "note", "Update from the Arcane UI"));
     return box;

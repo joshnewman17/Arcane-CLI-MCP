@@ -339,6 +339,40 @@ def test_disk_keep_hint_for_data_like_names(runner, cli):  # noqa: F811
     assert "the name suggests real data" in disk.render_text(p)
 
 
+def test_disk_never_offers_arcanes_own_volumes_for_deletion(runner, cli):  # noqa: F811
+    # Real instance: no container references these between runs, yet arcane-backups holds the only backups.
+    sizes = {"summary": {"unreferenced_count": 4, "unreferenced_size": "5.0 GB"},
+             "named": [{"name": "arcane-backups", "size": "24.7 MB", "bytes": 24_670_955, "refCount": 0},
+                       {"name": "arcane-trivy-cache", "size": "3.7 GB", "bytes": 3_698_295_090, "refCount": 0},
+                       {"name": "Arcane_data", "size": "1 MB", "bytes": 1_000_000, "refCount": 0},
+                       {"name": "arcanex-notes", "size": "1 MB", "bytes": 1_000_000, "refCount": 0}]}
+    cli(responses={("volumes", "sizes"): (0, sizes, ""), ("images", "list"): (0, {"data": []}, ""),
+                   ("containers", "list"): (0, {"data": []}, "")})
+    p = disk.collect(runner)
+    named = {v["name"]: v for v in p["volumes"]["named"]}
+    for name in ("arcane-backups", "arcane-trivy-cache", "Arcane_data"):
+        assert named[name]["candidate"] is False and named[name]["protected"] is True, name
+    assert named["arcanex-notes"]["candidate"] is True and "protected" not in named["arcanex-notes"]  # a lookalike
+    assert [c["title"] for c in p["candidates"]] == ["arcanex-notes"]
+    # `volumes prune` would still take them, so every prune hand-off says so.
+    prune = next(h for h in p["handoffs"] if h["args"] == ["volumes", "prune"])
+    assert "arcane-backups" in prune["warning"] and "Arcane_data" in prune["warning"]
+    text = disk.render_text(p)
+    assert "Not offered for cleanup (Arcane's own): arcane-backups, arcane-trivy-cache, Arcane_data" in text
+    assert "hold your backups" in text
+
+
+def test_disk_prune_warning_only_names_arcane_volumes_when_present(runner, cli, disk_cli):  # noqa: F811
+    # The recorded sample has an unreferenced arcane-backups; a host without any gets the plain warning.
+    p = disk.collect(runner)
+    prune = next(h for h in p["handoffs"] if h["args"] == ["volumes", "prune"])
+    assert "Arcane's own (arcane-backups)" in prune["warning"]
+    cli(responses={("volumes", "sizes"): (0, [{"name": "scratch", "size": 10, "refCount": 0}], ""),
+                   ("images", "list"): (0, {"data": []}, ""), ("containers", "list"): (0, {"data": []}, "")})
+    plain = next(h for h in disk.collect(runner)["handoffs"] if h["args"] == ["volumes", "prune"])
+    assert "Arcane's own" not in plain["warning"] and "removes every unused volume" in plain["warning"]
+
+
 def test_disk_volume_usage_drilldown(runner, disk_cli):
     p = disk.collect(runner, volume="hermes_shared_volume")
     assert p["usage"]["ok"] and p["usage"]["in_use_by"] == ["hermes-api", "hermes-worker"]

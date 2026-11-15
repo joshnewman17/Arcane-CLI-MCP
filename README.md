@@ -351,7 +351,7 @@ at load time by `load_view`, so there is no build step):
 | `arcane_status_board` | `ui://arcane-cli-mcp/status-board.html` | Board of environments, projects and containers; "needs a look only" toggle. |
 | `arcane_updates_board` | `ui://arcane-cli-mcp/updates-board.html` | Filter All / Risky / Errors, text filter, sortable table; a row expands to its command. Risk tags are labelled "heuristic". |
 | `arcane_vuln_board` | `ui://arcane-cli-mcp/vuln-board.html` | Severity filter, "running only", sortable images; click an image for its CVE table (with "fix available") and next-step commands. |
-| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. |
+| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. Arcane's own `arcane-*` volumes (backups, scan caches) are never offered for deletion, and the "delete all unused volumes" command warns that it would remove them. |
 | `arcane_project_view` | `ui://arcane-cli-mcp/project-view.html` | Expandable containers of one project, "Recent logs" per container with a client-side line filter. |
 
 Hosts that support MCP Apps render them; they follow the host's light or dark theme and fit a phone.
