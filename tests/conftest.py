@@ -22,6 +22,7 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         default_env="0",
         auth_token=MCP_TOKEN,
         cli_path=sys.executable,  # replaced per test where a real exec is needed
+        cli_generation="2",  # no Arcane server to ask in tests; test_compat.py covers detection
         state_dir=tmp_path / "state",
         audit_log_path=tmp_path / "data" / "audit.log",
         max_output_chars=40000,

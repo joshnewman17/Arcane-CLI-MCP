@@ -57,6 +57,11 @@ class Settings:
     default_timeout_s: int = 120
     long_timeout_s: int = 1800
     cli_path: str = "arcane-cli"
+    # Arcane v2 and v3 need different CLIs (see compat.py). When set, the server's major version
+    # picks between them; cli_path stays as the single-binary fallback.
+    cli_path_v2: str | None = None
+    cli_path_v3: str | None = None
+    cli_generation: str = "auto"  # "auto" (ask the server), "2" or "3"
     state_dir: Path = Path(tempfile.gettempdir()) / "arcane-cli-mcp"
     audit_log_path: Path | None = Path("/data/audit.log")
     verify_tls: bool = True
@@ -131,6 +136,11 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
 
     audit = env.get("AUDIT_LOG_PATH", "/data/audit.log").strip()
     cli_path = env.get("ARCANE_CLI_PATH", "").strip() or shutil.which("arcane-cli") or "arcane-cli"
+    cli_path_v2 = env.get("ARCANE_CLI_PATH_V2", "").strip() or shutil.which("arcane-cli-v2")
+    cli_path_v3 = env.get("ARCANE_CLI_PATH_V3", "").strip() or shutil.which("arcane-cli-v3")
+    cli_generation = (env.get("ARCANE_CLI_GENERATION", "auto").strip().lower().lstrip("v")) or "auto"
+    if cli_generation not in ("auto", "2", "3"):
+        raise ConfigError("ARCANE_CLI_GENERATION must be auto, 2 or 3")
 
     docs_repo = env.get("DOCS_REPO", "getarcaneapp/website").strip() or "getarcaneapp/website"
     docs_ref = env.get("DOCS_REF", "main").strip() or "main"
@@ -151,6 +161,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         default_timeout_s=_int("DEFAULT_TIMEOUT_S", env.get("DEFAULT_TIMEOUT_S"), 120),
         long_timeout_s=_int("LONG_TIMEOUT_S", env.get("LONG_TIMEOUT_S"), 1800),
         cli_path=cli_path,
+        cli_path_v2=cli_path_v2,
+        cli_path_v3=cli_path_v3,
+        cli_generation=cli_generation,
         state_dir=Path(env.get("ARCANE_MCP_STATE_DIR", "").strip() or Path(tempfile.gettempdir()) / "arcane-cli-mcp"),
         audit_log_path=Path(audit) if audit else None,
         verify_tls=_bool(env.get("ARCANE_VERIFY_TLS"), default=True),

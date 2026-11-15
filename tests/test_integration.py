@@ -2,7 +2,7 @@
 
     ARCANE_IT=1 ARCANE_URL=https://arcane.lan ARCANE_API_KEY=... pytest -m integration
 
-Needs arcane-cli on PATH (or ARCANE_CLI_PATH). Only read-only commands are run.
+Needs arcane-cli on PATH (arcane-cli-v2 / arcane-cli-v3, or ARCANE_CLI_PATH[_V2|_V3]). Only read-only commands are run.
 """
 
 import io
@@ -28,6 +28,12 @@ def live():
     red = Redactor(settings.secrets())
     stream = io.StringIO()
     return CliRunner(settings, red, AuditLog(None, red, stream)), settings, stream
+
+
+def test_a_cli_matching_the_server_was_selected(live):
+    runner, _, _ = live
+    status = runner.compat.status()
+    assert status["ok"] and status["source"] in ("server", "forced"), status
 
 
 def test_doctor(live):

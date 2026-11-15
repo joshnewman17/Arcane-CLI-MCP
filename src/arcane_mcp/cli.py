@@ -14,6 +14,7 @@ from typing import Any
 from . import compact as compact_mod
 from . import policy
 from .audit import AuditLog, Redactor
+from .compat import Compat, CompatError, Generation
 from .config import Settings
 
 STDERR_TAIL_CHARS = 2000
@@ -28,6 +29,8 @@ _HEX_ID = re.compile(r"^[0-9a-f]{12,64}$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _HELP_WORD = re.compile(r"^[a-z][a-z0-9-]*$")
 CONFIRMATION_MARKER = "confirmation required"
+# argv[0] when no arcane-cli fits the server (see compat.py); exec() reports the reason instead of running.
+NO_CLI = "<no-arcane-cli>"
 SELF_TARGET_MESSAGE = (
     "This would restart the MCP server itself; do it from the Arcane UI or confirm knowing the call will drop. "
     "Nothing was changed. Only with the user's explicit approval, retry with confirm=true and allow_self=true."
@@ -145,10 +148,34 @@ class CliRunner:
     settings: Settings
     redactor: Redactor
     audit: AuditLog
+    compat: Compat | None = None
     _env_cache: tuple[float, list[dict[str, Any]]] | None = field(default=None, init=False, repr=False)
+    _env_cache_gen: int = field(default=0, init=False, repr=False)
+    _compat_error: str | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.compat is None:
+            self.compat = Compat(self.settings)
+
+    @property
+    def generation(self) -> Generation:
+        """The arcane-cli generation matching the Arcane server (raises CompatError if none is installed)."""
+        assert self.compat is not None
+        return self.compat.generation()
+
+    def env_args(self, env: str) -> list[str]:
+        """``["--env", id]`` for Arcane v2, ``["--agent", id]`` for v3."""
+        return self.generation.env_args(env)
 
     def base_argv(self) -> list[str]:
-        return [self.settings.cli_path, "--config", str(self.settings.cli_config_path), "--no-color"]
+        assert self.compat is not None
+        try:
+            path = self.compat.cli_path()
+            self._compat_error = None
+        except CompatError as exc:
+            # Callers build argv without expecting a failure here; exec() turns this into a clear error.
+            path, self._compat_error = NO_CLI, str(exc)
+        return [path, "--config", str(self.settings.cli_config_path), "--no-color"]
 
     def subprocess_env(self) -> dict[str, str]:
         # Deliberately minimal: the API key and MCP token never reach the child's environment.
@@ -166,9 +193,10 @@ class CliRunner:
     def known_envs(self) -> list[dict[str, Any]] | None:
         """``[{id, name}]`` from `environments list`, cached for ENV_CACHE_TTL_S; None if unavailable."""
         now = time.monotonic()
-        if self._env_cache and now - self._env_cache[0] < ENV_CACHE_TTL_S:
+        gen = self.generation
+        if self._env_cache and self._env_cache_gen == gen.major and now - self._env_cache[0] < ENV_CACHE_TTL_S:
             return self._env_cache[1]
-        code, stdout, _, timed_out = self.exec(self.base_argv() + ["environments", "list", "--all", "--json"], 30)
+        code, stdout, _, timed_out = self.exec(self.base_argv() + [gen.env_group, "list", "--all", "--json"], 30)
         parsed, data = parse_json(stdout)
         items = data.get("data") if isinstance(data, dict) else data
         if code != 0 or timed_out or not parsed or not isinstance(items, list):
@@ -177,7 +205,7 @@ class CliRunner:
                 if isinstance(i, dict) and i.get("id") is not None]
         if not envs:
             return None
-        self._env_cache = (now, envs)
+        self._env_cache, self._env_cache_gen = (now, envs), gen.major
         return envs
 
     def resolve_env(self, env_id: str | None) -> str:
@@ -203,7 +231,7 @@ class CliRunner:
     # -- self-management guard -------------------------------------------------
 
     def _lookup(self, args: list[str], env: str) -> dict[str, Any] | None:
-        code, stdout, _, _ = self.exec(self.base_argv() + args + ["--env", env, "--json"],
+        code, stdout, _, _ = self.exec(self.base_argv() + args + self.env_args(env) + ["--json"],
                                        self.settings.default_timeout_s)
         parsed, data = parse_json(stdout)
         if code != 0 or not parsed or not isinstance(data, dict):
@@ -260,6 +288,8 @@ class CliRunner:
         return None
 
     def exec(self, argv: list[str], timeout: int) -> tuple[int | None, str, str, bool]:
+        if argv and argv[0] == NO_CLI:
+            return 127, "", self._compat_error or "no arcane-cli is available for this Arcane server", False
         try:
             proc = subprocess.run(
                 argv,
@@ -276,7 +306,7 @@ class CliRunner:
             err = exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             return None, out, err, True
         except FileNotFoundError:
-            return 127, "", f"arcane-cli not found at {self.settings.cli_path}", False
+            return 127, "", f"arcane-cli not found at {argv[0]}", False
 
     def display(self, args: list[str]) -> str:
         return self.redactor.text("arcane-cli " + " ".join(args))
@@ -292,11 +322,14 @@ class CliRunner:
         if allow_self:
             audit["allow_self"] = True
         try:
+            assert self.compat is not None
+            args, translated = self.compat.translate_args(args) if isinstance(args, list) else (args, None)
             decision = policy.evaluate(args, confirm=confirm, readonly=self.settings.readonly)
             if decision.help:
                 # Same output as arcane_cli_help (no trailing padding, policy note), without the `--env` noise.
                 return {**self.help(list(decision.command_path)), "note": "Answered by arcane_cli_help."}
-            env = self.resolve_env(env_id) if policy.env_scoped(decision.command_path) else None
+            env = (self.resolve_env(env_id)
+                   if policy.env_scoped(decision.command_path, self.generation.major) else None)
             audit["env_id"] = env
             if exclude_types and decision.command_path != ("activities", "list"):
                 raise policy.PolicyError("exclude_types only applies to ['activities', 'list']")
@@ -317,11 +350,13 @@ class CliRunner:
                 run_args = rest + ["--limit", str(fetch)]
 
         def with_env(a: list[str]) -> list[str]:
-            return a + (["--env", env] if env is not None else []) + ["--json"] + (["--yes"] if confirm else [])
+            return a + (self.env_args(env) if env is not None else []) + ["--json"] + (["--yes"] if confirm else [])
 
         cmd_args = with_env(run_args)
         audit["argv"] = cmd_args
         base: dict[str, Any] = {"command": self.display(cmd_args)}
+        if translated:
+            base["compat_note"] = translated
         if decision.stripped:
             base["stripped_args"] = decision.stripped
             base["note"] = (
@@ -454,7 +489,11 @@ class CliRunner:
         return out
 
     def environments(self) -> dict[str, Any]:
-        result = self.run(["environments", "list", "--all"], compact=False)
+        try:
+            group = self.generation.env_group
+        except CompatError as exc:
+            return {"ok": False, "error": str(exc)}
+        result = self.run([group, "list", "--all"], compact=False)
         if not result.get("ok"):
             return result
         payload = result.get("data")
@@ -471,8 +510,10 @@ class CliRunner:
     def doctor(self) -> dict[str, Any]:
         code, stdout, stderr, timed_out = self.exec(self.base_argv() + ["doctor", "--json"], 30)
         parsed, data = parse_json(stdout)
+        assert self.compat is not None
         return {
             "ok": code == 0 and not timed_out,
+            "cli": self.compat.status(),
             "doctor": self.redactor.obj(data) if parsed else None,
             "stderr_tail": tail(self.redactor.text(stderr), 500) or None,
         }

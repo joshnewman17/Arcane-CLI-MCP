@@ -163,7 +163,7 @@ class ComposeEditor:
 
     def _project_id(self, project: str, env: str) -> str:
         code, stdout, stderr, _ = self.runner.exec(
-            self.runner.base_argv() + ["projects", "get", project, "--env", env, "--json"],
+            self.runner.base_argv() + ["projects", "get", project, *self.runner.env_args(env), "--json"],
             self.settings.default_timeout_s,
         )
         parsed, data = parse_json(stdout)
@@ -328,7 +328,7 @@ class ComposeEditor:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(compose)
             argv = self.runner.base_argv() + ["projects", "update", project, "-f", str(path),
-                                              "--env", env, "--json", "--yes"]
+                                              *self.runner.env_args(env), "--json", "--yes"]
             code, stdout, stderr, timed_out = self.runner.exec(argv, self.settings.default_timeout_s)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -405,7 +405,7 @@ class ComposeEditor:
                     fh.write(content)
             argv = self.runner.base_argv() + ["projects", "create", "--name", project,
                                               "-f", str(paths["compose.yaml"]), "--env-file", str(paths[".env"]),
-                                              "--env", env, "--json", "--yes"]
+                                              *self.runner.env_args(env), "--json", "--yes"]
             code, stdout, stderr, timed_out = self.runner.exec(argv, self.settings.default_timeout_s)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)

@@ -26,6 +26,7 @@ from .access import AccessDenied, AccessVerifier
 from .api import ApiClient
 from .audit import AuditLog, Redactor, current_user
 from .cli import CliRunner
+from .compat import Compat
 from .compose_edit import ComposeEditor
 from .config import ConfigError, Settings, load_settings, write_cli_config
 from .docs import DocsClient
@@ -171,7 +172,8 @@ object. With compact=true (default), environment container/project/image/volume/
 same summaries as arcane_run, and a single project drops updateInfoByRef (it repeats serviceUpdates).
 
 The OpenAPI 3.1 spec is at /api/openapi.json. Fetch it, with care because it is large, to find paths.
-Environment-scoped paths look like /api/environments/{id}/projects.
+Environment-scoped paths look like /api/environments/{id}/projects. Arcane v3 calls them
+/api/agents/{id}/projects; either spelling works, the server's own is used.
 
 Examples:
 - {"path": "/api/environments"}
@@ -394,11 +396,12 @@ class HealthCache:
 
 def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiClient | None = None,
                  audit_stream: TextIO | None = None, playbooks: Playbooks | None = None,
-                 docs: DocsClient | None = None) -> MCPServer:
+                 docs: DocsClient | None = None, compat: Compat | None = None) -> MCPServer:
     redactor = Redactor(settings.secrets())
     audit = AuditLog(settings.audit_log_path, redactor, audit_stream)
-    runner = runner or CliRunner(settings, redactor, audit)
-    api = api or ApiClient(settings, redactor, audit)
+    compat = compat or (runner.compat if runner is not None and runner.compat is not None else Compat(settings))
+    runner = runner or CliRunner(settings, redactor, audit, compat=compat)
+    api = api or ApiClient(settings, redactor, audit, compat=compat)
     health = HealthCache(runner)
     compose_editor = ComposeEditor(runner, api, redactor, audit)
     collector = LogCollector(api, runner, redactor, audit)
@@ -688,9 +691,18 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("MCP_AUTH_TOKEN is not set: anyone who can reach port %s can control Docker", settings.port)
         log.warning("through Arcane. Set MCP_AUTH_TOKEN, or CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD.")
         log.warning("=" * 72)
-    log.info("arcane-cli-mcp %s listening on %s:%s%s (readonly=%s, cli=%s)", __version__, settings.host,
-             settings.port, "/<path>" if path != "/mcp" else path, settings.readonly, settings.cli_path)
-    mcp = build_server(settings)
+    compat = Compat(settings)
+    log.info("arcane-cli-mcp %s listening on %s:%s%s (readonly=%s)", __version__, settings.host,
+             settings.port, "/<path>" if path != "/mcp" else path, settings.readonly)
+    status = compat.status()
+    if status.get("ok"):
+        log.info("arcane-cli: using %s (%s) for Arcane server %s", status["generation"], status["cli_path"],
+                 status.get("server_version") or "of unknown version")
+        if status.get("note"):
+            log.warning("%s", status["note"])
+    else:
+        log.error("arcane-cli: %s", status["error"])
+    mcp = build_server(settings, compat=compat)
     uvicorn.run(http_app(settings, mcp, path), host=settings.host, port=settings.port,
                 access_log=False, log_level="warning", proxy_headers=True)
     return 0

@@ -13,6 +13,7 @@ import httpx
 from . import compact as compact_mod
 from .audit import AuditLog, Redactor
 from .cli import fit_output, truncate_text
+from .compat import Compat, CompatError
 from .config import Settings
 
 _SAFE_PATH = re.compile(r"^/api/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$")
@@ -63,8 +64,10 @@ def validate_query(query: dict[str, Any] | None) -> dict[str, str | list[str]]:
 
 class ApiClient:
     def __init__(self, settings: Settings, redactor: Redactor, audit: AuditLog,
-                 transport: httpx.BaseTransport | None = None) -> None:
+                 transport: httpx.BaseTransport | None = None, compat: Compat | None = None) -> None:
         self.settings = settings
+        # Arcane v3 serves /api/agents/... where v2 serves /api/environments/...; see compat.py.
+        self.compat = compat or Compat(settings)
         self.redactor = redactor
         self.audit = audit
         self._client = httpx.Client(
@@ -76,11 +79,19 @@ class ApiClient:
             transport=transport,
         )
 
+    def _route(self, path: str) -> str:
+        """``path`` with the environment segment this Arcane server uses (v2 ``environments``, v3 ``agents``)."""
+        try:
+            return self.compat.api_path(path)
+        except CompatError:
+            return path  # no CLI to pick for; the request itself will say whether the path exists
+
     def get(self, path: str, query: dict[str, Any] | None = None, fields: list[str] | None = None,
             compact: bool = True) -> dict[str, Any]:
         started = time.monotonic()
         try:
             validate_path(path)
+            path = self._route(path)
             params = validate_query(query)
             if fields is not None and (not isinstance(fields, list) or not all(
                     isinstance(f, str) and f.strip(".") for f in fields)):
@@ -128,13 +139,13 @@ class ApiClient:
         For server-side checks only (e.g. which .env placeholders are still unfilled). Never return
         the result, or anything derived from its values, to a caller.
         """
-        resp = self._client.get(validate_path(path))
+        resp = self._client.get(self._route(validate_path(path)))
         resp.raise_for_status()
         return resp.json()
 
     def stream(self, path: str) -> Any:
         """Open a validated GET as a streaming response (context manager); callers handle errors."""
-        return self._client.stream("GET", validate_path(path), timeout=httpx.Timeout(
+        return self._client.stream("GET", self._route(validate_path(path)), timeout=httpx.Timeout(
             self.settings.default_timeout_s, connect=10, read=120))
 
     def close(self) -> None:
