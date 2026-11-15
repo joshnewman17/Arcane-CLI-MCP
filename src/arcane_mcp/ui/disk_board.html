@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane disk review</title>
+<!--
+  MCP App view for the arcane_disk_board tool. Read-only: the only tool it ever calls is
+  arcane_disk_board itself (Refresh and "Who uses this?"). Removal commands are shown as hand-offs to
+  copy, never run. Everything from Arcane is rendered with textContent, and nothing is loaded from
+  the network.
+-->
+<style>/*@shared-css*/</style>
+<style>
+  .bar { height: 6px; background: var(--bg2); border-radius: 3px; min-width: 60px; margin-top: 4px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--info); }
+  .bar.cand > span { background: var(--warn); }
+  .card { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin: 8px 0; }
+  .card h3 { font-size: 14px; margin: 0 0 4px; font-weight: 600; overflow-wrap: anywhere; }
+  .panel { border: 1px solid var(--info); border-radius: var(--radius); padding: 8px 10px; margin: 8px 0; }
+  h2 { font-size: 14px; margin: 16px 0 6px; font-weight: 600; }
+  ul.plain { margin: 4px 0; padding-left: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Disk review</h1>
+  <span class="stamp" id="stamp"></span>
+  <button id="refresh" type="button" hidden>Refresh</button>
+  <button id="expand" type="button" hidden>Expand</button>
+</header>
+<div class="controls" id="controls"></div>
+<main id="board"><div class="empty">Waiting for data…</div></main>
+<script>/*@shared-js*/</script>
+<script>
+const TOOL = "arcane_disk_board";
+const APP = "arcane-disk-board";
+(() => {
+  "use strict";
+  let board = null;
+  let candidatesOnly = false;
+  let needle = "";
+
+  const columns = [
+    { key: "name", label: "Volume", render: (v) => nameCell(v) },
+    { key: "bytes", label: "Size", value: (v) => v.bytes || 0, render: (v) => sizeCell(v) },
+    { key: "refCount", label: "Used by", value: (v) => (v.refCount === undefined ? -1 : v.refCount),
+      render: (v) => (v.refCount === 0 ? "nothing" : v.refCount + " container(s)") },
+    { key: "candidate", label: "Review", value: (v) => (v.candidate ? 1 : 0), render: (v) => reviewCell(v) },
+    { key: "who", label: "", sortable: false, render: (v) => whoButton(v) },
+  ];
+  const table = sortableTable(columns, [], { key: (v) => v.name, sortKey: "bytes", sortDir: -1 });
+
+  function nameCell(v) {
+    const anonymous = /^[0-9a-f]{64}$/.test(v.name);
+    const box = el("div");
+    box.append(el("span", "name", anonymous ? v.name.slice(0, 12) + "…" : v.name));
+    if (anonymous) box.append(el("span", "sub", " anonymous"));
+    if (v.keep_hint) box.append(chip("looks like data", "warn"));
+    return box;
+  }
+
+  function sizeCell(v) {
+    const max = Math.max(1, ...allVolumes().map((x) => x.bytes || 0));
+    const box = el("div");
+    box.append(el("div", null, v.size === undefined || v.size === null ? "?" : v.size));
+    const bar = el("div", "bar" + (v.candidate ? " cand" : ""));
+    const fill = el("span");
+    fill.style.width = Math.max(1, Math.round(((v.bytes || 0) / max) * 100)) + "%";
+    bar.append(fill);
+    box.append(bar);
+    return box;
+  }
+
+  function reviewCell(v) {
+    const box = el("div", "chips");
+    if (v.self) box.append(chip("this server", "warn"));
+    else if (v.candidate) box.append(chip("candidate", "warn"));
+    else box.append(chip("keep", "ok"));
+    if (v.why) box.append(el("span", "sub", v.why));
+    return box;
+  }
+
+  function whoButton(v) {
+    const b = el("button", null, "Who uses this?");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { await bridge.call({ env_id: board.env_id, volume: v.name }); }
+      catch (err) { b.textContent = "Failed: " + err.message; }
+    });
+    return b;
+  }
+
+  function allVolumes() {
+    const vols = board && board.volumes ? board.volumes : {};
+    return (vols.named || []).concat(vols.anonymous || []);
+  }
+
+  function visibleVolumes() {
+    return allVolumes().filter((v) => (!candidatesOnly || v.candidate)
+      && (!needle || v.name.toLowerCase().includes(needle)));
+  }
+
+  function candidateCard(c) {
+    const card = el("div", "card");
+    card.append(el("h3", null, c.title + (c.size ? " (" + c.size + ")" : "")));
+    if (c.why) card.append(el("div", "sub", c.why));
+    if (c.keep_hint) card.append(chip(c.keep_hint, "warn"));
+    if (c.warning) card.append(el("div", "error", c.warning));
+    if ((c.items || []).length) {
+      const list = el("ul", "plain");
+      for (const i of c.items) {
+        const parts = [i.name];
+        if (i.mb !== undefined) parts.push(i.mb + " MB");
+        if (i.state) parts.push(i.state);
+        if (i.project) parts.push("project " + i.project);
+        list.append(el("li", null, parts.join(" · ")));
+      }
+      card.append(expandable((c.items.length) + " item(s)", list, c.kind === "containers"));
+    }
+    if (c.handoff) card.append(handoffBlock(c.handoff));
+    else card.append(el("div", "note", "Review only: decide in the Arcane UI or ask Claude."));
+    return card;
+  }
+
+  function usagePanel(u) {
+    const panel = el("div", "panel");
+    panel.append(el("div", "name", "Who uses " + u.volume));
+    if (!u.ok) {
+      panel.append(el("div", "error", u.error || "Could not check usage."));
+    } else if ((u.in_use_by || []).length) {
+      const list = el("ul", "plain");
+      for (const n of u.in_use_by) list.append(el("li", null, n));
+      panel.append(list);
+    } else {
+      panel.append(el("div", "note", "Arcane lists nothing using this volume."));
+    }
+    if (u.detail !== undefined && u.detail !== null) {
+      panel.append(expandable("Raw usage", el("pre", "out", JSON.stringify(u.detail, null, 2))));
+    }
+    const back = el("button", null, "Back");
+    back.type = "button";
+    back.addEventListener("click", () => bridge.call({ env_id: board.env_id }).catch(() => {}));
+    panel.append(back);
+    return panel;
+  }
+
+  function draw() {
+    const main = document.getElementById("board");
+    main.replaceChildren();
+    if (!board) return;
+    const s = (board.volumes && board.volumes.summary) || {};
+    const im = board.images || {};
+    const rec = board.reclaimable || {};
+    const tiles = el("div", "tiles");
+    tiles.append(tile(s.total_size || "?", (s.total || 0) + " volumes"),
+      tile(s.unreferenced_size || "0 B", (s.unreferenced_count || 0) + " unreferenced"),
+      tile((im.unused_mb || 0) + " MB", (im.unused || 0) + " unused images"),
+      tile(rec.volumes_size || "0 B", "volumes a prune would remove"));
+    main.append(tiles);
+    if (board.error) main.append(el("div", "error", board.error));
+    if (board.truncated) main.append(el("div", "note", "Some items were cut to fit the server's limit."));
+    if (board.usage) main.append(usagePanel(board.usage));
+
+    main.append(el("h2", null, "Candidates"));
+    if (!(board.candidates || []).length) main.append(el("div", "note", "Nothing stands out as a cleanup candidate."));
+    for (const c of board.candidates || []) main.append(candidateCard(c));
+
+    main.append(el("h2", null, "Volumes"));
+    table.setRows(visibleVolumes());
+    main.append(table.node);
+    if (board.volumes && board.volumes.note) main.append(el("div", "note", board.volumes.note));
+
+    const other = el("div");
+    for (const h of board.handoffs || []) other.append(handoffBlock(h));
+    main.append(expandable("Other cleanup commands, safest first", other));
+    bridge.reportSize();
+  }
+
+  function render(payload, text) {
+    const main = document.getElementById("board");
+    if (!payload) {
+      board = null;
+      main.replaceChildren(el("pre", "note", text || "No data."));
+      return;
+    }
+    board = payload;
+    document.getElementById("stamp").textContent = payload.generated_at
+      ? (payload.env_name || "") + " as of "
+        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : "";
+    if (!payload.volumes) {
+      main.replaceChildren(el("div", "error", payload.error || "No data."));
+      return;
+    }
+    draw();
+  }
+
+  const toggle = el("label", "toggle");
+  const box = el("input");
+  box.type = "checkbox";
+  box.addEventListener("change", () => { candidatesOnly = box.checked; draw(); });
+  toggle.append(box, document.createTextNode(" Candidates only"));
+  document.getElementById("controls").append(toggle, filterBox((v) => { needle = v; draw(); }, "Filter volumes…"));
+
+  bridge.start({
+    tool: TOOL,
+    onResult: render,
+    refreshArgs: () => (board && board.env_id ? { env_id: String(board.env_id) } : {}),
+  });
+})();
+</script>
+</body>
+</html>

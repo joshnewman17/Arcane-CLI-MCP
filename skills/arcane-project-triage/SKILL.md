@@ -13,6 +13,8 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_api_get` 
 - `needs_confirmation: true` means stop and ask. Never auto-retry with `confirm=true`.
 
 ## Steps
+In apps that render MCP Apps, `arcane_project_view` (read-only, `project` plus optional `container` for recent logs) shows steps 2 and 3 in one view; use it once you know the project.
+
 1. **Find the project.** `["projects", "list", "--all"]`. Match the user's description to a project name. Ask if it's ambiguous.
 2. **Project details.** `["projects", "get", "<project>"]`. Note its status, services, and compose/env file locations.
 3. **Container states.** `["containers", "list", "--all"]`, filtered to the project's containers (`--label com.docker.compose.project=<project>` works when the label is present). For each container that isn't running and healthy: `["containers", "get", "<name>"]`. Look at the state, exit code, restart count, health check output, and ports.

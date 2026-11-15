@@ -1,0 +1,10 @@
+{
+  "_synthetic": "Hand-written to match the shape we expect from `volumes usage --json`; NOT captured from a real Arcane. The renderer only relies on lists of named containers.",
+  "data": {
+    "name": "hermes_shared_volume",
+    "containers": [
+      {"id": "abc123def456", "name": "/hermes-worker", "state": "exited"},
+      {"id": "123456abcdef", "name": "hermes-api"}
+    ]
+  }
+}

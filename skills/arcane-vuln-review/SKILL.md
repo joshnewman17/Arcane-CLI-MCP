@@ -13,6 +13,8 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
 - `needs_confirmation: true` means stop and ask. Never auto-retry with `confirm=true`.
 
 ## Steps
+In apps that render MCP Apps, start with `arcane_vuln_board` (read-only: images ranked running first with critical/high counts; `image` lists one image's CVEs and shows the scan, update and ignore commands); it covers steps 1 to 3.
+
 1. **Overview.** `["images", "vulnerabilities", "summary"]`. Expect big totals on a homelab (hundreds of criticals,
    thousands of highs across dozens of images); the totals alone aren't actionable, so don't lead with them.
    Note how many images are **not scanned** and say so. Check `["images", "vulnerabilities", "status"]` if results look

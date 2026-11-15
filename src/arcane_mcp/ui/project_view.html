@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane project</title>
+<!--
+  MCP App view for the arcane_project_view tool. Read-only: the only tool it ever calls is
+  arcane_project_view itself (Refresh and "Recent logs"). Restart, redeploy and similar commands are
+  shown as hand-offs to copy, never run. Everything from Arcane, log lines included, is rendered
+  with textContent, and nothing is loaded from the network.
+-->
+<style>/*@shared-css*/</style>
+<style>
+  .ctr { display: grid; grid-template-columns: 10px 1fr; gap: 2px 8px; padding: 4px 0 4px 6px; }
+  .ctr .meta { grid-column: 2; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; font-family: var(--mono); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+  .dot.idle { background: var(--muted); }
+  .card { border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 10px; margin: 6px 0; }
+  .panel { border: 1px solid var(--info); border-radius: var(--radius); padding: 8px 10px; margin: 8px 0; }
+  h2 { font-size: 14px; margin: 16px 0 6px; font-weight: 600; }
+  select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 3px 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Project</h1>
+  <span class="stamp" id="stamp"></span>
+  <button id="refresh" type="button" hidden>Refresh</button>
+  <button id="expand" type="button" hidden>Expand</button>
+</header>
+<main id="board"><div class="empty">Waiting for data…</div></main>
+<script>/*@shared-js*/</script>
+<script>
+const TOOL = "arcane_project_view";
+const APP = "arcane-project-view";
+(() => {
+  "use strict";
+  let board = null;
+  let grep = "";
+  let tail = "100";
+
+  function issueKind(issue) {
+    if (issue === "unhealthy" || issue === "exited" || issue === "dead") return "bad";
+    if (issue === "update available") return "info";
+    return "warn";
+  }
+
+  function dotClass(c) {
+    if (c.health === "unhealthy" || c.state === "exited" || c.state === "dead") return "dot bad";
+    if (c.state && c.state !== "running") return "dot idle";
+    if (c.hasUpdate) return "dot warn";
+    return "dot";
+  }
+
+  function logsButton(c) {
+    const b = el("button", null, "Recent logs");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      b.textContent = "Loading…";
+      try {
+        await bridge.call({ project: board.project.name, env_id: board.env_id, container: c.name, tail: Number(tail) });
+      } catch (err) { b.textContent = "Failed: " + err.message; }
+    });
+    return b;
+  }
+
+  function containerCard(c) {
+    const card = el("div", "card");
+    const row = el("div", "ctr");
+    row.append(el("span", dotClass(c)));
+    const line = el("div", "row");
+    line.append(el("span", "name", c.name || "?"));
+    for (const issue of c.issues || []) line.append(chip(issue, issueKind(issue)));
+    row.append(line);
+    const meta = [c.status || c.state, c.image].filter(Boolean).join(" · ");
+    if (meta) row.append(el("div", "meta", meta));
+    card.append(row);
+
+    const body = el("div");
+    if ((c.ports || []).length) body.append(el("div", "sub", "Ports: " + c.ports.join(", ")));
+    if (board.logs_available) {
+      const tailSelect = el("select");
+      for (const n of ["50", "100", "300", "500"]) {
+        const o = el("option", null, n + " lines");
+        o.value = n;
+        tailSelect.append(o);
+      }
+      tailSelect.value = tail;
+      tailSelect.addEventListener("change", () => { tail = tailSelect.value; });
+      body.append(tailSelect, document.createTextNode(" "), logsButton(c));
+    } else {
+      body.append(el("div", "note", "Logs are disabled on this server."));
+    }
+    card.append(expandable("Details", body, board.logs && board.logs.container === c.name));
+    return card;
+  }
+
+  function logsPanel(logs) {
+    const panel = el("div", "panel");
+    const head = el("div", "row");
+    head.append(el("span", "name", "Logs: " + logs.container));
+    head.append(el("span", "sub", logs.lines.length + " lines"));
+    const back = el("button", null, "Back");
+    back.type = "button";
+    back.addEventListener("click", () => bridge.call({ project: board.project.name, env_id: board.env_id }).catch(() => {}));
+    head.append(back);
+    panel.append(head);
+    const out = el("pre", "out");
+    const show = () => {
+      const lines = grep ? logs.lines.filter((l) => l.toLowerCase().includes(grep)) : logs.lines;
+      out.textContent = lines.length ? lines.join("\n") : "(no matching lines)";
+      bridge.reportSize();
+    };
+    panel.append(filterBox((v) => { grep = v; show(); }, "Filter these lines…"), out);
+    for (const key of ["truncated", "scan_truncated"]) if (logs[key]) panel.append(el("div", "note", logs[key]));
+    show();
+    return panel;
+  }
+
+  function draw() {
+    const main = document.getElementById("board");
+    main.replaceChildren();
+    const p = board.project;
+    document.getElementById("title").textContent = "Project " + p.name;
+    const c = board.counts || {};
+    const tiles = el("div", "tiles");
+    tiles.append(tile(p.status || "?", "status"), tile(p.running || "?", "services running"),
+      tile(c.issues || 0, "need a look"), tile(p.hasUpdate ? "yes" : "no", "update available"));
+    main.append(tiles);
+    if (board.error) main.append(el("div", "error", board.error));
+    if (board.truncated) main.append(el("div", "note", "Some containers were cut to fit the server's limit."));
+    if (board.logs) main.append(logsPanel(board.logs));
+    main.append(el("h2", null, "Containers"));
+    if (!(board.containers || []).length) main.append(el("div", "note", "No containers found for this project."));
+    for (const ctr of board.containers || []) main.append(containerCard(ctr));
+    if (board.self) {
+      main.append(el("div", "note", "This is the MCP server's own project. Change it from the Arcane UI."));
+    } else if ((board.handoffs || []).length) {
+      const box = el("div");
+      for (const h of board.handoffs) box.append(handoffBlock(h));
+      main.append(expandable("Commands to copy", box));
+    }
+    bridge.reportSize();
+  }
+
+  function render(payload, text) {
+    const main = document.getElementById("board");
+    if (!payload) {
+      board = null;
+      main.replaceChildren(el("pre", "note", text || "No data."));
+      return;
+    }
+    document.getElementById("stamp").textContent = payload.generated_at
+      ? (payload.env_name || "") + " as of "
+        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : "";
+    if (!payload.project) {
+      main.replaceChildren(el("div", "error", payload.error || "No data."));
+      return;
+    }
+    board = payload;
+    draw();
+  }
+
+  bridge.start({
+    tool: TOOL,
+    onResult: render,
+    refreshArgs: () => {
+      const args = bridge.args();
+      const out = board ? { project: board.project.name } : { project: args.project };
+      if (board && board.env_id) out.env_id = String(board.env_id);
+      if (board && board.logs) { out.container = board.logs.container; out.tail = board.logs.tail; }
+      return out;
+    },
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,668 @@
+"""The interactive screens: payloads, text fallbacks and the hand-offs they display."""
+
+import json
+
+import pytest
+
+from arcane_mcp import policy
+from arcane_mcp.screens import _common as common
+
+from .conftest import API_KEY, make_settings  # noqa: F401
+from .test_shaping import cli  # noqa: F401 - fixture
+
+
+# -- _common ------------------------------------------------------------------------------------------
+
+
+def test_handoff_routine_and_asks_first():
+    routine = common.handoff("Update mealie", ["containers", "update", "mealie"], "0")
+    assert routine == {"label": "Update mealie", "tool": "arcane_run", "args": ["containers", "update", "mealie"],
+                       "env_id": "0", "approval": "routine", "reason": None, "self": False}
+    asks = common.handoff("Delete unused volumes", ["volumes", "prune"], "0")
+    assert asks["approval"] == "asks first" and "unused volumes" in asks["reason"]
+    # Computed only: the hand-off carries no way to approve itself.
+    assert not {"confirm", "allow_self"} & set(asks)
+
+
+def test_handoff_blocked_command_is_labelled():
+    assert common.handoff("x", ["auth", "login"], "0")["approval"] == "blocked"
+
+
+def test_handoff_text():
+    h = common.handoff("Update", ["containers", "update", "mealie"], "0")
+    assert common.handoff_text(h) == 'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}'
+    assert "Arcane UI" in common.handoff_text({**h, "self": True})
+
+
+def test_run_ro_rejects_anything_that_is_not_read_only(runner, cli):  # noqa: F811
+    fake = cli()
+    common.run_ro(runner, ["containers", "list", "--all"], "0")
+    assert fake.command_calls() == [["containers", "list", "--all", "--env", "0", "--json"]]
+    for args in (["volumes", "prune"], ["containers", "update", "x"], ["images", "vulnerabilities", "scan", "x"]):
+        with pytest.raises(AssertionError):
+            common.run_ro(runner, args, "0")
+    assert len(fake.command_calls()) == 1  # nothing else reached the CLI
+
+
+def test_self_name_match(settings):
+    assert common.is_self_project(settings, "arcane-cli-mcp") and common.is_self_project(settings, "Arcane-CLI-MCP")
+    assert not common.is_self_project(settings, "mealie")
+    assert common.is_self_container(settings, "arcane-cli-mcp")
+    assert common.is_self_container(settings, "/arcane-cli-mcp-tunnel")
+    assert common.is_self_container(settings, "something", project="arcane-cli-mcp")
+    assert not common.is_self_container(settings, "mealie", project="mealie")
+
+
+def test_envelope(runner, cli):  # noqa: F811
+    cli(envs=[{"id": "0", "name": "homelab"}])
+    payload, env = common.envelope(runner, None)
+    assert env == "0" and payload["env_name"] == "homelab" and payload["ok"]
+    bad, env = common.envelope(runner, "nope")
+    assert env is None and bad["ok"] is False and "unknown env_id" in bad["error"]
+
+
+# -- helpers shared by the screen tests -----------------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+from mcp import Client  # noqa: E402
+
+from arcane_mcp import server as server_mod  # noqa: E402
+from arcane_mcp.screens import disk, updates, vulns  # noqa: E402
+from arcane_mcp.screens import project as project_screen  # noqa: E402
+from arcane_mcp.ui import load_view  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+READ_ONLY_PATHS = {r.prefix for r in policy.READONLY}
+
+
+def assert_only_read_only(fake):
+    calls = fake.command_calls()
+    assert calls
+    for args in calls:
+        assert policy.command_path(args) in READ_ONLY_PATHS, args
+        assert "--yes" not in args
+
+
+def secret_free(payload, text):
+    assert API_KEY not in json.dumps(payload) and API_KEY not in text
+
+
+def ctr(name, image=None, project=None, update=False, latest=None, error=None, state="running", labels=None):
+    labels = {**(labels or {}), **({"com.docker.compose.project": project} if project else {})}
+    info = {"hasUpdate": update, "currentVersion": "current"}
+    if latest:
+        info["latestVersion"] = latest
+    if error:
+        info["error"] = error
+    return {"id": f"{name}-0123456789abcdef", "names": [f"/{name}"], "image": image or f"example/{name}:1.0",
+            "state": state, "status": "Up 2 days", "labels": labels, "updateInfo": info, "ports": []}
+
+
+def proj(name, update=False, errors=0, running=1, total=1):
+    return {"id": f"id-{name}", "name": name, "status": "running", "runningCount": running, "serviceCount": total,
+            "updateInfo": {"hasUpdate": update, "errorCount": errors, "imagesWithUpdates": 1 if update else 0}}
+
+
+async def call_tool(settings, name, args=None):
+    async with Client(server_mod.build_server(settings)) as c:
+        return await c.call_tool(name, args or {})
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+# -- update review ----------------------------------------------------------------------------------------
+
+UPDATE_CONTAINERS = {"data": [
+    ctr("mealie", "ghcr.io/mealie-recipes/mealie:v1.0.0", update=True, latest="v2.0.0"),
+    ctr("db", "postgres:latest", project="paperless", update=True),
+    ctr("paperless-web", "ghcr.io/paperless-ngx/paperless-ngx:2.1", project="paperless", update=True, latest="2.2"),
+    ctr("arcane-cli-mcp", "ghcr.io/joshnewman17/arcane-cli-mcp:latest", project="arcane-cli-mcp", update=True),
+    ctr("flaky", "example/flaky:1.0", update=False, error=f"registry said no token={API_KEY}"),
+    ctr("tunnel", "sha256:" + "b" * 64),
+    ctr("fine", "example/fine:1.0"),
+    ctr("traefik", "traefik:v3.1", update=True, latest="v3.2"),
+]}
+UPDATE_PROJECTS = {"data": [proj("paperless", update=True, total=2), proj("arcane-cli-mcp", update=True),
+                            proj("fine")]}
+
+
+@pytest.fixture
+def update_cli(cli):  # noqa: F811
+    return cli(responses={("containers", "list"): (0, UPDATE_CONTAINERS, ""),
+                          ("projects", "list"): (0, UPDATE_PROJECTS, ""),
+                          ("jobs", "list"): (0, json.loads((FIXTURES / "sample-jobs-list.json").read_text()), "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def test_updates_items_risk_and_order(runner, update_cli):
+    p = updates.collect(runner)
+    assert p["ok"] and p["env_id"] == "0" and p["env_name"] == "homelab"
+    by_name = {i["name"]: i for i in p["items"]}
+    # Leaf items first; databases, then core infrastructure last.
+    assert [i["name"] for i in p["items"]] == ["arcane-cli-mcp", "flaky", "mealie", "paperless", "traefik"]
+    assert by_name["mealie"]["risk"] == []
+    assert by_name["traefik"]["risk"] == ["core infra"]
+    assert by_name["paperless"]["risk"] == ["moving tag", "database"]  # postgres:latest in the project
+    assert by_name["paperless"]["kind"] == "project" and by_name["paperless"]["containers"] == ["db", "paperless-web"]
+    assert by_name["paperless"]["handoff"]["args"] == ["projects", "upgrade", "paperless"]
+    assert {i["name"] for i in p["items"]} == set(by_name)
+    # Containers that are just in a flagged project aren't listed twice.
+    assert "db" not in by_name and "paperless-web" not in by_name
+    assert p["counts"] == {"updates": 5, "risky": 3, "errors": 1, "untagged": 1}
+    assert p["untagged"] == [{"name": "tunnel", "image": "b" * 12}]
+
+
+def test_updates_traefik_is_core_infra(runner, update_cli):
+    item = next(i for i in updates.collect(runner)["items"] if i["name"] == "traefik")
+    assert updates.risk_tags("traefik:v3.1") == ["core infra"]
+    assert item["risk"] == ["core infra"]
+
+
+@pytest.mark.parametrize("image,tags", [
+    ("postgres:latest", ["moving tag", "database"]), ("redis", ["moving tag", "database"]),
+    ("redis:7.2", ["database"]), ("ghcr.io/x/app:main-abc123", ["moving tag"]), ("x/app:develop", ["moving tag"]),
+    ("registry.local:5000/team/app", ["moving tag"]), ("registry.local:5000/team/app:1.2", []),
+    ("x/app:nightly", ["moving tag"]), ("x/app:edge", ["moving tag"]), ("x/app:1.2.3@sha256:" + "a" * 64, []),
+    ("lscr.io/linuxserver/pihole:2024.1", ["core infra"]), ("x/mariadb:11", ["database"]), (None, []),
+])
+def test_risk_tags(image, tags):
+    assert updates.risk_tags(image) == tags
+
+
+def test_updates_handoff_for_loose_container_is_routine(runner, update_cli):
+    mealie = next(i for i in updates.collect(runner)["items"] if i["name"] == "mealie")
+    assert mealie["kind"] == "container" and mealie["latestVersion"] == "v2.0.0" and mealie["self"] is False
+    assert mealie["handoff"]["args"] == ["containers", "update", "mealie"]
+    assert mealie["handoff"]["approval"] == "routine" and mealie["handoff"]["env_id"] == "0"
+
+
+def test_updates_self_project_has_no_command(runner, update_cli):
+    p = updates.collect(runner)
+    me = next(i for i in p["items"] if i["name"] == "arcane-cli-mcp")
+    assert me["self"] is True and me["handoff"]["self"] is True
+    text = updates.render_text(p)
+    assert "arcane-cli-mcp (project): " in text and "(MCP server: use Arcane UI)" in text and "Arcane UI" in text
+    assert 'arcane_run {"args":["projects","upgrade","arcane-cli-mcp"]' not in text
+
+
+def test_updates_auto_update_from_jobs(runner, update_cli):
+    assert updates.collect(runner)["auto_update"] == {"enabled": False, "unmet": ["Auto update enabled"]}
+    assert "Auto-update job: off (needs: Auto update enabled)" in updates.render_text(updates.collect(runner))
+
+
+def test_updates_text(runner, update_cli):
+    text = updates.render_text(updates.collect(runner))
+    assert text.splitlines()[0] == "Updates in homelab: 5 containers, 3 risky, 1 check errors"
+    assert ('- mealie: ghcr.io/mealie-recipes/mealie:v1.0.0 -> v2.0.0 | run: '
+            'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}') in text
+    assert "- paperless (project): postgres:latest, ghcr.io/paperless-ngx/paperless-ngx:2.1 -> 2.2 " \
+           "[moving tag, database]" in text
+    assert "Untagged images" in text and "heuristics" in text
+
+
+def test_updates_check_error_is_counted_and_redacted(runner, update_cli):
+    p = updates.collect(runner)
+    flaky = next(i for i in p["items"] if i["name"] == "flaky")
+    assert p["counts"]["errors"] == 1 and "registry said no" in flaky["updateError"]
+    secret_free(p, updates.render_text(p))
+
+
+def test_updates_only_runs_read_only_commands(runner, update_cli):
+    updates.collect(runner)
+    assert_only_read_only(update_cli)
+    assert {tuple(a[:2]) for a in update_cli.command_calls()} == {("containers", "list"), ("projects", "list"),
+                                                                  ("jobs", "list")}
+
+
+def test_updates_cli_failure(runner, cli):  # noqa: F811
+    cli(responses={("containers", "list"): (1, "", "Error\nconnection refused"),
+                   ("projects", "list"): (0, UPDATE_PROJECTS, ""), ("jobs", "list"): (1, "", "nope")})
+    p = updates.collect(runner)
+    assert p["ok"] is False and "connection refused" in p["error"]
+    assert "connection refused" in updates.render_text(p)
+
+
+# -- MCP wiring (every screen) ---------------------------------------------------------------------------
+
+SCREENS = {
+    "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}, {}),
+    "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}, {}),
+    "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board", {"env_id", "image"}, {}),
+    "arcane_project_view": ("ui://arcane-cli-mcp/project-view.html", "project_view",
+                            {"project", "env_id", "container", "tail"}, {"project": "shop"}),
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", SCREENS)
+async def test_screen_wiring(tool, settings, update_cli):
+    uri, view, props, _ = SCREENS[tool]
+    async with Client(server_mod.build_server(settings)) as c:
+        t = {x.name: x for x in (await c.list_tools()).tools}[tool]
+        assert t.meta["ui"]["resourceUri"] == uri
+        assert t.annotations.read_only_hint is True
+        assert set(t.input_schema["properties"]) == props  # nothing can approve or override a guard
+        assert "Example" in t.description
+        read = await c.read_resource(uri)
+    assert read.contents[0].mime_type == "text/html;profile=mcp-app"
+    assert read.contents[0].meta["ui"]["permissions"]["clipboardWrite"] == {}
+    assert read.contents[0].text == load_view(view)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", SCREENS)
+async def test_screen_unknown_env_is_flagged(tool, settings, cli):  # noqa: F811
+    cli()
+    r = await call_tool(settings, tool, {**SCREENS[tool][3], "env_id": "nope"})
+    assert r.is_error and "unknown env_id" in r.content[0].text
+
+
+@pytest.mark.anyio
+async def test_updates_tool_returns_text_and_structured_content(settings, update_cli):
+    r = await call_tool(settings, "arcane_updates_board")
+    assert not r.is_error and r.content[0].text.startswith("Updates in homelab")
+    assert r.structured_content["counts"]["updates"] == 5
+
+
+# -- disk review ---------------------------------------------------------------------------------------------
+
+
+def img(tag, mb, in_use, ident="a"):
+    return {"id": f"sha256:{ident * 64}", "repoTags": [tag] if tag else [], "size": mb * 1_000_000, "inUse": in_use,
+            "usedBy": [], "updateInfo": {"hasUpdate": False}}
+
+
+DISK_IMAGES = {"data": [img("mealie:1", 300, True), img("old/thing:1", 120, False, "b"), img(None, 40, False, "c")]}
+DISK_CONTAINERS = {"data": [ctr("mealie", project="mealie"), ctr("watchtower", state="exited"),
+                            ctr("leftover", state="created")]}
+
+
+@pytest.fixture
+def disk_cli(cli):  # noqa: F811
+    sizes = json.loads((FIXTURES / "sample-volumes-sizes.json").read_text())
+    usage = json.loads((FIXTURES / "synthetic-volumes-usage.json").read_text())
+    return cli(responses={("volumes", "sizes"): (0, sizes, ""), ("images", "list"): (0, DISK_IMAGES, ""),
+                          ("containers", "list"): (0, DISK_CONTAINERS, ""),
+                          ("images", "counts"): (0, {"data": {"total": 3, "inUse": 1, "unused": 2}}, ""),
+                          ("volumes", "usage"): (0, usage, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def test_disk_candidates_from_real_volume_sizes(runner, disk_cli):
+    p = disk.collect(runner)
+    assert p["ok"] and p["volumes"]["summary"]["anonymous_unreferenced_empty"] == 41
+    named = {v["name"]: v for v in p["volumes"]["named"]}
+    assert named["hermes_shared_volume"]["candidate"] is True
+    assert named["arcane-trivy-cache"]["candidate"] is False and named["arcane-trivy-cache"]["why"] == "a container uses it"
+    # This server's own volume is never a candidate.
+    assert named["arcane-cli-mcp_data"]["candidate"] is False and named["arcane-cli-mcp_data"]["self"] is True
+    titles = [c["title"] for c in p["candidates"]]
+    assert "arcane-cli-mcp_data" not in titles and "hermes_shared_volume" in titles
+    group = next(c for c in p["candidates"] if c["kind"] == "anonymous_volumes")
+    assert group["count"] == p["volumes"]["summary"]["anonymous_unreferenced_empty"]
+    assert group["title"] == "41 empty anonymous volumes (0 B)"
+    assert group["handoff"]["args"] == ["volumes", "prune"] and group["handoff"]["approval"] == "asks first"
+    assert "removes every unused volume" in group["warning"]
+    volume = next(c for c in p["candidates"] if c["title"] == "hermes_shared_volume")
+    assert volume["handoff"]["args"] == ["volumes", "delete", "hermes_shared_volume"]
+    assert volume["handoff"]["approval"] == "asks first" and volume["handoff"]["reason"] == "Deletes a volume and its data."
+
+
+def test_disk_images_and_stopped_containers(runner, disk_cli):
+    p = disk.collect(runner)
+    images = next(c for c in p["candidates"] if c["kind"] == "images")
+    assert images["count"] == 2 and images["mb"] == 160 and images["title"] == "2 unused images (160 MB)"
+    assert images["items"][0] == {"name": "old/thing:1", "mb": 120}
+    assert images["handoff"]["args"] == ["images", "prune"] and images["handoff"]["approval"] == "asks first"
+    stopped = next(c for c in p["candidates"] if c["kind"] == "containers")
+    assert [i["name"] for i in stopped["items"]] == ["watchtower", "leftover"]
+    assert "handoff" not in stopped  # review only
+    assert p["images"]["counts"] == {"total": 3, "inUse": 1, "unused": 2}
+    assert [h["args"] for h in p["handoffs"]] == [["images", "prune", "--dangling"], ["images", "prune"],
+                                                  ["networks", "prune"], ["volumes", "prune"]]
+    assert all(h["approval"] == "asks first" for h in p["handoffs"])
+    assert p["reclaimable"]["volumes_size"] == "1.3 GB" and p["reclaimable"]["images_mb"] == 160
+
+
+def test_disk_keep_hint_for_data_like_names(runner, cli):  # noqa: F811
+    sizes = [{"name": "app_postgres_data", "size": 5_000_000, "refCount": 0},
+             {"name": "scratch", "size": 10, "refCount": 0}]
+    cli(responses={("volumes", "sizes"): (0, sizes, ""), ("images", "list"): (0, {"data": []}, ""),
+                   ("containers", "list"): (0, {"data": []}, "")})
+    p = disk.collect(runner)
+    by = {c["title"]: c for c in p["candidates"]}
+    assert "keep_hint" in by["app_postgres_data"] and "keep_hint" not in by["scratch"]
+    assert "the name suggests real data" in disk.render_text(p)
+
+
+def test_disk_volume_usage_drilldown(runner, disk_cli):
+    p = disk.collect(runner, volume="hermes_shared_volume")
+    assert p["usage"]["ok"] and p["usage"]["in_use_by"] == ["hermes-api", "hermes-worker"]
+    assert ["volumes", "usage", "hermes_shared_volume", "--env", "0", "--json"] in disk_cli.command_calls()
+    assert "Volume hermes_shared_volume is used by: hermes-api, hermes-worker" in disk.render_text(p)
+    assert "usage" not in disk.collect(runner)
+
+
+def test_disk_rejects_odd_volume_names(runner, disk_cli):
+    p = disk.collect(runner, volume="x; rm -rf /")
+    assert p["usage"]["ok"] is False and "volume must be" in p["usage"]["error"]
+    assert not any(a[:2] == ["volumes", "usage"] for a in disk_cli.command_calls())
+
+
+def test_disk_text(runner, disk_cli):
+    text = disk.render_text(disk.collect(runner))
+    assert text.startswith("Disk in homelab: 53 volumes (4.7 GB), 47 unreferenced (1.3 GB); 2 of 3 images unused (160 MB)")
+    assert '- volume hermes_shared_volume (1.3 GB): no container references it | run: arcane_run ' \
+           '{"args":["volumes","delete","hermes_shared_volume"],"env_id":"0"} [asks first]' in text
+    assert "- 41 empty anonymous volumes (0 B)" in text and "Warning: `volumes prune` removes every unused" in text
+    assert "- 2 stopped containers (review only): watchtower (exited), leftover (created)" in text
+    assert "Other options, safest first" in text and '"images","prune","--dangling"' in text
+
+
+def test_disk_only_runs_read_only_commands(runner, disk_cli):
+    p = disk.collect(runner, volume="hermes_shared_volume")
+    assert_only_read_only(disk_cli)
+    secret_free(p, disk.render_text(p))
+
+
+def test_disk_secrets_are_redacted(runner, cli):  # noqa: F811
+    leaky = ctr("leaky", state="exited", labels={"note": f"token={API_KEY}"})
+    leaky["status"] = f"Exited token={API_KEY}"
+    cli(responses={("volumes", "sizes"): (0, [], ""), ("images", "list"): (0, {"data": []}, ""),
+                   ("containers", "list"): (0, {"data": [leaky]}, "")})
+    p = disk.collect(runner)
+    assert p["candidates"] and API_KEY not in json.dumps(p) and API_KEY not in disk.render_text(p)
+
+
+def test_disk_cli_failure(runner, cli):  # noqa: F811
+    cli(responses={("volumes", "sizes"): (1, "", "Error\nconnection refused"),
+                   ("images", "list"): (0, DISK_IMAGES, ""), ("containers", "list"): (0, DISK_CONTAINERS, "")})
+    p = disk.collect(runner)
+    assert p["ok"] is False and "connection refused" in p["error"]
+    assert "connection refused" in disk.render_text(p)
+
+
+@pytest.mark.anyio
+async def test_disk_tool_returns_text_and_structured_content(settings, disk_cli):
+    r = await call_tool(settings, "arcane_disk_board", {"volume": "hermes_shared_volume"})
+    assert not r.is_error and r.content[0].text.startswith("Disk in homelab")
+    assert r.structured_content["usage"]["in_use_by"] == ["hermes-api", "hermes-worker"]
+
+
+# -- vulnerability review --------------------------------------------------------------------------------------
+
+
+def vimg(tag, used_by, scan=None, update=False, ident="a", in_use=None):
+    raw = {"id": f"sha256:{ident * 64}", "repoTags": [tag], "size": 50_000_000,
+           "inUse": bool(used_by) if in_use is None else in_use,
+           "usedBy": [{"name": n} for n in used_by], "updateInfo": {"hasUpdate": update}}
+    if scan is not None:
+        raw["vulnerabilityScan"] = {"summary": {"critical": scan[0], "high": scan[1]}}
+    return raw
+
+
+VULN_IMAGES = {"data": [
+    vimg("redis:7", [], scan=(3, 0), ident="b"),
+    vimg("app:1", ["app"], scan=(0, 9), ident="c"),
+    vimg("nginx:1", ["web"], scan=(1, 5), update=True, ident="d"),
+    vimg("clean:1", ["clean"], scan=(0, 0), ident="e"),
+    vimg("unscanned:1", ["u"], ident="f"),
+]}
+VULN_CONTAINERS = {"data": [ctr("web", "nginx:1"), ctr("app", "app:1"), ctr("clean", "clean:1"), ctr("u", "unscanned:1"),
+                            ctr("cache", "redis:7", state="exited")]}
+
+
+@pytest.fixture
+def vuln_cli(cli):  # noqa: F811
+    summary = json.loads((FIXTURES / "synthetic-vuln-summary.json").read_text())
+    image = json.loads((FIXTURES / "synthetic-vuln-image.json").read_text())
+    return cli(responses={("images", "vulnerabilities", "summary"): (0, summary, ""),
+                          ("images", "vulnerabilities", "image"): (0, image, ""),
+                          ("images", "list"): (0, VULN_IMAGES, ""), ("containers", "list"): (0, VULN_CONTAINERS, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def test_vulns_ranks_running_first_then_critical(runner, vuln_cli):
+    p = vulns.collect(runner)
+    assert p["ok"] and [r["image"] for r in p["images"]] == ["nginx:1", "app:1", "redis:7"]
+    assert [r["running"] for r in p["images"]] == [True, True, False]
+    assert p["images"][0] == {"image": "nginx:1", "tags": ["nginx:1"], "critical": 1, "high": 5, "running": True,
+                              "usedBy": ["web"], "hasUpdate": True}
+    assert p["counts"] == {"images": 5, "affected": 3, "running_affected": 2, "not_scanned": 1, "clean": 1}
+    assert p["summary"] == {"critical": 4, "high": 31, "medium": 120, "low": 9, "total": 164, "scanned": 5,
+                            "notScanned": 2}
+    assert p["totals"] == {"critical": 4, "high": 14}
+
+
+def test_vulns_text_without_image(runner, vuln_cli):
+    text = vulns.render_text(vulns.collect(runner))
+    assert text.splitlines()[0] == ("Vulnerabilities in homelab: 4 critical, 31 high; 3 of 5 images affected "
+                                    "(2 running), 1 not scanned")
+    assert "- nginx:1 1C/5H running-by web update available" in text
+    assert "- redis:7 3C/0H unused" in text
+
+
+def test_vulns_top_list_is_capped(runner, cli):  # noqa: F811
+    many = {"data": [vimg(f"img{i}:1", [], scan=(1, 1), ident=f"{i % 10}") for i in range(60)]}
+    cli(responses={("images", "list"): (0, many, ""), ("containers", "list"): (0, {"data": []}, "")})
+    p = vulns.collect(runner)
+    assert len(p["images"]) == 50 and p["truncated"] is True and p["counts"]["affected"] == 60
+
+
+def test_vulns_summary_is_read_defensively(runner, cli):  # noqa: F811
+    cli(responses={("images", "vulnerabilities", "summary"): (0, {"weird": {"critical": 2, "nested": {"high": "x", "low": 1}}}, ""),
+                   ("images", "list"): (0, {"data": []}, ""), ("containers", "list"): (0, {"data": []}, "")})
+    assert vulns.collect(runner)["summary"] == {"critical": 2, "low": 1}
+
+
+def test_vulns_summary_failure_is_a_warning(runner, cli):  # noqa: F811
+    cli(responses={("images", "vulnerabilities", "summary"): (1, "", "Error\nno scans yet"),
+                   ("images", "list"): (0, VULN_IMAGES, ""), ("containers", "list"): (0, VULN_CONTAINERS, "")})
+    p = vulns.collect(runner)
+    assert p["ok"] and "no scans yet" in p["warnings"][0] and p["summary"] == {}
+    assert "4 critical, 14 high" in vulns.render_text(p) and "Note: vulnerability summary unavailable" in vulns.render_text(p)
+
+
+def test_vulns_image_drilldown(runner, vuln_cli):
+    p = vulns.collect(runner, image="nginx:1")
+    assert ["images", "vulnerabilities", "image", "nginx:1", "--severity", "critical,high", "--all", "--env", "0",
+            "--json"] in vuln_cli.command_calls()
+    assert [v["id"] for v in p["cves"]] == ["CVE-2024-0001", "CVE-2024-0003", "CVE-2024-0002"]
+    assert p["cves"][0] == {"id": "CVE-2024-0001", "severity": "CRITICAL", "package": "openssl", "installed": "3.0.1",
+                            "fixed": "3.0.9", "cvss": 9.8, "title": "openssl RCE"}
+    assert p["fixable"] == 2 and p["cves_total"] == 3
+    scan, update, ignore = p["handoffs"]
+    assert scan["args"] == ["images", "vulnerabilities", "scan", "nginx:1"] and scan["approval"] == "routine"
+    assert update["args"] == ["containers", "update", "web"] and update["approval"] == "routine"
+    assert ignore["args"] == ["images", "vulnerabilities", "ignore", "CVE-2024-0001", "--image", "nginx:1",
+                              "--package", "openssl", "--version", "3.0.1", "--reason", "<your reason>"]
+    assert ignore["approval"] == "asks first"
+    text = vulns.render_text(p)
+    assert "nginx:1: 3 critical/high CVEs, 2 with a fix" in text and "- CVE-2024-0001 CRITICAL openssl 3.0.1 -> 3.0.9" in text
+    assert "- CVE-2024-0002 HIGH zlib 1.2.0 (no fix)" in text
+
+
+def test_vulns_cve_text_is_data_not_a_command(runner, vuln_cli):
+    p = vulns.collect(runner, image="nginx:1")
+    # A scan title that tries to give instructions is only ever shown as a title.
+    assert any("volumes prune" in c["title"] for c in p["cves"])
+    assert all(["volumes", "prune"] != h["args"] for h in p["handoffs"])
+    assert all(a[:2] != ["volumes", "prune"] for a in vuln_cli.command_calls())
+
+
+def test_vulns_no_update_handoff_without_update(runner, vuln_cli):
+    p = vulns.collect(runner, image="app:1")
+    assert [h["args"][:3] for h in p["handoffs"]] == [["images", "vulnerabilities", "scan"],
+                                                      ["images", "vulnerabilities", "ignore"]]
+
+
+@pytest.mark.parametrize("bad", ["x" * 257, "nginx 1", "a;b", "$(id)", "nginx:1\n--yes", "a b/c"])
+def test_vulns_rejects_invalid_image(runner, vuln_cli, bad):
+    p = vulns.collect(runner, image=bad)
+    assert p["ok"] is False and "image must be" in p["error"]
+    assert vuln_cli.command_calls() == []
+
+
+def test_vulns_only_runs_read_only_commands(runner, vuln_cli):
+    p = vulns.collect(runner, image="nginx:1")
+    assert_only_read_only(vuln_cli)
+    secret_free(p, vulns.render_text(p))
+
+
+def test_vulns_secrets_are_redacted(runner, cli):  # noqa: F811
+    leaky = vimg(f"leak:{API_KEY}", ["web"], scan=(1, 1))
+    cli(responses={("images", "list"): (0, {"data": [leaky]}, ""), ("containers", "list"): (0, {"data": []}, "")})
+    p = vulns.collect(runner)
+    assert p["images"] and API_KEY not in json.dumps(p) and API_KEY not in vulns.render_text(p)
+
+
+def test_vulns_cli_failure(runner, cli):  # noqa: F811
+    cli(responses={("images", "list"): (1, "", "Error\nconnection refused"), ("containers", "list"): (0, VULN_CONTAINERS, "")})
+    p = vulns.collect(runner)
+    assert p["ok"] is False and "connection refused" in p["error"] and "connection refused" in vulns.render_text(p)
+
+
+@pytest.mark.anyio
+async def test_vulns_tool_rejects_bad_image_and_returns_cves(settings, vuln_cli):
+    bad = await call_tool(settings, "arcane_vuln_board", {"image": "a;b"})
+    assert bad.is_error and "image must be" in bad.content[0].text
+    ok = await call_tool(settings, "arcane_vuln_board", {"image": "nginx:1"})
+    assert not ok.is_error and ok.structured_content["fixable"] == 2
+
+
+# -- project view -----------------------------------------------------------------------------------------------
+
+from .test_logs import make as make_collector  # noqa: E402
+
+PROJECT_CONTAINERS = {"data": [
+    ctr("web", "example/web:1", project="shop", update=True, latest="2"),
+    ctr("web-db", "postgres:16", project="shop"),
+    ctr("other", "example/other:1"),
+    ctr("mealie", "mealie:1", project="mealie"),
+]}
+PROJECT_CONTAINERS["data"][1]["status"] = "Up 2 days (unhealthy)"
+
+
+@pytest.fixture
+def project_cli(cli):  # noqa: F811
+    got = json.loads((FIXTURES / "synthetic-projects-get.json").read_text())
+    return cli(responses={("projects", "get"): (0, got, ""), ("containers", "list"): (0, PROJECT_CONTAINERS, "")},
+               envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+@pytest.fixture
+def pcollector(tmp_path, runner, audit_stream):
+    return make_collector(tmp_path, runner, audit_stream)
+
+
+def test_project_view_basics(runner, pcollector, project_cli):
+    p = project_screen.collect(runner, pcollector, "shop")
+    assert p["ok"] and p["env_name"] == "homelab" and p["logs_available"] is True and p["self"] is False
+    assert p["project"] == {"name": "shop", "status": "running", "running": "1/2", "hasUpdate": True,
+                            "imagesWithUpdates": 1,
+                            "services": [{"name": "web", "status": "running", "health": "healthy", "image": "example/web:1"},
+                                         {"name": "web-db", "status": "running", "health": "unhealthy",
+                                          "image": "postgres:16"}]}
+    assert [c["name"] for c in p["containers"]] == ["web", "web-db"]  # only this project's containers
+    assert p["containers"][0]["issues"] == ["update available"]
+    assert p["containers"][1]["issues"] == ["unhealthy"] and p["containers"][1]["health"] == "unhealthy"
+    assert p["counts"] == {"containers": 2, "running": 2, "issues": 2}
+    assert [(h["args"][1], h["approval"]) for h in p["handoffs"]] == [
+        ("restart", "routine"), ("redeploy", "routine"), ("upgrade", "routine"), ("down", "asks first")]
+    assert p["handoffs"][3]["args"] == ["projects", "down", "shop"] and "logs" not in p
+    assert_only_read_only(project_cli)
+
+
+def test_project_view_text(runner, pcollector, project_cli):
+    text = project_screen.render_text(project_screen.collect(runner, pcollector, "shop"))
+    assert text.splitlines()[0] == "Project shop in homelab: running 1/2, update available (2 containers, 2 need a look)"
+    assert "- web-db: Up 2 days (unhealthy), postgres:16 [unhealthy]" in text
+    assert "Commands (shown, not run):" in text and '"args":["projects","restart","shop"]' in text
+
+
+def test_project_view_self_project_has_no_commands(runner, pcollector, cli):  # noqa: F811
+    got = {"data": {"name": "arcane-cli-mcp", "status": "running", "runningCount": 2, "serviceCount": 2}}
+    cli(responses={("projects", "get"): (0, got, ""),
+                   ("containers", "list"): (0, {"data": [ctr("arcane-cli-mcp", project="arcane-cli-mcp")]}, "")})
+    p = project_screen.collect(runner, pcollector, "arcane-cli-mcp")
+    assert p["self"] is True and p["handoffs"] == []
+    assert "Arcane UI" in project_screen.render_text(p) and "arcane_run" not in project_screen.render_text(p)
+
+
+def test_project_view_logs_are_redacted_and_capped(runner, pcollector, project_cli):
+    p = project_screen.collect(runner, pcollector, "shop", container="web", tail=3)
+    assert p["ok"] and p["logs"]["container"] == "web" and p["logs"]["tail"] == 3
+    assert len(p["logs"]["lines"]) == 3 and p["logs"]["lines"][-1].endswith("error again")
+    assert any("[REDACTED]" in line for line in project_screen.collect(runner, pcollector, "shop",
+                                                                      container="web", tail=5)["logs"]["lines"])
+    secret_free(p, project_screen.render_text(p))
+    full = project_screen.collect(runner, pcollector, "shop", container="web", tail=5)
+    secret_free(full, project_screen.render_text(full))
+    assert "Logs for web (last 5 lines, 5 returned):" in project_screen.render_text(full)
+    assert project_screen.collect(runner, pcollector, "shop", container="web")["logs"]["tail"] == 100
+
+
+def test_project_view_logs_disabled(tmp_path, runner, audit_stream, project_cli):
+    off = make_collector(tmp_path, runner, audit_stream, logs_enabled=False)
+    p = project_screen.collect(runner, off, "shop", container="web")
+    assert p["ok"] is False and "LOGS_ENABLED=false" in p["error"]
+    assert project_screen.collect(runner, off, "shop")["logs_available"] is False
+    assert "Logs are disabled" in project_screen.render_text(project_screen.collect(runner, off, "shop"))
+
+
+def test_project_view_logs_exclude_applies(tmp_path, runner, audit_stream, project_cli):
+    excl = make_collector(tmp_path, runner, audit_stream, logs_exclude=("web",))
+    p = project_screen.collect(runner, excl, "shop", container="web")
+    assert p["ok"] is False and "LOGS_EXCLUDE" in p["error"]
+
+
+@pytest.mark.parametrize("container", ["other", "mealie", "nope"])
+def test_project_view_rejects_containers_of_other_projects(runner, pcollector, project_cli, container):
+    p = project_screen.collect(runner, pcollector, "shop", container=container)
+    assert p["ok"] is False and "is not part of project 'shop'" in p["error"] and "logs" not in p
+
+
+@pytest.mark.parametrize("tail", [0, 501, -1, "5", True])
+def test_project_view_tail_is_bounded(runner, pcollector, project_cli, tail):
+    p = project_screen.collect(runner, pcollector, "shop", container="web", tail=tail)
+    assert p["ok"] is False and "tail must be" in p["error"] and project_cli.command_calls() == []
+
+
+@pytest.mark.parametrize("name", ["", "a b", "x;y", "../x", "-x"])
+def test_project_view_rejects_odd_names(runner, pcollector, project_cli, name):
+    assert project_screen.collect(runner, pcollector, name)["ok"] is False
+    assert project_screen.collect(runner, pcollector, "shop", container=name or "x y")["ok"] is False
+    assert project_cli.command_calls() == []
+
+
+def test_project_view_cli_failure(runner, pcollector, cli):  # noqa: F811
+    cli(responses={("projects", "get"): (1, "", "Error\nproject not found"), ("containers", "list"): (0, PROJECT_CONTAINERS, "")})
+    p = project_screen.collect(runner, pcollector, "ghost")
+    assert p["ok"] is False and "project not found" in p["error"]
+    assert "project not found" in project_screen.render_text(p)
+    cli(responses={("projects", "get"): (0, {"data": {"name": "shop"}}, ""), ("containers", "list"): (1, "", "Error\nconnection refused")})
+    p = project_screen.collect(runner, pcollector, "shop")
+    assert p["ok"] is False and "connection refused" in project_screen.render_text(p)
+
+
+def test_project_view_secrets_are_redacted(runner, pcollector, cli):  # noqa: F811
+    leaky = ctr("web", project="shop")
+    leaky["status"] = f"Up token={API_KEY}"
+    cli(responses={("projects", "get"): (0, {"data": {"name": "shop", "status": f"running {API_KEY}"}}, ""),
+                   ("containers", "list"): (0, {"data": [leaky]}, "")})
+    p = project_screen.collect(runner, pcollector, "shop")
+    assert p["containers"] and API_KEY not in json.dumps(p) and API_KEY not in project_screen.render_text(p)
+
+
+@pytest.mark.anyio
+async def test_project_tool_returns_text_and_structured_content(settings, project_cli):
+    r = await call_tool(settings, "arcane_project_view", {"project": "shop"})
+    assert not r.is_error and r.content[0].text.startswith("Project shop in homelab")
+    assert r.structured_content["counts"]["containers"] == 2
+    off = await call_tool(type(settings)(**{**settings.__dict__, "logs_enabled": False}), "arcane_project_view",
+                          {"project": "shop", "container": "web"})
+    assert off.is_error and "LOGS_ENABLED=false" in off.content[0].text

@@ -18,6 +18,8 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
 - Leave the MCP server's own project (`arcane-cli-mcp`) and its volumes alone.
 
 ## Steps
+In apps that render MCP Apps, start with `arcane_disk_board` (read-only sizes, candidates and the command for each; `volume` adds who uses it); it covers the measuring in step 1 and 2.
+
 1. **Measure.**
    - `["system", "info"]` for host disk and Docker usage, if available.
    - `["volumes", "sizes"]` (compact): a `summary` (`total`, `anonymous_count`, `unreferenced_count`,
