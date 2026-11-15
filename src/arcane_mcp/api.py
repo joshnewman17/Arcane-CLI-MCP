@@ -42,6 +42,29 @@ def validate_path(path: str) -> str:
     return path
 
 
+# Path segments of endpoints that return container logs, files (project/volume/build workspaces, backup
+# browsing), downloads, certificates or live sessions. arcane_api_get refuses them: logs go through arcane_logs
+# (LOGS_ENABLED / LOGS_EXCLUDE and log redaction), and file contents through arcane_run's confirmation rules.
+_PRIVATE_SEGMENTS = frozenset({
+    "logs", "workspace", "browse", "download", "mtls", "ws", "terminal", "exec", "pprof", "debug", "diagnostics",
+})
+
+
+def check_public_path(path: str) -> None:
+    """Reject paths the arcane_api_get tool must not reach (see ``_PRIVATE_SEGMENTS``). ``path`` is validated."""
+    decoded = path
+    for _ in range(3):
+        decoded = unquote(decoded)
+    segments = {seg.split(";", 1)[0].lower() for seg in decoded.split("/")}
+    hit = sorted(segments & _PRIVATE_SEGMENTS)
+    if hit:
+        hint = " Use arcane_logs for container logs." if "logs" in hit else ""
+        raise ApiPathError(
+            f"arcane_api_get can't read {'/'.join(hit)} endpoints: they return logs, files or downloads that "
+            f"bypass this server's log and file rules.{hint}"
+        )
+
+
 def validate_query(query: dict[str, Any] | None) -> dict[str, str | list[str]]:
     if query is None:
         return {}
@@ -87,10 +110,13 @@ class ApiClient:
             return path  # no CLI to pick for; the request itself will say whether the path exists
 
     def get(self, path: str, query: dict[str, Any] | None = None, fields: list[str] | None = None,
-            compact: bool = True) -> dict[str, Any]:
+            compact: bool = True, public: bool = False) -> dict[str, Any]:
+        """GET ``path``. ``public=True`` (the arcane_api_get tool) also refuses log, file and download endpoints."""
         started = time.monotonic()
         try:
             validate_path(path)
+            if public:
+                check_public_path(path)
             path = self._route(path)
             params = validate_query(query)
             if fields is not None and (not isinstance(fields, list) or not all(

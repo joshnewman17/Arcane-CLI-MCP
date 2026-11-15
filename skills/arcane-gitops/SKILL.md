@@ -19,7 +19,7 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
    "Successfully synced compose file from … to project …" (`["activities", "list", "--type", "job_run", "--limit", "5"]`).
 2. **Status.** `["gitops", "status", "<sync>"]`. Report the last synced commit, last result, any error, and whether the remote is ahead. `["gitops", "get", "<sync>"]` shows configuration (repo, branch, compose path).
 3. **Ask** whether to sync now. Mention which project it will redeploy.
-4. **Sync.** `["gitops", "sync", "<sync>"]`.
+4. **Sync.** `["gitops", "sync", "<sync>"]`. It returns `needs_confirmation`: the sync deploys the repo's compose file as it is, and this server can't check it for host-level settings. Tell the user which repo, branch and commit will be deployed (from step 2) and run it with `confirm=true` only after they approve.
 5. **Follow the activity to completion:**
    - `["activities", "list", "--limit", "10"]` to find the matching activity (type `project_deploy` / `project_redeploy` / `project_pull`, most recent).
    - Poll `["activities", "get", "<id>"]` until the status is `success`, `failed`, or `cancelled`. Space the checks out sensibly, and stop after about 15 minutes and report if it's still running.

@@ -62,7 +62,6 @@ ROUTINE = [
     ["images", "pull", "nginx:latest"],
     ["images", "updates", "check", "nginx:latest"],
     ["images", "vulnerabilities", "scan", "nginx:latest"],
-    ["gitops", "sync", "s1"],
 ]
 
 

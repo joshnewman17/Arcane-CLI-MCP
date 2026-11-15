@@ -50,6 +50,10 @@ class Rule:
 
 
 _UI = "Do this in the Arcane web UI."
+_GITOPS = (
+    "Deploys the compose file from a git repository as it is now. This server can't check that file for "
+    "host-level settings (privileged mode, Docker socket mounts), so make sure you trust the repository and branch."
+)
 _LOCAL_FS = (
     "This command reads or writes files on the MCP server's own filesystem, "
     "which holds no user files and does hold credentials. Use the Arcane web UI."
@@ -151,7 +155,7 @@ READONLY: tuple[Rule, ...] = tuple(
         "version",
         "volumes backups files", "volumes backups list", "volumes backups policy", "volumes counts",
         "volumes get", "volumes list",
-        "volumes sizes", "volumes usage", "volumes workspace cat",
+        "volumes sizes", "volumes usage",
         "webhooks list",
         "podman status", "podman pods list", "podman pods inspect", "podman quadlets list", "podman quadlets get",
         "podman secrets list", "podman secrets inspect", "podman kube generate",
@@ -173,7 +177,7 @@ ROUTINE: frozenset[Path] = frozenset(
         "containers update", "containers redeploy",
         "projects up", "projects redeploy", "projects restart", "projects pull", "projects upgrade",
         "images pull", "images updates check", "images vulnerabilities scan",
-        "gitops sync", "activities cancel", "system convert",
+        "activities cancel", "system convert",
     )
 )
 
@@ -195,6 +199,13 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("networks delete"), "Removes a network."),
     Rule(_p("networks prune"), "Removes all unused networks."),
     Rule(_p("activities clear"), "Clears activity history."),
+    Rule(_p("volumes workspace cat"), "Prints a file from inside a volume, which can hold credentials (keys, "
+                                      "databases, app secrets) that redaction may not recognise."),
+    # GitOps deploys a compose file from git that this server never sees, so its host-level checks can't apply.
+    Rule(_p("gitops sync"), _GITOPS),
+    Rule(_p("gitops create"), _GITOPS),
+    Rule(_p("gitops import"), _GITOPS),
+    Rule(_p("gitops update"), _GITOPS),
 )
 
 # Commands whose final word is one of these get the "removes data" reason.
@@ -346,7 +357,9 @@ REJECT_FLAGS: dict[str, str] = {
     "--agent": "Pass the environment with the `env_id` parameter instead of `--agent`.",
 }
 LOCAL_FILE_FLAGS = frozenset(
-    {"--file", "-f", "--env-file", "--dockerfile-inline", "--token-file", "--extra-file", "--provider-config"}
+    {"--file", "-f", "--env-file", "--dockerfile-inline", "--token-file", "--extra-file", "--provider-config",
+     # `repos create/update`: paths of SSH and OpenPGP key files the CLI reads and uploads.
+     "--ssh-key", "--signing-key"}
 )
 
 MAX_ARGS = 64
@@ -571,6 +584,25 @@ def host_takeover(path: Path, args: list[str]) -> str | None:
     return None
 
 
+# Commands that print a file by path (`<project|volume> <path>`).
+_FILE_READ_COMMANDS: frozenset[Path] = frozenset({_p("projects workspace cat"), _p("volumes workspace cat")})
+_ENV_NAME = re.compile(r"(?i)^(?:\.env(?:\..*)?|.*\.env)$")
+
+
+def env_file_read(path: Path, args: list[str]) -> str | None:
+    """The `.env` file a file-printing command would read, or None.
+
+    Arcane v3 refuses project configuration files itself; this also covers v2 and volumes.
+    """
+    if path not in _FILE_READ_COMMANDS:
+        return None
+    for target in positionals(args, path)[1:]:
+        name = target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if _ENV_NAME.match(name.strip()):
+            return target
+    return None
+
+
 def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
     clean, stripped = sanitize_args(args)
     path = command_path(clean)
@@ -589,6 +621,14 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
 
     if is_help:
         return result(Decision.ALLOW)
+
+    env_file = env_file_read(path, clean)
+    if env_file:
+        return result(
+            Decision.BLOCK,
+            f"`{' '.join(path)}` is blocked for {env_file}: .env files hold secrets and are only read or edited in "
+            f"the Arcane web UI. arcane_project_compose reports which .env values are still unfilled.",
+        )
 
     takeover = host_takeover(path, clean)
     if takeover:

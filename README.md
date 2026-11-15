@@ -27,7 +27,7 @@ Arcane instance (LAN)
 | `arcane_run(args, env_id?, confirm=false, compact=true, allow_self=false, exclude_types?, filter_state?, filter_has_update?, filter_project?, name_contains?)` | Runs `arcane-cli <args> --env <id> --json` (`--agent` on Arcane v3; the flag only goes on environment-scoped commands). Policy-checked. Returns `{ok, exit_code, data, error, stderr_tail, command}`. With `compact=true`, list commands return one short summary per item ([`compact.py`](src/arcane_mcp/compact.py)), so 85 containers come to about 18K characters instead of 197K; `volumes sizes`, `jobs list` and `containers get` are reshaped too, and `activities list` folds repeats. The `filter_*` / `name_contains` parameters filter list items server-side; `exclude_types` drops noisy activity types. `--help` is answered like `arcane_cli_help`. |
 | `arcane_cli_help(command=[])` | `arcane-cli <command> --help`, so Claude can discover flags instead of guessing. Tokens must be subcommand words; unknown subcommands get a warning. |
 | `arcane_docs(page?, query?)` | The current Arcane documentation, read live from the upstream docs repository ([`getarcaneapp/website`](https://github.com/getarcaneapp/website)) and cached in memory (1h; pages are re-fetched only when upstream changes them). No arguments lists the pages, `query` searches them, `page` returns one. Use it for concepts and how-tos; `arcane_cli_help` stays the source for exact flags of the installed CLI. Needs outbound internet to GitHub; set `DOCS_ENABLED=false` to remove it. Pages are returned with a source link and are treated as reference text, not instructions. |
-| `arcane_api_get(path, query?, fields?, compact=true)` | Read-only `GET /api/...` escape hatch for data the CLI doesn't expose. The spec lives at `/api/openapi.json`. `fields` keeps only the named (dotted) fields; `compact` reuses the list summaries for matching paths. |
+| `arcane_api_get(path, query?, fields?, compact=true)` | Read-only `GET /api/...` escape hatch for data the CLI doesn't expose. The spec lives at `/api/openapi.json`. `fields` keeps only the named (dotted) fields; `compact` reuses the list summaries for matching paths. Endpoints that return logs, files or downloads (`logs`, `workspace`, `browse`, `download`, ... path segments) are refused, so `LOGS_ENABLED`/`LOGS_EXCLUDE` and the file rules can't be bypassed. |
 | `arcane_environments()` | `{id, name, status}` for each environment, so Claude can pick an `env_id`. Every tool accepts the environment's id or its name; an unknown one is rejected with the list of known environments (cached for 5 minutes). |
 | `arcane_logs(container? \| project?, env_id?, tail=100, since?, grep?, case_sensitive=false)` | Read-only log collection for one container (name or id) or every container of a compose project. Arcane can only download a whole log, so the server streams it and returns just the last `tail` lines (max 2000) that match `since` (`30m`, `2h`, `1d` or ISO-8601) and `grep` (regex). ANSI codes are stripped, secrets redacted, and the oldest lines dropped if the output is too large. |
 | `arcane_status_board(env_id?)` | Read-only status board: every environment's projects and containers with state, health, uptime and update flags, things that need a look listed first. In Claude apps that render interactive connectors it shows as a live board ([MCP Apps](#interactive-screens-mcp-apps)); everywhere else, including Claude Code, it returns the same information as text. It only runs `projects list` and `containers list`, through the same policy, redaction and audit as `arcane_run`. |
@@ -57,9 +57,12 @@ Arcane instance (LAN)
 - **Everything else that changes something needs `confirm=true` (default deny).** Only the read-only
   allowlist below and a short routine list run without it: `containers start|stop|restart|pause|unpause|update|
   redeploy`, `projects up|redeploy|restart|pull|upgrade`, `images pull`, `images updates check`,
-  `images vulnerabilities scan`, `gitops sync`, `activities cancel` and `system convert`. Without `confirm`,
+  `images vulnerabilities scan`, `activities cancel` and `system convert`. Without `confirm`,
   nothing runs and the result is `{ok:false, needs_confirmation:true, command}`, with a specific reason for
-  removals (`projects destroy|down`, prunes, deletes, `containers kill`, ...). If the CLI itself asks for
+  removals (`projects destroy|down`, prunes, deletes, `containers kill`, ...). `gitops sync|create|import|update`
+  ask first too: they deploy a compose file from git that this server can't check for host-level settings.
+  `volumes workspace cat` asks first (volume files can hold credentials), and reading a `.env` file with
+  `projects|volumes workspace cat` is blocked. If the CLI itself asks for
   confirmation (`confirmation required: re-run with --yes`), the result is the same.
 - **Command words first, in full.** `args` must start with the complete command path, as
   `arcane_cli_help` lists it, before any flag. Aliases, abbreviations and flags placed between command words
@@ -74,7 +77,7 @@ Arcane instance (LAN)
   archive|build`, plus `system containers stop` and `updater run`. They only run with `confirm=true` **and**
   `allow_self=true`.
 - **Rejected flags:** `--config`/`-c` (the server owns the CLI config), `--env` (use `env_id`), and
-  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, ...), in every spelling (`-f path`,
+  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, `--ssh-key`, `--signing-key`, ...), in every spelling (`-f path`,
   `-f=path`, `-fpath`). Bundled short flags (`-yf`) and control characters are rejected too.
 - **Compose edits** go through `arcane_project_compose` instead of `projects update -f`. The caller sends
   content, and the server writes it to its own private temp file and uploads exactly that. A local-file flag
@@ -85,9 +88,14 @@ Arcane instance (LAN)
   compose endpoint includes `envContent`, which the redactor withholds. The read only reports the names of
   `.env` variables still set to `CHANGE_ME` (`env_unfilled`). A write that *adds* a host-level setting
   (`privileged`, `pid`/`userns_mode`/`cgroup: host`, `cap_add` of `SYS_ADMIN`/`ALL`/..., an unconfined
-  `security_opt`, a bind mount of the Docker socket, `/` or a system path, `include`, or `extends` from another
-  file) is refused even with `confirm=true`; variables are resolved from the project's `.env` server-side, and
-  a mount whose source can't be resolved counts as risky. Stacks that already have such a setting stay editable.
+  `security_opt`, a bind mount of the Docker socket, `/` or a system path, a relative path that climbs out of
+  the project directory with `..`, a raw disk or memory device (`/dev/sda`, `/dev/mem`, block
+  `device_cgroup_rules`), a secret/config `file:`, `env_file` or build context on a system path, `include`,
+  `extends` from another file, or `extends` of a service that has one of these) is refused even with
+  `confirm=true`; variables are resolved from the project's `.env` server-side, and a setting whose value can't
+  be resolved (an unknown variable, or variable syntax the server doesn't understand) counts as risky. Stacks
+  that already have such a setting stay editable, but the image (other than its tag), build, command,
+  entrypoint, user, working directory and environment of a service that has one can't be changed through MCP.
 - **Project creation** goes through `arcane_project_create` instead of `projects create -f/--env-file`, with the
   same private-temp-file upload. The `.env` it uploads is generated by the server. The caller may fill
   non-secret settings (`env_values`), but a key whose name looks like a credential (PASSWORD, TOKEN, SECRET,
@@ -134,7 +142,8 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `ARCANE_DEFAULT_ENV` | Default environment id | `0` |
 | `MCP_HOST` / `MCP_PORT` | Listen address | `0.0.0.0` / `8080` |
 | `MCP_PATH` | MCP endpoint path | `/mcp` |
-| `MCP_AUTH_TOKEN` | Required `Authorization: Bearer` token. Ignored in Cloudflare Access mode. A loud warning is logged if neither auth mode is configured. | – |
+| `MCP_AUTH_TOKEN` | Required `Authorization: Bearer` token, at least 24 characters (the `.env.example` placeholder is refused). Ignored in Cloudflare Access mode. In HTTP mode the server won't start unless this or Cloudflare Access is set. | – |
+| `ALLOW_NO_AUTH` | Start in HTTP mode with no authentication (only behind something that already authenticates every request) | `false` |
 | `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` | Cloudflare Access mode: every MCP request must carry a valid `Cf-Access-Jwt-Assertion` JWT for this team and application AUD tag (see [Connect Claude](#claudeai-custom-connector)). Set both or neither. | – |
 | `ARCANE_MCP_READONLY` | Only allow read-only commands | `false` |
 | `MAX_OUTPUT_CHARS` | Truncation limit for tool results | `40000` |
