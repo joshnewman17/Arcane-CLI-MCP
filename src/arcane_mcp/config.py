@@ -26,6 +26,11 @@ class ConfigError(ValueError):
     pass
 
 
+MIN_AUTH_TOKEN_CHARS = 24
+# Placeholders from .env.example and the docs: a server running with one is effectively unprotected.
+_PLACEHOLDER_TOKENS = {"replace_with_a_long_random_string", "changeme", "change_me", "secret", "token"}
+
+
 def _bool(value: str | None, default: bool = False) -> bool:
     if value is None or value.strip() == "":
         return default
@@ -66,6 +71,8 @@ class Settings:
     audit_log_path: Path | None = Path("/data/audit.log")
     verify_tls: bool = True
     # Cloudflare Access: when both are set, every MCP request must carry a valid Access JWT.
+    # HTTP mode refuses to start with no authentication unless this is set (ALLOW_NO_AUTH).
+    allow_no_auth: bool = False
     access_team_domain: str | None = None
     access_aud: str | None = None
     # The MCP server's own deployment, so mutating commands can't restart it mid-call.
@@ -134,6 +141,14 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     if bool(team) != bool(aud):
         raise ConfigError("set both CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or neither")
 
+    auth_token = env.get("MCP_AUTH_TOKEN", "").strip() or None
+    if auth_token and not (team and aud):
+        if auth_token.lower() in _PLACEHOLDER_TOKENS or "replace" in auth_token.lower():
+            raise ConfigError("MCP_AUTH_TOKEN is still the example placeholder; generate one with: openssl rand -hex 32")
+        if len(auth_token) < MIN_AUTH_TOKEN_CHARS:
+            raise ConfigError(f"MCP_AUTH_TOKEN must be at least {MIN_AUTH_TOKEN_CHARS} characters "
+                              "(generate one with: openssl rand -hex 32)")
+
     audit = env.get("AUDIT_LOG_PATH", "/data/audit.log").strip()
     cli_path = env.get("ARCANE_CLI_PATH", "").strip() or shutil.which("arcane-cli") or "arcane-cli"
     cli_path_v2 = env.get("ARCANE_CLI_PATH_V2", "").strip() or shutil.which("arcane-cli-v2")
@@ -155,7 +170,8 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         default_env=env.get("ARCANE_DEFAULT_ENV", "0").strip() or "0",
         host=env.get("MCP_HOST", "0.0.0.0").strip() or "0.0.0.0",
         port=_int("MCP_PORT", env.get("MCP_PORT"), 8080),
-        auth_token=env.get("MCP_AUTH_TOKEN", "").strip() or None,
+        auth_token=auth_token,
+        allow_no_auth=_bool(env.get("ALLOW_NO_AUTH")),
         readonly=_bool(env.get("ARCANE_MCP_READONLY")),
         max_output_chars=_int("MAX_OUTPUT_CHARS", env.get("MAX_OUTPUT_CHARS"), 40000),
         default_timeout_s=_int("DEFAULT_TIMEOUT_S", env.get("DEFAULT_TIMEOUT_S"), 120),

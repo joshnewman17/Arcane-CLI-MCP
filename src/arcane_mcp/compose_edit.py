@@ -61,6 +61,17 @@ _SECRET_NAME = re.compile(
 _VALUE_CHARS = re.compile(r"^[^\r\n\x00]*$")
 
 
+# Service keys that decide which code runs, and as whom.
+_RUNS_KEYS = ("image", "build", "command", "entrypoint", "user", "working_dir", "environment", "env_file")
+
+
+def _image_repo(image: str) -> str:
+    """``ghcr.io/a/b:1.2@sha256:...`` -> ``ghcr.io/a/b`` (the tag or digest may change, the repository not)."""
+    name = image.split("@", 1)[0]
+    last = name.rsplit("/", 1)[-1]
+    return name[: len(name) - len(last)] + last.split(":", 1)[0]
+
+
 def parse_env(text: str) -> dict[str, str]:
     """Variables in a .env text (later lines win), with surrounding quotes removed."""
     out: dict[str, str] = {}
@@ -243,6 +254,35 @@ class ComposeEditor:
         """Host-takeover settings in ``compose``, resolving variables from a .env text (values never leave)."""
         return hostsafety.compose_risks(yaml.safe_load(compose), parse_env(env_text or ""))
 
+    @staticmethod
+    def risky_service_changes(old: str, new: str, old_risks: set[str]) -> list[str]:
+        """Changes to what runs in a service that already has host-level access, one line each.
+
+        A service that already mounts the Docker socket (or is privileged, ...) keeps working when other parts of
+        the stack are edited, but swapping its image or command would hand that access to different code. A tag
+        or digest change of the same image (an update) is allowed.
+        """
+        risky = {r.split(":", 1)[0].removeprefix("service ") for r in old_risks if r.startswith("service ")}
+        if not risky:
+            return []
+        try:
+            old_services = (yaml.safe_load(old) or {}).get("services") or {}
+            new_services = (yaml.safe_load(new) or {}).get("services") or {}
+        except (yaml.YAMLError, AttributeError):
+            return [f"service {name}: the current compose file can't be compared" for name in sorted(risky)]
+        out = []
+        for name in sorted(risky):
+            before, after = old_services.get(name), new_services.get(name)
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                continue
+            for key in _RUNS_KEYS:
+                a, b = before.get(key), after.get(key)
+                if key == "image" and isinstance(a, str) and isinstance(b, str):
+                    a, b = _image_repo(a), _image_repo(b)
+                if a != b:
+                    out.append(f"service {name}: changes {key}")
+        return out
+
     def _refuse_risks(self, audit: dict[str, Any], risks: list[str], what: str) -> dict[str, Any]:
         self.audit.record(**audit, outcome="blocked", reason="host-level settings: " + "; ".join(risks))
         return {
@@ -303,6 +343,9 @@ class ComposeEditor:
             added = [r for r in self.host_risks(compose, env_text) if r not in before]
             if added:
                 return self._refuse_risks(audit, added, "This change adds")
+            changed = self.risky_service_changes(current["compose"], compose, before)
+            if changed:
+                return self._refuse_risks(audit, changed, "This change alters what runs in a service with")
         diff = "\n".join(difflib.unified_diff(
             current["compose"].splitlines(), compose.splitlines(),
             f"{project}/{current['compose_file'] or 'compose.yaml'} (current)", f"{project} (new)", lineterm="", n=2,

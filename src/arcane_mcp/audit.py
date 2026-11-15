@@ -32,7 +32,7 @@ _PATTERNS = [
     # whose key names a credential: `TUNNEL_TOKEN=eyJ...`, `DB_PASSWORD: ...`, `SENTRY_DSN=...`.
     re.compile(
         r"(?m)^(\s*(?:-\s*)?[\"']?(?:export\s+)?"
-        r"(?:[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?(?:PASS|PWD|DSN))"
+        r"(?:[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE|SALT|WEBHOOK)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?(?:PASS|PWD|DSN))"
         r"(?:\s*=\s*|:\s+))(?![$\s|>])(.+?)([\"']?)$"
     ),
     # Userinfo in any URL: `postgresql://user:pw@db`, `redis://:pw@cache`, `mongodb+srv://u:p@x`.
@@ -62,8 +62,8 @@ _SHAPES = [
 # Object keys whose string values are credentials. `envContent` is a whole project .env file
 # (Arcane returns it from the project compose endpoint), so it is withheld entirely.
 _SECRET_KEYS = re.compile(
-    r"(?i)^(x-)?(api[_-]?key|(access|refresh|jwt|auth|tunnel|bearer)?[_-]?token|password|passwd|"
-    r"secret|client[_-]?secret|private[_-]?key|env[_-]?content)$"
+    r"(?i)^(x-)?(api[_-]?key|(access|refresh|jwt|auth|tunnel|bearer|join)?[_-]?token|password|passwd|passphrase|"
+    r"secret|client[_-]?secret|(private|unlock|recovery|signing|ssh)[_-]?key|env[_-]?content)$"
 )
 # Dotted keys (container labels) that carry credentials, e.g. traefik's basicauth users.
 _SECRET_LABELS = re.compile(r"(?i)(?:(?:basic|digest)auth\.users|[._-](?:password|passwd|secret|token))$")

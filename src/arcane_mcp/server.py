@@ -69,8 +69,8 @@ Workflow:
   says needs_confirmation). Otherwise run one only when asked to.
 - Use arcane_cli_help to discover subcommands and flags before guessing; the CLI is young and flags change.
   For how Arcane works or how to set something up (concepts, guides, settings), use arcane_docs.
-- Commands that change something (other than routine start/stop/restart, update/redeploy, pulls, update checks,
-  scans and gitops sync) return needs_confirmation=true. That means STOP and ask the user to approve
+- Commands that change something (other than routine start/stop/restart, update/redeploy, pulls, update checks
+  and scans) return needs_confirmation=true, and so do GitOps syncs. That means STOP and ask the user to approve
   that exact command. Only after a clear yes, call again with confirm=true. Never set confirm=true
   on your own initiative.
 - Some commands are blocked (auth, users/roles, self-update, Arcane upgrades, backup restore,
@@ -131,7 +131,7 @@ Streaming commands (projects up/redeploy/pull/build, images pull/build, containe
 up to 30 minutes and return an array of progress frames when done.
 
 Read-only commands and routine operations (start/stop/restart, update/redeploy, up/pull/upgrade, image pulls,
-update checks, vulnerability scans, gitops sync) run directly. Every other command that changes something
+update checks, vulnerability scans) run directly. `gitops sync` asks first: it deploys whatever is in the repo. Every other command that changes something
 returns needs_confirmation=true first.
 If the result has needs_confirmation=true, NOTHING was changed: show the user the command and ask.
 Retry with confirm=true only after they approve. Blocked commands fail even with confirm=true; that includes
@@ -167,7 +167,9 @@ Examples:
 API_DESCRIPTION = """\
 Read-only escape hatch: GET a path on the Arcane REST API and return the JSON. Use it only for data
 that arcane-cli does not expose. Every request carries the server's API key; you never need to send
-one. Only GET is supported, and `path` must start with /api/ (no full URLs, no '..').
+one. Only GET is supported, and `path` must start with /api/ (no full URLs, no '..'). Endpoints that return
+logs, files or downloads (`logs`, `workspace`, `browse`, `download`, ... segments) are refused: use arcane_logs
+for container logs.
 
 `fields` (top-level names or dotted paths) keeps only those fields of each item, or of the single
 object. With compact=true (default), environment container/project/image/volume/network lists use the
@@ -517,7 +519,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     )
     def arcane_api_get(path: str, query: dict[str, Any] | None = None, fields: list[str] | None = None,
                        compact: bool = True, ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: api.get(path, query, fields=fields, compact=compact))
+        return as_caller(ctx, lambda: api.get(path, query, fields=fields, compact=compact, public=True))
 
     @mcp.tool(
         name="arcane_project_compose",
@@ -689,8 +691,15 @@ def main(argv: list[str] | None = None) -> int:
         if settings.auth_token:
             log.info("MCP_AUTH_TOKEN is ignored in Cloudflare Access mode")
     elif not settings.auth_token:
+        if not settings.allow_no_auth:
+            log.error("no authentication configured: anyone who can reach port %s could control Docker through "
+                      "Arcane. Set MCP_AUTH_TOKEN (openssl rand -hex 32) or CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD. "
+                      "To run without authentication anyway (e.g. behind your own authenticating proxy), set "
+                      "ALLOW_NO_AUTH=true.", settings.port)
+            return 2
         log.warning("=" * 72)
-        log.warning("MCP_AUTH_TOKEN is not set: anyone who can reach port %s can control Docker", settings.port)
+        log.warning("ALLOW_NO_AUTH=true and no MCP_AUTH_TOKEN: anyone who can reach port %s can control Docker",
+                    settings.port)
         log.warning("through Arcane. Set MCP_AUTH_TOKEN, or CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD.")
         log.warning("=" * 72)
     compat = Compat(settings)
