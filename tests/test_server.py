@@ -202,7 +202,7 @@ def test_stdio_entrypoint_smoke(tmp_path):
     wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{FAKE_CLI}' \"$@\"\n")
     wrapper.chmod(0o755)
     env = {**os.environ, "ARCANE_URL": "http://arcane.test", "ARCANE_API_KEY": API_KEY,
-           "ARCANE_CLI_PATH": str(wrapper), "ARCANE_MCP_STATE_DIR": str(tmp_path / "s"),
+           "ARCANE_CLI_PATH": str(wrapper), "ARCANE_CLI_GENERATION": "2", "ARCANE_MCP_STATE_DIR": str(tmp_path / "s"),
            "AUDIT_LOG_PATH": str(tmp_path / "audit.log")}
     msgs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",

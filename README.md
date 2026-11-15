@@ -24,7 +24,7 @@ Arcane instance (LAN)
 
 | Tool | What it does |
 |---|---|
-| `arcane_run(args, env_id?, confirm=false, compact=true, allow_self=false, exclude_types?, filter_state?, filter_has_update?, filter_project?, name_contains?)` | Runs `arcane-cli <args> --env <id> --json` (`--env` only for environment-scoped commands). Policy-checked. Returns `{ok, exit_code, data, error, stderr_tail, command}`. With `compact=true`, list commands return one short summary per item ([`compact.py`](src/arcane_mcp/compact.py)), so 85 containers come to about 18K characters instead of 197K; `volumes sizes`, `jobs list` and `containers get` are reshaped too, and `activities list` folds repeats. The `filter_*` / `name_contains` parameters filter list items server-side; `exclude_types` drops noisy activity types. `--help` is answered like `arcane_cli_help`. |
+| `arcane_run(args, env_id?, confirm=false, compact=true, allow_self=false, exclude_types?, filter_state?, filter_has_update?, filter_project?, name_contains?)` | Runs `arcane-cli <args> --env <id> --json` (`--agent` on Arcane v3; the flag only goes on environment-scoped commands). Policy-checked. Returns `{ok, exit_code, data, error, stderr_tail, command}`. With `compact=true`, list commands return one short summary per item ([`compact.py`](src/arcane_mcp/compact.py)), so 85 containers come to about 18K characters instead of 197K; `volumes sizes`, `jobs list` and `containers get` are reshaped too, and `activities list` folds repeats. The `filter_*` / `name_contains` parameters filter list items server-side; `exclude_types` drops noisy activity types. `--help` is answered like `arcane_cli_help`. |
 | `arcane_cli_help(command=[])` | `arcane-cli <command> --help`, so Claude can discover flags instead of guessing. Tokens must be subcommand words; unknown subcommands get a warning. |
 | `arcane_docs(page?, query?)` | The current Arcane documentation, read live from the upstream docs repository ([`getarcaneapp/website`](https://github.com/getarcaneapp/website)) and cached in memory (1h; pages are re-fetched only when upstream changes them). No arguments lists the pages, `query` searches them, `page` returns one. Use it for concepts and how-tos; `arcane_cli_help` stays the source for exact flags of the installed CLI. Needs outbound internet to GitHub; set `DOCS_ENABLED=false` to remove it. Pages are returned with a source link and are treated as reference text, not instructions. |
 | `arcane_api_get(path, query?, fields?, compact=true)` | Read-only `GET /api/...` escape hatch for data the CLI doesn't expose. The spec lives at `/api/openapi.json`. `fields` keeps only the named (dotted) fields; `compact` reuses the list summaries for matching paths. |
@@ -150,7 +150,10 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `SELF_PROJECT` | The MCP server's own Arcane project, protected from restart/stop (empty disables) | `arcane-cli-mcp` |
 | `SELF_CONTAINERS` | Comma-separated container names also protected (e.g. the tunnel sidecar) | `arcane-cli-mcp,arcane-cli-mcp-tunnel` |
 | `SELF_ENV` | Environment the MCP server runs in | `ARCANE_DEFAULT_ENV` |
-| `ARCANE_CLI_PATH` / `ARCANE_MCP_STATE_DIR` | Set by the image; override for local dev | – |
+| `ARCANE_CLI_PATH_V2` / `ARCANE_CLI_PATH_V3` | The `arcane-cli` for Arcane v2 / v3 servers (see [Arcane v2 and v3](#arcane-v2-and-v3)). Set by the image; for local dev they default to `arcane-cli-v2` / `arcane-cli-v3` on `PATH` | – |
+| `ARCANE_CLI_PATH` | A single `arcane-cli`, used when it is the only one: its own `--version` says which Arcane major it serves | `arcane-cli` on `PATH` |
+| `ARCANE_CLI_GENERATION` | `auto` asks the Arcane server which major it runs; `2` or `3` pins it (no probe) | `auto` |
+| `ARCANE_MCP_STATE_DIR` | Set by the image; override for local dev | – |
 
 `/healthz` (unauthenticated) runs `arcane-cli doctor --json`, caches the result for 60s, and returns 200 or 503.
 
@@ -461,23 +464,52 @@ HTTP: start the container (or `.venv/bin/arcane-cli-mcp`), run `npx @modelcontex
 choose **Streamable HTTP**, URL `http://localhost:8080/mcp`, and add the header
 `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 
-## Upgrading the pinned CLI
+## Arcane v2 and v3
+
+Arcane v3 renamed the API surface: `/api/environments/...` became `/api/agents/...` (no fallback), `arcane-cli`'s
+`environments` command became `agents`, and its global `--env` flag became `--agent`, which, left out, now means
+*every* agent. A CLI of one major cannot drive a server of the other, so the image bundles the latest `arcane-cli`
+of each (`arcane-cli-v2`, `arcane-cli-v3`) and the MCP server picks the one that matches your Arcane server:
+
+- On first use (and again every 5 minutes, so an Arcane upgrade is noticed without a restart) it reads the public
+  `GET /api/version`. A build whose version isn't semver (`next`, `dev`) is told apart by its routes instead
+  (`/api/app/version` is v3, `/api/app-version` is v2).
+- The matching binary runs, with `--env` or `--agent` as that CLI expects. `--agent` is always passed explicitly on
+  environment-scoped commands, so a v3 command can never fan out to every host. Commands written for the other
+  generation are translated (`environments list` runs as `agents list` on v3, and the reply says so).
+- `arcane_api_get` and the other API reads accept `/api/environments/...` or `/api/agents/...` and use the spelling
+  your server serves.
+- If the server can't be reached, the newest installed CLI is assumed and the guess is retried after 30 seconds.
+  `arcane_run`'s `doctor` output and the startup log say which CLI was chosen and why. Pin it with
+  `ARCANE_CLI_GENERATION=2` or `3` if you need to.
+- With only one `arcane-cli` installed (a local `pip install`), point `ARCANE_CLI_PATH` at it. If it doesn't match
+  your server's major, tool calls fail with a message saying which CLI to install.
+
+The command policy covers both command trees. The v3 additions are classified like their v2 equivalents:
+`agents create`/`update` and `settings set` are blocked, `agents list/get/test/version` and `gitops history/preview`
+are read-only, and `agents delete`, `agents tunnel restart` and `gitops resolve` ask first.
+
+## Upgrading the pinned CLIs
 
 The CLI is in early development and renames flags between releases (e.g. `--env` → `--env-var`,
-`--disabled` → `--enabled=false`, `templates download --output` → `--output-file`; the old names go
-away in v3). To upgrade:
+`--disabled` → `--enabled=false`, `templates download --output` → `--output-file`; v3 removed the old names, and
+renamed `--env` to `--agent`). The image pins one release per major (`ARCANE_CLI_V2_VERSION`, `ARCANE_CLI_V3_VERSION`).
+To upgrade:
 
-Renovate watches `getarcaneapp/arcane` releases and opens a PR (label `arcane-cli`, never auto-merged) that bumps
-`ARCANE_CLI_VERSION` in the `Dockerfile` and `docker-compose.yml` together. On that PR the `arcane-cli-bump`
-workflow regenerates `tests/fixtures/cli-commands.txt` and comments with the added and removed commands. Pushes made
+Renovate watches `getarcaneapp/arcane` releases and opens a PR per major (label `arcane-cli`, never auto-merged) that
+bumps `ARCANE_CLI_V2_VERSION` or `ARCANE_CLI_V3_VERSION` in the `Dockerfile` and `docker-compose.yml` together. On that
+PR the `arcane-cli-bump` workflow regenerates `tests/fixtures/cli-commands-v2.txt` and `-v3.txt` and comments with the
+added and removed commands. Pushes made
 with the default `GITHUB_TOKEN` don't trigger CI, so add a `BUMP_TOKEN` secret (a fine-grained PAT or app token with
 `contents: write`) if you want the tests to re-run on that commit. The manual steps, for when you bump by hand:
 
 1. Check the [release notes](https://github.com/getarcaneapp/arcane/releases).
-2. Bump `ARCANE_CLI_VERSION` in the `Dockerfile` and `docker-compose.yml`. Optionally set
-   `ARCANE_CLI_SHA256` to the tarball's checksum.
-3. Regenerate the command tree: `scripts/dump_cli_commands.py /path/to/arcane-cli > tests/fixtures/cli-commands.txt`.
-   `test_known_commands_match_pinned_cli` fails until `KNOWN_COMMANDS` in `policy.py` matches it exactly.
+2. Bump `ARCANE_CLI_V2_VERSION` or `ARCANE_CLI_V3_VERSION` in the `Dockerfile` and `docker-compose.yml`. Optionally set
+   `ARCANE_CLI_V2_SHA256` / `ARCANE_CLI_V3_SHA256` to the tarball's checksum.
+3. Regenerate that major's command tree:
+   `scripts/dump_cli_commands.py /path/to/arcane-cli > tests/fixtures/cli-commands-v<major>.txt`.
+   `test_known_commands_match_pinned_clis` fails until `KNOWN_COMMANDS` in `policy.py` matches the union of both
+   trees exactly (a command another major still has stays in).
    Review every new path: look for destructive verbs, credential- or settings-related commands (block them),
    and anything that reads a local file, whether as a flag or a positional argument (block it).
 4. Update `policy.py` and the tests, run `pytest`, then push. CI publishes the image, and Arcane picks it up.

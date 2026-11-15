@@ -433,8 +433,8 @@ def compact(path: tuple[str, ...], data: Any) -> tuple[Any, bool]:
 
 # -- arcane_api_get ------------------------------------------------------------------------------
 
-_API_LIST = re.compile(r"^/api/environments/[^/]+/(containers|projects|images|volumes|networks)/?$")
-_API_ONE = re.compile(r"^/api/environments/[^/]+/(containers|projects)/[^/]+/?$")
+_API_LIST = re.compile(r"^/api/(?:environments|agents)/[^/]+/(containers|projects|images|volumes|networks)/?$")
+_API_ONE = re.compile(r"^/api/(?:environments|agents)/[^/]+/(containers|projects)/[^/]+/?$")
 
 
 def compact_api(path: str, data: Any) -> tuple[Any, bool]:

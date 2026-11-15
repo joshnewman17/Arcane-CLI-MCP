@@ -12,23 +12,44 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "arcane-cli version pinned in the Dockerfile and docker-compose.yml",
+      "description": "arcane-cli v2 and v3 versions pinned in the Dockerfile and docker-compose.yml (the image bundles both)",
       "managerFilePatterns": [
         "/^Dockerfile$/",
         "/^docker-compose\\.ya?ml$/"
       ],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) extractVersion=(?<extractVersion>\\S+)\\s+(?:ARG\\s+)?ARCANE_CLI_VERSION[=:]\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) extractVersion=(?<extractVersion>\\S+) versioning=(?<versioning>\\S+)\\s+(?:ARG\\s+)?ARCANE_CLI_V[23]_VERSION[=:]\\s*\"?(?<currentValue>[^\"\\s]+)\"?"
       ]
     }
   ],
   "packageRules": [
     {
       "description": "arcane-cli bumps change the command tree and need a policy review, so never auto-merge",
-      "matchDepNames": ["getarcaneapp/arcane"],
-      "addLabels": ["arcane-cli"],
+      "matchDepNames": [
+        "getarcaneapp/arcane"
+      ],
+      "addLabels": [
+        "arcane-cli"
+      ],
       "automerge": false,
       "commitMessageTopic": "arcane-cli"
+    },
+    {
+      "description": "Keep the v2 and v3 arcane-cli bumps in separate PRs: each is reviewed against its own command tree",
+      "matchDepNames": [
+        "getarcaneapp/arcane"
+      ],
+      "matchCurrentValue": "/^2\\./",
+      "groupName": "arcane-cli v2",
+      "commitMessageSuffix": "(v2)"
+    },
+    {
+      "matchDepNames": [
+        "getarcaneapp/arcane"
+      ],
+      "matchCurrentValue": "/^3\\./",
+      "groupName": "arcane-cli v3",
+      "commitMessageSuffix": "(v3)"
     }
   ]
 }

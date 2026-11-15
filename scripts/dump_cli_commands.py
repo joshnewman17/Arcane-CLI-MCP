@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print every arcane-cli command path, one per line, by walking `--help`.
 
-Usage: scripts/dump_cli_commands.py [path-to-arcane-cli] > tests/fixtures/cli-commands.txt
+Usage: scripts/dump_cli_commands.py [path-to-arcane-cli] > tests/fixtures/cli-commands-v<major>.txt
 Prints the header line for the CLI's own version, then the sorted command paths.
 """
 
@@ -48,7 +48,7 @@ def walk(cli: str, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
 def main() -> None:
     cli = sys.argv[1] if len(sys.argv) > 1 else "arcane-cli"
     version = re.search(r"\d+\.\d+\.\d+\S*", run(cli, "--version")).group(0)
-    print(f"# arcane-cli v{version} command paths (one per line). Regenerate when bumping ARCANE_CLI_VERSION:")
+    print(f"# arcane-cli v{version} command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:")
     print("# see README > Upgrading the pinned CLI.")
     for path in sorted(walk(cli)):
         print(" ".join(path))

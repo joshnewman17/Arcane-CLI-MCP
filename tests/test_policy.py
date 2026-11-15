@@ -284,12 +284,15 @@ def test_not_long_running():
     assert ev("containers", "list").long_running is False
 
 
-def test_known_commands_match_pinned_cli():
-    # tests/fixtures/cli-commands.txt is `--help` of the pinned arcane-cli. A CLI bump must update both.
+def test_known_commands_match_pinned_clis():
+    # tests/fixtures/cli-commands-v{2,3}.txt are `--help` of the pinned arcane-cli v2 and v3. The policy holds
+    # the union, because the MCP server drives whichever matches the Arcane server. A CLI bump must update both.
     from pathlib import Path
 
-    lines = (Path(__file__).parent / "fixtures" / "cli-commands.txt").read_text().splitlines()
-    real = {tuple(line.split()) for line in lines if line and not line.startswith("#")}
+    real: set[tuple[str, ...]] = set()
+    for major in (2, 3):
+        lines = (Path(__file__).parent / "fixtures" / f"cli-commands-v{major}.txt").read_text().splitlines()
+        real |= {tuple(line.split()) for line in lines if line and not line.startswith("#")}
     assert policy.KNOWN_COMMANDS == real
 
 

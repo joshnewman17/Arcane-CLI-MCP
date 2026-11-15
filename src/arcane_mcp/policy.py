@@ -18,8 +18,9 @@ Evaluation order (first match wins):
    command needs ``confirm=true`` (default deny); ``CONFIRM`` only supplies a
    more specific reason for some of them.
 
-Verified against ``arcane-cli`` v2.17.0 ``--help``. Re-check this file when you
-bump ``ARCANE_CLI_VERSION``; ``tests/test_policy.py`` covers every rule.
+Verified against ``arcane-cli`` v2.17.x and v3.0.0 ``--help`` (see ``compat.py``: the MCP server drives
+whichever matches the Arcane server, so the tables below hold both generations' commands). Re-check this file
+when you bump either pinned CLI version; ``tests/test_policy.py`` covers every rule.
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("admin notifications settings set"), f"Settings management is out of scope. {_UI}"),
     Rule(_p("admin notifications settings delete"), f"Settings management is out of scope. {_UI}"),
     Rule(_p("settings update"), f"Settings management is out of scope. {_UI}"),
+    Rule(_p("settings set"), f"Settings management is out of scope. {_UI}"),
     # The CLI's own config holds the API key and is managed by this server.
     Rule(_p("config backup"), "The CLI config is managed by the MCP server."),
     Rule(_p("config init"), "The CLI config is managed by the MCP server."),
@@ -91,6 +93,9 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("environments create"), f"Adding Docker hosts is out of scope. {_UI}"),
     Rule(_p("environments update"), f"Changing a Docker host connection is out of scope. {_UI}"),
     Rule(_p("environments switch"), "The CLI config is managed by the MCP server. Pass `env_id` instead."),
+    # Arcane v3 renamed environments to agents.
+    Rule(_p("agents create"), f"Adding Docker hosts is out of scope. {_UI}"),
+    Rule(_p("agents update"), f"Changing a Docker host connection is out of scope. {_UI}"),
     Rule(_p("admin backups s3 create"), f"Backup storage credentials are out of scope. {_UI}"),
     Rule(_p("admin backups s3 update"), f"Backup storage credentials are out of scope. {_UI}"),
     # Local filesystem of the MCP container.
@@ -124,7 +129,8 @@ READONLY: tuple[Rule, ...] = tuple(
         "containers counts", "containers get", "containers list", "containers updates",
         "doctor",
         "environments get", "environments list", "environments test", "environments version",
-        "gitops files", "gitops get", "gitops list", "gitops status",
+        "agents get", "agents list", "agents test", "agents version",
+        "gitops files", "gitops get", "gitops history", "gitops list", "gitops preview", "gitops status",
         "images attestations", "images builds", "images builds get", "images counts", "images get",
         "images history",
         "images list", "images search", "images updates summary",
@@ -221,8 +227,11 @@ SELF_MUTATING_ALL: frozenset[Path] = frozenset({_p("system containers stop"), _p
 
 # Command groups that don't take `--env` (everything else is environment-scoped).
 NON_ENV_GROUPS = frozenset({"auth", "config", "version", "completion", "self-update", "generate", "doctor", "help"})
+# Arcane v3's CLI marks more groups as global. `admin` must not get a root `--agent`: `admin oidc`/`admin federated`
+# have their own `--agent` flag (the role-assignment scope) that the root one would silently fill in.
+NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "templates", "variables"}
 
-# Every command path in arcane-cli v2.17.0.
+# Every command path in arcane-cli v2.17.x and v3.0.0 (tests/fixtures/cli-commands-v{2,3}.txt).
 # Used to work out where the command path ends and positional arguments begin.
 KNOWN_COMMANDS: frozenset[Path] = frozenset(
     _p(s)
@@ -246,6 +255,8 @@ auth oidc;auth password;auth refresh;config;config backup;config init;config pat
 config test;containers;containers auto-update;containers commit;containers counts;containers create;
 containers delete;containers edit;containers get;containers kill;containers list;containers pause;
 containers redeploy;containers restart;containers start;containers stop;containers unpause;
+agents;agents create;agents delete;agents get;agents list;agents test;agents tunnel;agents tunnel restart;
+agents update;agents version;gitops history;gitops preview;gitops resolve;settings set;
 containers update;containers updates;doctor;environments;environments create;environments delete;
 environments get;environments list;environments switch;environments test;environments update;
 environments version;generate;generate apikey;generate mtls;generate secret;generate tls;gitops;
@@ -314,6 +325,7 @@ FORCE_SHORT_F: frozenset[Path] = frozenset(
         "podman secrets delete", "podman autoupdate", "podman kube down",
         "admin events delete", "gitops delete", "registries delete", "repos delete",
         "templates delete", "variables delete", "webhooks delete", "environments delete",
+        "agents delete", "gitops resolve",
         "volumes backups delete", "admin backups delete", "admin backups s3 delete",
         "templates registries delete",
     )
@@ -331,6 +343,7 @@ REJECT_FLAGS: dict[str, str] = {
     "--config": "The CLI config is managed by the MCP server.",
     "-c": "The CLI config is managed by the MCP server.",
     "--env": "Pass the environment with the `env_id` parameter instead of `--env`.",
+    "--agent": "Pass the environment with the `env_id` parameter instead of `--agent`.",
 }
 LOCAL_FILE_FLAGS = frozenset(
     {"--file", "-f", "--env-file", "--dockerfile-inline", "--token-file", "--extra-file", "--provider-config"}
@@ -382,9 +395,9 @@ def command_path(args: list[str]) -> Path:
     return best
 
 
-def env_scoped(path: Path) -> bool:
-    """Whether the command takes `--env` (see NON_ENV_GROUPS)."""
-    return bool(path) and path[0] not in NON_ENV_GROUPS
+def env_scoped(path: Path, major: int = 2) -> bool:
+    """Whether the command takes the environment flag (`--env` in v2, `--agent` in v3; see NON_ENV_GROUPS)."""
+    return bool(path) and path[0] not in (NON_ENV_GROUPS_V3 if major >= 3 else NON_ENV_GROUPS)
 
 
 def positionals(args: list[str], path: Path) -> list[str]:

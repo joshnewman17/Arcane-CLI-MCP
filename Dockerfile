@@ -2,25 +2,35 @@
 
 ARG PYTHON_VERSION=3.12
 
-# --- 1. Fetch the pinned arcane-cli release ------------------------------------
+# --- 1. Fetch the pinned arcane-cli releases -------------------------------------
+# Arcane v2 and v3 need different CLIs (v3 renamed the API surface), so the image carries the latest of each and
+# the MCP server picks the one matching your Arcane server at runtime (see src/arcane_mcp/compat.py).
 FROM debian:bookworm-slim AS cli
-# renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$
-ARG ARCANE_CLI_VERSION=2.17.3
-# Optional: pin the tarball checksum, e.g. --build-arg ARCANE_CLI_SHA256=<sha256 of arcane-cli_linux_amd64.tar.gz>
-ARG ARCANE_CLI_SHA256=""
+# renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>2)\.(?<minor>\d+)\.(?<patch>\d+)$
+ARG ARCANE_CLI_V2_VERSION=2.17.3
+# renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>3)\.(?<minor>\d+)\.(?<patch>\d+)$
+ARG ARCANE_CLI_V3_VERSION=3.0.0
+# Optional: pin the tarball checksums, e.g. --build-arg ARCANE_CLI_V3_SHA256=<sha256 of arcane-cli_linux_amd64.tar.gz>
+ARG ARCANE_CLI_V2_SHA256=""
+ARG ARCANE_CLI_V3_SHA256=""
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     arch="${TARGETARCH:-amd64}"; \
-    url="https://github.com/getarcaneapp/arcane/releases/download/v${ARCANE_CLI_VERSION#v}/arcane-cli_linux_${arch}.tar.gz"; \
-    echo "Downloading ${url}"; \
-    curl -fsSL -o /tmp/cli.tgz "$url"; \
-    if [ -n "$ARCANE_CLI_SHA256" ]; then echo "${ARCANE_CLI_SHA256}  /tmp/cli.tgz" | sha256sum -c -; fi; \
-    mkdir -p /out && tar -xzf /tmp/cli.tgz -C /out arcane-cli; \
-    chmod 0755 /out/arcane-cli; \
-    /out/arcane-cli --version
+    mkdir -p /out; \
+    for major in 2 3; do \
+      if [ "$major" = 2 ]; then version="$ARCANE_CLI_V2_VERSION"; sha="$ARCANE_CLI_V2_SHA256"; \
+      else version="$ARCANE_CLI_V3_VERSION"; sha="$ARCANE_CLI_V3_SHA256"; fi; \
+      url="https://github.com/getarcaneapp/arcane/releases/download/v${version#v}/arcane-cli_linux_${arch}.tar.gz"; \
+      echo "Downloading ${url}"; \
+      curl -fsSL -o /tmp/cli.tgz "$url"; \
+      if [ -n "$sha" ]; then echo "${sha}  /tmp/cli.tgz" | sha256sum -c -; fi; \
+      mkdir -p "/tmp/cli-v${major}" && tar -xzf /tmp/cli.tgz -C "/tmp/cli-v${major}" arcane-cli; \
+      install -m 0755 "/tmp/cli-v${major}/arcane-cli" "/out/arcane-cli-v${major}"; \
+      "/out/arcane-cli-v${major}" --version; \
+    done
 
 # --- 2. Build the Python package and its dependencies ----------------------------
 FROM python:${PYTHON_VERSION}-slim AS build
@@ -37,14 +47,16 @@ RUN python -m venv --without-pip /opt/venv \
 # --- 3. Runtime ------------------------------------------------------------------
 FROM python:${PYTHON_VERSION}-slim AS runtime
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$
-ARG ARCANE_CLI_VERSION=2.17.3
+ARG ARCANE_CLI_V2_VERSION=2.17.3
+ARG ARCANE_CLI_V3_VERSION=3.0.0
 # Unraid convention: nobody:users (99:100), so /data on the array is writable.
 ARG PUID=99
 ARG PGID=100
 
 LABEL org.opencontainers.image.title="arcane-cli-mcp" \
       org.opencontainers.image.description="Remote MCP server for Arcane, wrapping arcane-cli" \
-      io.getarcane.cli.version="${ARCANE_CLI_VERSION}"
+      io.getarcane.cli.v2.version="${ARCANE_CLI_V2_VERSION}" \
+      io.getarcane.cli.v3.version="${ARCANE_CLI_V3_VERSION}"
 
 # Apply Debian security updates the upstream python image hasn't picked up yet (it is only rebuilt
 # now and then). CI rebuilds without cache weekly and on manual runs, so this layer stays current.
@@ -62,13 +74,15 @@ RUN set -eu; \
     useradd -u "${PUID}" -g "${PGID}" -M -d /nonexistent -s /usr/sbin/nologin arcane; \
     mkdir -p /data && chown "${PUID}:${PGID}" /data
 
-COPY --from=cli /out/arcane-cli /usr/local/bin/arcane-cli
+COPY --from=cli /out/arcane-cli-v2 /usr/local/bin/arcane-cli-v2
+COPY --from=cli /out/arcane-cli-v3 /usr/local/bin/arcane-cli-v3
 COPY --from=build /opt/venv /opt/venv
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    ARCANE_CLI_PATH=/usr/local/bin/arcane-cli \
+    ARCANE_CLI_PATH_V2=/usr/local/bin/arcane-cli-v2 \
+    ARCANE_CLI_PATH_V3=/usr/local/bin/arcane-cli-v3 \
     ARCANE_MCP_STATE_DIR=/tmp/arcane-cli-mcp \
     AUDIT_LOG_PATH=/data/audit.log \
     MCP_HOST=0.0.0.0 \

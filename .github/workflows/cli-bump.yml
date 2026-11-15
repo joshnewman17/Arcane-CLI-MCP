@@ -1,8 +1,8 @@
 name: arcane-cli-bump
 
-# Runs on Renovate's arcane-cli bump PRs. Rebuilds tests/fixtures/cli-commands.txt from the new CLI's
+# Runs on Renovate's arcane-cli bump PRs. Rebuilds tests/fixtures/cli-commands-v{2,3}.txt from the new CLIs'
 # --help and reports which commands were added or removed, so the policy.py review is a short diff.
-# test_known_commands_match_pinned_cli then fails until policy.KNOWN_COMMANDS matches.
+# test_known_commands_match_pinned_clis then fails until policy.KNOWN_COMMANDS matches.
 
 on:
   pull_request:
@@ -32,43 +32,52 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref }}
           token: ${{ secrets.BUMP_TOKEN || github.token }}
 
-      - name: Install the pinned arcane-cli
+      - name: Install the pinned arcane-cli v2 and v3
         run: |
-          version="$(sed -n 's/^ARG ARCANE_CLI_VERSION=//p' Dockerfile | head -n1)"
-          curl -fsSL -o "$RUNNER_TEMP/cli.tgz" \
-            "https://github.com/getarcaneapp/arcane/releases/download/v${version}/arcane-cli_linux_amd64.tar.gz"
-          mkdir "$RUNNER_TEMP/cli"
-          tar -xzf "$RUNNER_TEMP/cli.tgz" -C "$RUNNER_TEMP/cli" arcane-cli
-          echo "ARCANE_CLI=$RUNNER_TEMP/cli/arcane-cli" >> "$GITHUB_ENV"
+          for major in 2 3; do
+            version="$(sed -n "s/^ARG ARCANE_CLI_V${major}_VERSION=//p" Dockerfile | head -n1)"
+            curl -fsSL -o "$RUNNER_TEMP/cli$major.tgz" \
+              "https://github.com/getarcaneapp/arcane/releases/download/v${version}/arcane-cli_linux_amd64.tar.gz"
+            mkdir "$RUNNER_TEMP/cli$major"
+            tar -xzf "$RUNNER_TEMP/cli$major.tgz" -C "$RUNNER_TEMP/cli$major" arcane-cli
+            echo "ARCANE_CLI_V$major=$RUNNER_TEMP/cli$major/arcane-cli" >> "$GITHUB_ENV"
+          done
 
-      - name: Regenerate the command fixture
+      - name: Regenerate the command fixtures
         run: |
-          cp tests/fixtures/cli-commands.txt "$RUNNER_TEMP/before.txt"
-          python3 scripts/dump_cli_commands.py "$ARCANE_CLI" > tests/fixtures/cli-commands.txt
           {
             echo "<!-- arcane-cli-bump -->"
-            echo "### arcane-cli command tree"
-            if diff <(grep -v '^#' "$RUNNER_TEMP/before.txt") <(grep -v '^#' tests/fixtures/cli-commands.txt) > "$RUNNER_TEMP/tree.diff"; then
-              echo "Unchanged. No new, removed or renamed commands."
-            else
-              echo "Commands changed. \`policy.KNOWN_COMMANDS\` must be updated before the tests pass."
+            echo "### arcane-cli command trees"
+            for major in 2 3; do
+              fixture="tests/fixtures/cli-commands-v$major.txt"
+              cli_var="ARCANE_CLI_V$major"
+              cp "$fixture" "$RUNNER_TEMP/before$major.txt"
+              python3 scripts/dump_cli_commands.py "${!cli_var}" > "$fixture"
               echo
-              echo "Review each **added** path: block anything credential- or settings-related, require"
-              echo "\`confirm\` for destructive verbs, and block anything that reads or writes a local file."
-              echo "For **removed** paths, drop their policy rules. For flag changes, check \`arcane_cli_help\`."
-              echo
-              echo '```diff'
-              grep '^[<>]' "$RUNNER_TEMP/tree.diff" | sed 's/^< /- /; s/^> /+ /'
-              echo '```'
-            fi
+              echo "**arcane-cli v$major**"
+              if diff <(grep -v '^#' "$RUNNER_TEMP/before$major.txt") <(grep -v '^#' "$fixture") > "$RUNNER_TEMP/tree$major.diff"; then
+                echo "Unchanged. No new, removed or renamed commands."
+              else
+                echo "Commands changed. \`policy.KNOWN_COMMANDS\` (the union of both trees) must be updated before the tests pass."
+                echo
+                echo "Review each **added** path: block anything credential- or settings-related, require"
+                echo "\`confirm\` for destructive verbs, and block anything that reads or writes a local file."
+                echo "For **removed** paths, drop their policy rules unless the other major still has them."
+                echo "For flag changes, check \`arcane_cli_help\`."
+                echo
+                echo '```diff'
+                grep '^[<>]' "$RUNNER_TEMP/tree$major.diff" | sed 's/^< /- /; s/^> /+ /'
+                echo '```'
+              fi
+            done
           } > "$RUNNER_TEMP/comment.md"
 
-      - name: Commit the fixture
+      - name: Commit the fixtures
         run: |
-          if git diff --quiet tests/fixtures/cli-commands.txt; then exit 0; fi
+          if git diff --quiet tests/fixtures; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Regenerate cli-commands.txt for the bumped arcane-cli" tests/fixtures/cli-commands.txt
+          git commit -m "Regenerate the cli-commands fixtures for the bumped arcane-cli" tests/fixtures
           git push origin "HEAD:$HEAD_REF"
 
       - name: Report the command changes on the PR
