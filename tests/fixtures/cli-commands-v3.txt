@@ -1,4 +1,4 @@
-# arcane-cli v3.0.0 command paths (one per line). Regenerate when bumping ARCANE_CLI_V3_VERSION:
+# arcane-cli v3.0.1 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
 # see README > Upgrading the pinned CLI.
 activities
 activities cancel
