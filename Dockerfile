@@ -9,7 +9,7 @@ FROM debian:bookworm-slim AS cli
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>2)\.(?<minor>\d+)\.(?<patch>\d+)$
 ARG ARCANE_CLI_V2_VERSION=2.17.3
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>3)\.(?<minor>\d+)\.(?<patch>\d+)$
-ARG ARCANE_CLI_V3_VERSION=3.0.0
+ARG ARCANE_CLI_V3_VERSION=3.0.1
 # Optional: pin the tarball checksums, e.g. --build-arg ARCANE_CLI_V3_SHA256=<sha256 of arcane-cli_linux_amd64.tar.gz>
 ARG ARCANE_CLI_V2_SHA256=""
 ARG ARCANE_CLI_V3_SHA256=""
