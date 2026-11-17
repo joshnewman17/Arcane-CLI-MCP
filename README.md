@@ -5,6 +5,11 @@ A small, self-hosted **remote MCP server** that lets Claude manage a Docker home
 image) instead of calling the REST API endpoint by endpoint. It exposes a few generic tools, and the
 safe operational workflows ship with it as [playbooks](#skills).
 
+> **Experimental.** This is an early, experimental project, and it was built with AI assistance. Its safety
+> features, including secret redaction, the command policy and the `confirm=true` flow, haven't been fully
+> tested. Use it primarily in test or lab environments, give it a scoped, non-admin Arcane API key, and don't
+> rely on it as the only thing protecting production systems or secrets.
+
 > **Not affiliated with Arcane.** This is an independent community project. It is not made, endorsed
 > or supported by the Arcane project or its maintainers. "Arcane" and `arcane-cli` refer to their
 > software, which this server only calls.
@@ -40,6 +45,9 @@ Arcane instance (LAN)
 | `arcane_project_create(project, compose, env_id?, env_values?, env_hints?, confirm=false)` | Creates a new project from compose content. The server generates its `.env` from the compose file's `${VAR}` references: non-secret settings from `env_values` (TZ, PUID, domains, paths) or the compose default, and `CHANGE_ME` for anything that looks like a credential, so no secret passes through chat. Previews first (`needs_confirmation`), runs only with `confirm=true`, refuses existing projects, and doesn't deploy. `arcane_project_compose` then reports `env_unfilled` (names only) until the user fills the values in the Arcane UI. |
 
 ### Safety model (enforced in code: [`policy.py`](src/arcane_mcp/policy.py))
+
+> These protections haven't been fully tested. Treat them as defence in depth on top of a scoped Arcane API
+> key, not as a guarantee. See [SECURITY.md](SECURITY.md).
 
 - **Confirmation only via `confirm=true`.** `--yes`, `-y`, `--force` (and `-f` where it means force),
   `--json` and `--output` are stripped from `args`. The server appends `--json`, plus `--yes` only when
