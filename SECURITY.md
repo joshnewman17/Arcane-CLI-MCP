@@ -3,6 +3,13 @@
 arcane-cli-mcp can start, stop, update and delete containers on the Docker hosts your Arcane instance
 manages. Treat a deployment of it like any other admin interface.
 
+## Project status
+
+This is an experimental project, built with AI assistance and meant primarily for test and lab environments.
+Its safety features (secret redaction, the command policy and the `confirm=true` flow) haven't been fully
+tested, so don't rely on them as the only protection for production systems or secrets. Reports of gaps in
+them are welcome.
+
 ## Reporting a vulnerability
 
 Please report security issues privately through GitHub's
