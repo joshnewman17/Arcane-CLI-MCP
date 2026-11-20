@@ -83,6 +83,11 @@ CONFIRM_CASES = [
     ["podman", "pods", "delete", "p"],
     ["gitops", "delete", "s1"],  # generic *delete* verb
     ["activities", "clear"],
+    # arcane-cli v3.1
+    ["projects", "move", "web", "--to", "2"],
+    ["projects", "copy", "web", "--to", "2"],
+    ["projects", "copy", "web", "--to", "2", "--volumes"],
+    ["projects", "run-job", "web", "migrate"],
 ]
 
 
@@ -219,6 +224,7 @@ def test_positional_named_like_blocked_group_is_not_blocked():
         (["volumes", "delete", "x", "-f"], ["volumes", "delete", "x"], ["-f"]),
         (["podman", "quadlets", "delete", "q", "-f"], ["podman", "quadlets", "delete", "q"], ["-f"]),
         (["podman", "autoupdate", "-f"], ["podman", "autoupdate"], ["-f"]),
+        (["projects", "move", "web", "--to", "2", "-f"], ["projects", "move", "web", "--to", "2"], ["-f"]),
         (["containers", "list", "--log-level", "debug"], ["containers", "list"], ["--log-level", "debug"]),
         (["containers", "list", "--log-json"], ["containers", "list"], ["--log-json"]),
     ],
@@ -302,3 +308,15 @@ def test_every_policy_rule_targets_a_real_command():
             assert rule.prefix in policy.KNOWN_COMMANDS, rule.prefix
     for path in policy.LONG_RUNNING | policy.FORCE_SHORT_F | policy.ROUTINE | policy.RUNNABLE_GROUPS:
         assert path in policy.KNOWN_COMMANDS, path
+
+
+def test_cli_v3_1_project_commands():
+    # New in arcane-cli v3.1: they leave or copy data to another agent, or run a job's command, so each asks first
+    # with its own reason, and the move/copy ones count as self-mutating (they stop the source project).
+    for verb in ("copy", "move", "run-job"):
+        r = ev("projects", verb, "web", "x")
+        assert r.decision is Decision.NEEDS_CONFIRM
+        assert r.reason != policy.CONFIRM_DEFAULT_REASON
+        assert r.long_running is True
+    assert {("projects", "copy"), ("projects", "move")} <= policy.SELF_MUTATING
+    assert ("projects", "run-job") not in policy.SELF_MUTATING

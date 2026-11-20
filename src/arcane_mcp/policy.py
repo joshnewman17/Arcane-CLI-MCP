@@ -187,6 +187,12 @@ CONFIRM_DEFAULT_REASON = "This command changes your setup and isn't on the routi
 CONFIRM: tuple[Rule, ...] = (
     Rule(_p("projects destroy"), "Removes the project's containers and, by default, its files."),
     Rule(_p("projects down"), "Stops every service in the project."),
+    # arcane-cli v3.1: cross-agent copy/move and one-off Compose jobs.
+    Rule(_p("projects move"), "Moves the project to another agent and removes it from this one; "
+                              "by default it also copies volume data, stopping the project while it does."),
+    Rule(_p("projects copy"), "Deploys a copy of the project on another agent; with --volumes it stops the "
+                              "project while its volume data is copied."),
+    Rule(_p("projects run-job"), "Runs a one-off Compose job container with the command its compose file defines."),
     Rule(_p("system prune"), "Removes unused containers, images, networks and build cache."),
     Rule(_p("system containers stop"), "Stops every container in the environment."),
     Rule(_p("images prune"), "Removes unused images."),
@@ -216,6 +222,7 @@ LONG_RUNNING: frozenset[Path] = frozenset(
     _p(s)
     for s in (
         "projects up", "projects redeploy", "projects pull", "projects build", "projects upgrade",
+        "projects copy", "projects move", "projects run-job",
         "images pull", "images build",
         "containers update", "containers redeploy",
         "updater run", "gitops sync", "system prune", "images vulnerabilities scan", "podman autoupdate",
@@ -231,6 +238,7 @@ SELF_MUTATING: frozenset[Path] = frozenset(
         "containers delete", "containers pause", "containers edit",
         "projects redeploy", "projects down", "projects up", "projects pull", "projects restart",
         "projects destroy", "projects upgrade", "projects archive", "projects build",
+        "projects copy", "projects move",
     )
 )
 # Environment-wide commands that would also take the MCP server down with everything else.
@@ -242,7 +250,7 @@ NON_ENV_GROUPS = frozenset({"auth", "config", "version", "completion", "self-upd
 # have their own `--agent` flag (the role-assignment scope) that the root one would silently fill in.
 NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "templates", "variables"}
 
-# Every command path in arcane-cli v2.17.x and v3.0.0 (tests/fixtures/cli-commands-v{2,3}.txt).
+# Every command path in arcane-cli v2.17.x and v3.1.x (tests/fixtures/cli-commands-v{2,3}.txt).
 # Used to work out where the command path ends and positional arguments begin.
 KNOWN_COMMANDS: frozenset[Path] = frozenset(
     _p(s)
@@ -281,7 +289,8 @@ images vulnerabilities summary;images vulnerabilities unignore;jobs;jobs list;jo
 jobs schedules get;jobs schedules update;networks;networks connect;networks counts;networks create;
 networks delete;networks disconnect;networks get;networks list;networks prune;networks topology;projects;
 projects archive;projects build;projects counts;projects create;projects destroy;projects down;
-projects get;projects list;projects pull;projects redeploy;projects restart;projects tag;projects tags;
+projects copy;projects get;projects list;projects move;projects pull;projects redeploy;projects restart;
+projects run-job;projects tag;projects tags;
 projects unarchive;projects up;projects update;projects updates;projects upgrade;projects workspace;
 projects workspace cat;projects workspace download;projects workspace update;registries;registries create;
 registries delete;registries get;registries list;registries test;registries update;registries usage;repos;
@@ -338,7 +347,7 @@ FORCE_SHORT_F: frozenset[Path] = frozenset(
         "templates delete", "variables delete", "webhooks delete", "environments delete",
         "agents delete", "gitops resolve",
         "volumes backups delete", "admin backups delete", "admin backups s3 delete",
-        "templates registries delete",
+        "templates registries delete", "projects move",
     )
 )
 # Where a dedicated tool replaces a command's local-file flags.
