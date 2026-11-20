@@ -1,4 +1,4 @@
-# arcane-cli v3.0.1 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
+# arcane-cli v3.1.1 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
 # see README > Upgrading the pinned CLI.
 activities
 activities cancel
@@ -209,15 +209,18 @@ podman status
 projects
 projects archive
 projects build
+projects copy
 projects counts
 projects create
 projects destroy
 projects down
 projects get
 projects list
+projects move
 projects pull
 projects redeploy
 projects restart
+projects run-job
 projects tag
 projects tags
 projects unarchive
