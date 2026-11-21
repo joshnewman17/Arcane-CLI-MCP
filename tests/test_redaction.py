@@ -173,3 +173,31 @@ def test_project_compose_write_refuses_url_marker(editor):
     r = editor.read("app")
     r2 = editor.write("app", r["compose"].replace("ghcr.io/example/app:latest", "ghcr.io/example/app:v2"))
     assert r2["ok"] is False and REDACTED in r2["error"]
+
+
+GIT_TOKEN = "Zq8xLm3pQr7vT2wY9kB4"
+PASSPHRASE = "correct horse"
+
+
+@pytest.mark.parametrize("args", [
+    ["repos", "create", "--name", "x", "--url", "https://git.example.com/a/b.git", "--auth-type", "http",
+     "--username", "josh", "--token", GIT_TOKEN],
+    ["repos", "update", "r1", f"--token={GIT_TOKEN}", "--signing-key-passphrase", PASSPHRASE],
+    ["registries", "update", "reg1", "--password", GIT_TOKEN],
+    ["variables", "create", "--key", "K", "--value", GIT_TOKEN, "--secret"],
+])
+def test_credential_flag_values_stay_out_of_command_and_audit(runner, args):
+    r = runner.run(args)
+    assert r.get("needs_confirmation") is True
+    entry = json.loads(runner.audit._stream.getvalue().strip().splitlines()[-1])
+    for blob in (r["command"], json.dumps(entry)):
+        assert GIT_TOKEN not in blob and PASSPHRASE not in blob
+        assert REDACTED in blob
+
+
+def test_plain_variable_values_and_flag_lookalikes_are_kept():
+    from arcane_mcp.audit import redact_argv
+    assert redact_argv(["variables", "create", "--key", "K", "--value", "v1"]) == \
+        ["variables", "create", "--key", "K", "--value", "v1"]
+    assert redact_argv(["admin", "federated", "create", "--token-ttl", "600"])[-1] == "600"
+    assert redact_argv(["variables", "create", "--value", "v", "--secret=false"])[-2] == "v"

@@ -13,7 +13,7 @@ from typing import Any
 
 from . import compact as compact_mod
 from . import policy
-from .audit import AuditLog, Redactor
+from .audit import AuditLog, Redactor, redact_argv
 from .compat import Compat, CompatError, Generation
 from .config import Settings
 
@@ -309,7 +309,7 @@ class CliRunner:
             return 127, "", f"arcane-cli not found at {argv[0]}", False
 
     def display(self, args: list[str]) -> str:
-        return self.redactor.text("arcane-cli " + " ".join(args))
+        return self.redactor.text("arcane-cli " + " ".join(redact_argv(args)))
 
     # -- tools -----------------------------------------------------------------
 

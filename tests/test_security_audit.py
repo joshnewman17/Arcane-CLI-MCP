@@ -225,3 +225,31 @@ def test_allow_no_auth_opts_in(monkeypatch, tmp_path):
     monkeypatch.setattr(server.Compat, "status", lambda self: {"ok": False, "error": "offline test"})
     assert server.main(["--transport", "http"]) == 0
     assert started == [1]
+
+
+@pytest.mark.parametrize("args", [
+    ["gitops", "create", "--name", "x", "--mode", "backup", "--project", "p", "--backup-path", ".env"],
+    ["gitops", "create", "--name", "x", "--mode", "bidirectional", "--project", "p", "--backup-path=config/.env.prod"],
+    ["gitops", "update", "s1", "--backup-path", "app/prod.env"],
+])
+def test_gitops_backups_cant_push_env_files(args):
+    for confirm in (False, True):
+        r = evaluate(args, confirm=confirm, readonly=False)
+        assert r.decision is Decision.BLOCK and ".env" in r.reason
+
+
+@pytest.mark.parametrize("mode", ["backup", "bidirectional", "BIDIRECTIONAL"])
+def test_gitops_push_modes_say_they_push(mode):
+    r = evaluate(["gitops", "create", "--name", "x", "--mode", mode, "--project", "p"], confirm=False, readonly=False)
+    assert r.decision is Decision.NEEDS_CONFIRM and "pushes its files" in r.reason
+
+
+def test_gitops_resolve_explains_both_strategies():
+    r = evaluate(["gitops", "resolve", "s1", "--strategy", "use_repository"], confirm=False, readonly=False)
+    assert r.decision is Decision.NEEDS_CONFIRM
+    assert "use_arcane" in r.reason and "use_repository" in r.reason
+
+
+def test_gitops_backup_paths_without_env_files_ask_first():
+    r = evaluate(["gitops", "update", "s1", "--backup-path", "config"], confirm=False, readonly=False)
+    assert r.decision is Decision.NEEDS_CONFIRM

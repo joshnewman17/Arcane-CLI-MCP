@@ -44,6 +44,42 @@ _PATTERNS = [
     ),
 ]
 
+# arcane-cli flags whose value is a credential (`repos create --token`, `registries update --password`, ...).
+# Values passed on the command line would otherwise reach the audit log and the echoed command verbatim.
+SECRET_VALUE_FLAGS = frozenset({
+    "--token", "--password", "--passphrase", "--signing-key-passphrase", "--secret-access-key",
+    "--aws-secret-access-key", "--recovery-key", "--refresh-token", "--jwt-token",
+})
+
+
+def redact_argv(args: list[str]) -> list[str]:
+    """Replace the values of credential flags in an argument list (``--token X`` and ``--token=X``)."""
+    secret_var = any(a == "--secret" or (a.startswith("--secret=") and a[9:].lower() not in {"false", "0", "f"})
+                     for a in args)
+    names = SECRET_VALUE_FLAGS | ({"--value"} if secret_var else set())
+    out: list[str] = []
+    hide_next = False
+    for a in args:
+        if hide_next:
+            out.append(REDACTED)
+            hide_next = False
+            continue
+        name, eq, _ = a.partition("=")
+        if name in names:
+            if eq:
+                out.append(f"{name}={REDACTED}")
+            else:
+                out.append(a)
+                hide_next = True
+            continue
+        out.append(a)
+    return out
+
+
+def _looks_like_argv(value: list[Any]) -> bool:
+    return any(isinstance(v, str) and v.partition("=")[0] in SECRET_VALUE_FLAGS | {"--value"} for v in value)
+
+
 # Credentials recognisable by shape alone; the whole match is replaced.
 _SHAPES = [
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)", re.S),
@@ -101,6 +137,8 @@ class Redactor:
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
+            if _looks_like_argv(value) and all(isinstance(v, str) for v in value):
+                value = redact_argv(value)
             return [self.obj(v) for v in value]
         if isinstance(value, dict):
             return {
