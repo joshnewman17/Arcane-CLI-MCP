@@ -67,8 +67,10 @@ Arcane instance (LAN)
   redeploy`, `projects up|redeploy|restart|pull|upgrade`, `images pull`, `images updates check`,
   `images vulnerabilities scan`, `activities cancel` and `system convert`. Without `confirm`,
   nothing runs and the result is `{ok:false, needs_confirmation:true, command}`, with a specific reason for
-  removals (`projects destroy|down`, prunes, deletes, `containers kill`, ...). `gitops sync|create|import|update`
-  ask first too: they deploy a compose file from git that this server can't check for host-level settings.
+  removals (`projects destroy|down`, prunes, deletes, `containers kill`, ...). `gitops sync|create|import|update|resolve`
+  ask first too: a deploy sync applies a compose file from git that this server can't check for host-level
+  settings, and backup or bidirectional syncs push the project's files to git (the reason says which).
+  A `--backup-path` that names a `.env` file is blocked, so a sync can't push secrets to the repository.
   `volumes workspace cat` asks first (volume files can hold credentials), and reading a `.env` file with
   `projects|volumes workspace cat` is blocked. If the CLI itself asks for
   confirmation (`confirmation required: re-run with --yes`), the result is the same.
@@ -121,7 +123,10 @@ Arcane instance (LAN)
   - credential query parameters (`?token=`, `password=`, `key=`, `secret=`, `apikey=`, `access_token=`, `sig=`);
   - `Authorization: Bearer|Basic ...` and `X-Api-Key:`;
   - token shapes: GitHub `ghp_…`/`github_pat_…`, `sk-…`, AWS `AKIA…`, GitLab `glpat-…`, Slack `xox…`, JWTs,
-    PEM private keys, and htpasswd hashes (`$apr1$`, bcrypt, ...).
+    PEM private keys, and htpasswd hashes (`$apr1$`, bcrypt, ...);
+  - values of credential flags in the echoed command and the audit log's `argv` (`--token`, `--password`,
+    `--signing-key-passphrase`, `--secret-access-key`, `--recovery-key`, ..., and `--value` with
+    `variables create|update --secret`). The value still reaches Arcane; it just isn't logged.
 
   `${VAR}` placeholders are left alone, so compose files stay readable.
 - **Global cleanup:** every response drops `$schema` (it leaks Arcane's internal URL) and `grandTotalItems: 0`,

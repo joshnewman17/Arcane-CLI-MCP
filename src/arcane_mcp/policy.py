@@ -54,6 +54,22 @@ _GITOPS = (
     "Deploys the compose file from a git repository as it is now. This server can't check that file for "
     "host-level settings (privileged mode, Docker socket mounts), so make sure you trust the repository and branch."
 )
+_GITOPS_PUSH = (
+    "Links the project to a git repository and pushes its files there (bidirectional mode also deploys "
+    "changes from git). Make sure the repository is private and only meant-to-share paths are pushed."
+)
+_GITOPS_UPDATE = (
+    "Changes a GitOps sync. Depending on its mode it deploys from git (this server can't check that compose "
+    "file for host-level settings) or pushes the project's files to git."
+)
+_GITOPS_SYNC = (
+    "Runs the sync now: a deploy sync deploys the compose file from git as it is now (this server can't check it "
+    "for host-level settings), a backup sync pushes the project's files to git, a bidirectional sync does both."
+)
+_GITOPS_RESOLVE = (
+    "Settles a sync conflict: use_arcane (the default) pushes Arcane's copies of the files to git, "
+    "use_repository overwrites the project's files with the repository's copies."
+)
 _LOCAL_FS = (
     "This command reads or writes files on the MCP server's own filesystem, "
     "which holds no user files and does hold credentials. Use the Arcane web UI."
@@ -208,10 +224,12 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("volumes workspace cat"), "Prints a file from inside a volume, which can hold credentials (keys, "
                                       "databases, app secrets) that redaction may not recognise."),
     # GitOps deploys a compose file from git that this server never sees, so its host-level checks can't apply.
-    Rule(_p("gitops sync"), _GITOPS),
+    # Backup and bidirectional syncs push project files to git instead (or as well); see _confirm_reason.
+    Rule(_p("gitops sync"), _GITOPS_SYNC),
     Rule(_p("gitops create"), _GITOPS),
     Rule(_p("gitops import"), _GITOPS),
-    Rule(_p("gitops update"), _GITOPS),
+    Rule(_p("gitops update"), _GITOPS_UPDATE),
+    Rule(_p("gitops resolve"), _GITOPS_RESOLVE),
 )
 
 # Commands whose final word is one of these get the "removes data" reason.
@@ -612,6 +630,43 @@ def env_file_read(path: Path, args: list[str]) -> str | None:
     return None
 
 
+def _flag_values(args: list[str], name: str) -> list[str]:
+    """Every value given for ``name`` (``--name v`` and ``--name=v``)."""
+    values: list[str] = []
+    for i, tok in enumerate(args):
+        if tok == name and i + 1 < len(args):
+            values.append(args[i + 1])
+        elif tok.startswith(name + "="):
+            values.append(tok[len(name) + 1:])
+    return values
+
+
+# GitOps commands that choose which project files a backup or bidirectional sync pushes to git.
+_GITOPS_PUSH_PATHS: frozenset[Path] = frozenset({_p("gitops create"), _p("gitops update")})
+
+
+def env_file_push(path: Path, args: list[str]) -> str | None:
+    """The `.env` file a GitOps sync would be told to push to git with ``--backup-path``, or None."""
+    if path not in _GITOPS_PUSH_PATHS:
+        return None
+    for value in _flag_values(args, "--backup-path"):
+        name = value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if _ENV_NAME.match(name.strip()):
+            return value
+    return None
+
+
+def _confirm_reason(path: Path, args: list[str]) -> str:
+    if path == _p("gitops create"):
+        modes = [m.strip().lower() for m in _flag_values(args, "--mode")]
+        if any(m in {"backup", "bidirectional"} for m in modes):
+            return _GITOPS_PUSH
+    reason = next((r.reason for r in CONFIRM if _matches(path, r)), None)
+    if reason is None:
+        reason = "This command removes data." if path[-1] in CONFIRM_VERBS else CONFIRM_DEFAULT_REASON
+    return reason
+
+
 def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
     clean, stripped = sanitize_args(args)
     path = command_path(clean)
@@ -639,6 +694,14 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
             f"the Arcane web UI. arcane_project_compose reports which .env values are still unfilled.",
         )
 
+    pushed_env = env_file_push(path, clean)
+    if pushed_env:
+        return result(
+            Decision.BLOCK,
+            f"`{' '.join(path)}` is blocked for --backup-path {pushed_env}: .env files hold secrets and would be "
+            f"pushed to the git repository. Leave them out of the backup paths, or set this up in the Arcane web UI.",
+        )
+
     takeover = host_takeover(path, clean)
     if takeover:
         return result(
@@ -662,8 +725,5 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
     if read_only_ok or path in ROUTINE:
         return result(Decision.ALLOW)
     if not confirm:
-        reason = next((r.reason for r in CONFIRM if _matches(path, r)), None)
-        if reason is None:
-            reason = "This command removes data." if path[-1] in CONFIRM_VERBS else CONFIRM_DEFAULT_REASON
-        return result(Decision.NEEDS_CONFIRM, reason)
+        return result(Decision.NEEDS_CONFIRM, _confirm_reason(path, clean))
     return result(Decision.ALLOW)

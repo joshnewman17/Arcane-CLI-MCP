@@ -10,6 +10,7 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
 ## Ground rules
 - Resolve `env_id` first with `arcane_environments` when more than one environment exists.
 - A sync deploys whatever is on the configured branch. Confirm with the user before triggering one.
+- Backup and bidirectional syncs push the project's files to git. Never add a `.env` file as a `--backup-path` (the server blocks it), and check the repository is private before creating one.
 - `needs_confirmation: true` means stop and ask. Never auto-retry with `confirm=true`.
 
 ## Steps
