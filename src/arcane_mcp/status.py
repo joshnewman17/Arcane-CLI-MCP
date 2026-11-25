@@ -15,12 +15,14 @@ from typing import Any
 from . import policy
 from .cli import CliRunner
 from .screens._common import NameFilter, _items, _pick  # noqa: F401 - shared with the screens, re-exported here
+from .screens.updates import is_moving_tag
 
 Item = dict[str, Any]
 
 CONTAINER_FIELDS = ("name", "image", "image_untagged", "state", "status", "health", "hasUpdate")
 PROJECT_FIELDS = ("name", "status", "running", "hasUpdate", "imagesWithUpdates", "updateErrors")
 MAX_ATTENTION_LINES = 15
+MAX_MATCH_LINES = 30  # with a filter, each matching container gets a line (state, health, image)
 
 
 def container_issues(c: Item) -> list[str]:
@@ -162,13 +164,17 @@ def render_text(board: Item) -> str:
     names = NameFilter(**board["filter"]) if board.get("filter") else None
     if names:
         lines.append(f"Filtered: only items whose {names.describe()}.")
+    no_match = []
     for env in envs:
-        lines.append("")
         title = f"{env.get('name')} [{env.get('id')}]"
         if "counts" not in env:
-            lines.append(f"{title}: not checked, {env.get('error')}")
+            lines += ["", f"{title}: not checked, {env.get('error')}"]
             continue
         n = env["counts"]
+        if names and not n["projects"] and not n["containers"] and not env.get("error"):
+            no_match.append(title)  # said once at the end, so the matches stay on top
+            continue
+        lines.append("")
         down = f"{n['projects_down']} project{'s' if n['projects_down'] != 1 else ''} down, " \
             if n.get("projects_down") else ""
         lines.append(f"{title}: {n['running']}/{n['containers']} containers running, {n['stopped']} stopped, "
@@ -193,14 +199,41 @@ def render_text(board: Item) -> str:
             lines += [f"  - {a}" for a in attention[:MAX_ATTENTION_LINES]]
             if len(attention) > MAX_ATTENTION_LINES:
                 lines.append(f"  - ... and {len(attention) - MAX_ATTENTION_LINES} more")
-        elif names and not n["projects"] and not n["containers"]:
-            lines.append("  Nothing here matches the filter.")
         else:
             lines.append("  Everything " + ("that matches " if names else "")
                          + "is running, healthy and up to date.")
+
+        if names:
+            # A question about one app ("what version of Frigate?") needs each match's image, not just counts.
+            matches = _match_lines(env)
+            if matches:
+                lines.append("  Matching containers:")
+                lines += [f"  - {m}" for m in matches[:MAX_MATCH_LINES]]
+                if len(matches) > MAX_MATCH_LINES:
+                    lines.append(f"  - ... and {len(matches) - MAX_MATCH_LINES} more")
 
         projects = sorted((p for p in env.get("projects") or [] if not p.get("external")), key=_name_key)
         if projects:
             lines.append("  Projects: " + ", ".join(
                 f"{p.get('name')} {p.get('status', '?')} {p.get('running', '')}".rstrip() for p in projects))
+    if no_match:
+        lines += ["", "No match in " + ", ".join(no_match) + "."]
+        if len(no_match) == len(envs):
+            lines.append("Nothing matches the filter. Try a shorter name, or project= instead of container= "
+                         "(or the other way round).")
     return "\n".join(lines)
+
+
+def _match_lines(env: Item) -> list[str]:
+    rows = [(c, p.get("name")) for p in env.get("projects") or [] for c in p.get("containers") or []]
+    rows += [(c, None) for c in env.get("containers") or []]
+    out = []
+    for c, project_name in rows:
+        where = f" ({project_name})" if project_name else ""
+        state = c.get("status") or c.get("state") or "?"
+        image = c.get("image")
+        if image:
+            note = ", a moving tag, so the tag is not a version number" if is_moving_tag(image) else ""
+            state += f", image {image}{note}"
+        out.append(f"{c.get('name')}{where}: {state}")
+    return out

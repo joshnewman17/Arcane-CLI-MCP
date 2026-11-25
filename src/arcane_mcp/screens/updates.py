@@ -15,7 +15,7 @@ from . import _common as common
 from ._common import Item, _items
 
 MAX_UPDATE_ROWS = 100
-MOVING_TAGS = frozenset({"latest", "nightly", "dev", "edge"})
+MOVING_TAGS = frozenset({"latest", "stable", "nightly", "dev", "edge"})
 _MOVING_PREFIX = re.compile(r"^(main|develop)(-|$)")
 _DATABASE = re.compile(r"postgres|mysql|mariadb|mongo|redis")
 _INFRA = re.compile(r"traefik|caddy|nginx-proxy|cloudflared|pihole|adguard|authelia|authentik")
@@ -30,12 +30,18 @@ def split_image(ref: str) -> tuple[str, str | None]:
     return name.rsplit("/", 1)[-1].lower(), (tag or None)
 
 
+def is_moving_tag(image: str) -> bool:
+    """True when the image's tag follows a branch (latest, stable, nightly, main-...) or there is no tag."""
+    tag = split_image(image)[1]
+    return tag is None or tag.lower() in MOVING_TAGS or bool(_MOVING_PREFIX.match(tag.lower()))
+
+
 def risk_tags(image: str | None) -> list[str]:
     if not image:
         return []
-    base, tag = split_image(image)
+    base, _tag = split_image(image)
     tags = []
-    if tag is None or tag.lower() in MOVING_TAGS or _MOVING_PREFIX.match(tag.lower()):
+    if is_moving_tag(image):
         tags.append("moving tag")
     if _DATABASE.search(base):
         tags.append("database")
