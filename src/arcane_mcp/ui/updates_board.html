@@ -82,13 +82,17 @@ const APP = "arcane-updates-board";
     if (!board) return;
     const items = board.items || [];
     const counts = board.counts || {};
+    const banner = filterBanner(board);
+    if (banner) main.append(banner);
     const tiles = el("div", "tiles");
     tiles.append(tile(counts.updates || 0, "updates"), tile(counts.risky || 0, "risky"),
       tile(counts.errors || 0, "check errors"), tile(counts.untagged || 0, "untagged"));
     main.append(tiles);
     if (board.error) main.append(el("div", "error", board.error));
     if (board.truncated) main.append(el("div", "note", "Some items were cut to fit the server's limit."));
-    if (!items.length && !board.error) main.append(el("div", "empty", "Everything is up to date."));
+    if (!items.length && !board.error) {
+      main.append(el("div", "empty", board.filter ? "Everything that matches is up to date." : "Everything is up to date."));
+    }
     if (items.length) {
       table.setRows(items.filter(visible));
       main.append(table.node);
@@ -132,7 +136,7 @@ const APP = "arcane-updates-board";
   bridge.start({
     tool: TOOL,
     onResult: render,
-    refreshArgs: () => (board && board.env_id ? { env_id: String(board.env_id) } : {}),
+    refreshArgs: () => scopeArgs(board),
   });
 })();
 </script>

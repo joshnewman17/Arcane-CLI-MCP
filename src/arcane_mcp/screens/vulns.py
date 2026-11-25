@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .. import policy
 from ..cli import CliRunner
 from . import _common as common
 from ._common import MAX_ROWS, Item, _items
@@ -67,10 +68,17 @@ def _find(images: list[Item], ref: str) -> Item | None:
     return None
 
 
-def collect(runner: CliRunner, env_id: str | None = None, image: str | None = None) -> Item:
+def collect(runner: CliRunner, env_id: str | None = None, image: str | None = None,
+            project: str | None = None, container: str | None = None) -> Item:
     payload, env = common.envelope(runner, env_id)
     if env is None:
         return payload
+    try:
+        names = common.NameFilter(project, container)
+    except policy.PolicyError as exc:
+        return common.failure(payload, str(exc))
+    if names:
+        payload["filter"] = names.as_dict()
     if image:
         bad = check_image(image)
         if bad:
@@ -87,12 +95,32 @@ def collect(runner: CliRunner, env_id: str | None = None, image: str | None = No
     running_names = {str(c.get("name")) for c in running if c.get("name")}
     running_images = {str(c.get("image")) for c in running if c.get("image")}
     images = _items(images_r)
+    if names:
+        # Only the images that the matching containers (running or not) use.
+        mine = [c for c in containers if names.container_ok(c.get("name"), c.get("project"))]
+        mine_names = {str(c.get("name")).lstrip("/") for c in mine if c.get("name")}
+        mine_images = {str(c.get("image")) for c in mine if c.get("image")}
+        images = [i for i in images if set(_names(i.get("usedBy"))) & mine_names
+                  or {t for t in i.get("tags") or [] if isinstance(t, str)} & mine_images]
 
     rows = [_row(i, running_names, running_images) for i in images]
+    # Which projects use each image (by its containers), so the board can group and filter by project.
+    project_of = {str(c.get("name")).lstrip("/"): str(c["project"]) for c in containers if c.get("name") and c.get("project")}
+    image_projects: dict[str, set[str]] = {}
+    for c in containers:
+        if c.get("image") and c.get("project"):
+            image_projects.setdefault(str(c["image"]), set()).add(str(c["project"]))
+    for r in rows:
+        found = {project_of[n] for n in r["usedBy"] if n in project_of}
+        for t in r["tags"]:
+            found |= image_projects.get(t, set())
+        if found:
+            r["projects"] = sorted(found, key=str.lower)
     scanned = [(i, r) for i, r in zip(images, rows) if "vulns" in i]
     affected = [r for _, r in scanned if r["critical"] or r["high"]]
     affected.sort(key=lambda r: (not r["running"], -r["critical"], -r["high"], r["image"].lower()))
-    summary = _summary(summary_r) if summary_r.get("ok") else {}
+    # Arcane's scan summary covers the whole environment, so a filtered board leaves it out.
+    summary = _summary(summary_r) if summary_r.get("ok") and not names else {}
     payload.update(
         summary=summary,
         totals={"critical": sum(r["critical"] for r in rows), "high": sum(r["high"] for r in rows)},
@@ -156,6 +184,8 @@ def render_text(p: Item) -> str:
     lines = [f"Vulnerabilities in {p.get('env_name')}: running images have {rt.get('critical', '?')} critical, "
              f"{rt.get('high', '?')} high ({c['running_affected']} images); all images: {crit} critical, {high} high, "
              f"{c['affected']} of {c['images']} affected, {c['not_scanned']} not scanned"]
+    if common.filter_line(p):
+        lines.append(common.filter_line(p))
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for w in p.get("warnings") or []:

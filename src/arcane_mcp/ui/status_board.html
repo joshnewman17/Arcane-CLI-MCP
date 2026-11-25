@@ -30,6 +30,11 @@
   body.attention-only .fine { display: none; }
   body:not(.attention-only) .hidden-note { display: none; }
   .env .note { padding: 6px 0 0; }
+  .nomatch { display: none !important; }
+  /* Typing in the filter shows every match, healthy ones too. */
+  body.attention-only.searching .proj.fine { display: block; }
+  body.attention-only.searching .ctr.fine { display: grid; }
+  body.searching .hidden-note { display: none; }
 </style>
 </head>
 <body>
@@ -40,6 +45,7 @@
   <button id="refresh" type="button" hidden>Refresh</button>
   <button id="expand" type="button" hidden>Expand</button>
 </header>
+<div class="controls" id="controls"></div>
 <main id="board"><div class="empty waiting">Waiting for data…</div></main>
 <script>/*@shared-js*/</script>
 <script>
@@ -62,6 +68,7 @@ const APP = "arcane-status-board";
 
   function containerRow(c) {
     const row = el("div", "ctr" + ((c.issues || []).length ? "" : " fine"));
+    row.dataset.names = [c.name, c.image].filter(Boolean).join(" ").toLowerCase();
     row.append(el("span", dotClass(c)));
     const line = el("div", "row");
     line.append(el("span", "name", c.name || "?"));
@@ -80,6 +87,7 @@ const APP = "arcane-status-board";
     const containers = p.containers || [];
     const flagged = flaggedProject(p);
     const block = el("div", "proj" + (flagged ? "" : " fine"));
+    block.dataset.names = String(p.name || "").toLowerCase();
     const head = el("div", "row");
     head.append(el("span", "name", p.name || "?"));
     if (p.external) head.append(el("span", "sub", "not managed by Arcane"));
@@ -166,6 +174,8 @@ const APP = "arcane-status-board";
     }
     const envs = board.environments || [];
     setStamp(board.generated_at, "");
+    const banner = filterBanner({ env_id: bridge.args().env_id, filter: board.filter });
+    if (banner) main.append(banner);
     if (!envs.length) main.append(el("div", "empty", "No environments."));
     for (const env of envs) main.append(envSection(env, envs.length === 1));
     // First time only: lead with what needs a look when anything does (the toggle is the user's after that).
@@ -174,8 +184,29 @@ const APP = "arcane-status-board";
         : e.counts.unhealthy + e.counts.stopped + e.counts.updates) > 0);
       setOnly(anything, true);
     }
+    applyNeedle();
     bridge.reportSize();
   }
+
+  // The text box narrows what is drawn: a project stays when its name or any container matches.
+  let needle = "";
+  function applyNeedle() {
+    document.body.classList.toggle("searching", !!needle);
+    for (const block of document.querySelectorAll("#board .proj")) {
+      const rows = block.querySelectorAll(".ctr");
+      const own = !!block.dataset.names && block.dataset.names.includes(needle);
+      let any = false;
+      for (const r of rows) {
+        const hit = !needle || own || r.dataset.names.includes(needle);
+        r.classList.toggle("nomatch", !hit);
+        any = any || hit;
+      }
+      block.classList.toggle("nomatch", !!needle && !own && !any);
+    }
+    bridge.reportSize();
+  }
+  document.getElementById("controls").append(
+    filterBox((v) => { needle = v; applyNeedle(); }, "Filter by project, container or image…"));
 
   let touched = false;
   const only = document.getElementById("only");
@@ -187,7 +218,13 @@ const APP = "arcane-status-board";
   }
   only.addEventListener("change", (e) => setOnly(e.target.checked));
 
-  bridge.start({ tool: TOOL, onResult: render });
+  let lastBoard = null;
+  bridge.start({
+    tool: TOOL,
+    onResult: (b, t) => { lastBoard = b; render(b, t); },
+    // Refresh keeps the environment and any project/container filter the board was asked with.
+    refreshArgs: () => scopeArgs({ env_id: bridge.args().env_id, filter: lastBoard && lastBoard.filter }),
+  });
 })();
 </script>
 </body>

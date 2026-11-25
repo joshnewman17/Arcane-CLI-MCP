@@ -176,6 +176,24 @@ def test_updates_counts_a_stopped_project_once(runner, cli):  # noqa: F811
     assert "- app (project): its images -> newer image" in updates.render_text(p)
 
 
+def test_updates_filter_by_project_and_container(runner, update_cli):
+    p = updates.collect(runner, project="PAPER")
+    assert [i["name"] for i in p["items"]] == ["paperless"] and p["filter"] == {"project": "paper"}
+    assert p["counts"]["updates"] == 1
+    assert "Filtered: only items whose project name contains 'paper'." in updates.render_text(p)
+    # A container filter keeps loose containers by name, and a project only through a matching container.
+    p = updates.collect(runner, container="traef")
+    assert [i["name"] for i in p["items"]] == ["traefik"] and p["counts"]["updates"] == 1
+    p = updates.collect(runner, container="nothing-like-this")
+    assert p["items"] == [] and "Everything that matches is up to date." in updates.render_text(p)
+
+
+def test_updates_filter_is_validated(runner, update_cli):
+    p = updates.collect(runner, project="x" * 101)
+    assert p["ok"] is False and "too long" in p["error"]
+    assert updates.collect(runner, container="a\nb")["ok"] is False
+
+
 def test_updates_traefik_is_core_infra(runner, update_cli):
     item = next(i for i in updates.collect(runner)["items"] if i["name"] == "traefik")
     assert updates.risk_tags("traefik:v3.1") == ["core infra"]
@@ -249,9 +267,11 @@ def test_updates_cli_failure(runner, cli):  # noqa: F811
 # -- MCP wiring (every screen) ---------------------------------------------------------------------------
 
 SCREENS = {
-    "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board", {"env_id"}, {}),
+    "arcane_updates_board": ("ui://arcane-cli-mcp/updates-board.html", "updates_board",
+                             {"env_id", "project", "container"}, {}),
     "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}, {}),
-    "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board", {"env_id", "image"}, {}),
+    "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board",
+                          {"env_id", "image", "project", "container"}, {}),
     "arcane_project_view": ("ui://arcane-cli-mcp/project-view.html", "project_view",
                             {"project", "env_id", "container", "tail"}, {"project": "shop"}),
 }
@@ -279,6 +299,12 @@ async def test_screen_unknown_env_is_flagged(tool, settings, cli):  # noqa: F811
     cli()
     r = await call_tool(settings, tool, {**SCREENS[tool][3], "env_id": "nope"})
     assert r.is_error and "unknown env_id" in r.content[0].text
+
+
+@pytest.mark.anyio
+async def test_screen_tools_pass_filters_through(settings, update_cli):
+    r = await call_tool(settings, "arcane_updates_board", {"project": "paperless"})
+    assert not r.is_error and [i["name"] for i in r.structured_content["items"]] == ["paperless"]
 
 
 @pytest.mark.anyio
@@ -518,6 +544,24 @@ def test_vulns_text_without_image(runner, vuln_cli):
                                     "(2 images); all images: 4 critical, 31 high, 3 of 5 affected, 1 not scanned")
     assert "- nginx:1 1C/5H running-by web update available" in text
     assert "- redis:7 3C/0H unused" in text
+
+
+def test_vulns_filter_by_project(runner, cli):  # noqa: F811
+    # Only images used by the matching containers count; the env-wide scan summary is left out.
+    summary = json.loads((FIXTURES / "synthetic-vuln-summary.json").read_text())
+    containers = {"data": [ctr("web", "nginx:1", project="shop"), ctr("app", "app:1", project="blog"),
+                           ctr("cache", "redis:7", project="shop", state="exited")]}
+    cli(responses={("images", "vulnerabilities", "summary"): (0, summary, ""), ("images", "list"): (0, VULN_IMAGES, ""),
+                   ("containers", "list"): (0, containers, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    p = vulns.collect(runner, project="shop")
+    assert [r["image"] for r in p["images"]] == ["nginx:1", "redis:7"]  # redis via the stopped container
+    assert p["summary"] == {} and p["totals"] == {"critical": 4, "high": 5}
+    assert p["running_totals"] == {"critical": 1, "high": 5}
+    text = vulns.render_text(p)
+    assert "Filtered: only items whose project name contains 'shop'." in text
+    assert "all images: 4 critical, 5 high" in text
+    assert [r["image"] for r in vulns.collect(runner, container="app")["images"]] == ["app:1"]
 
 
 def test_vulns_top_list_is_capped(runner, cli):  # noqa: F811

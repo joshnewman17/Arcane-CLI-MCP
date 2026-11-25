@@ -25,6 +25,72 @@ def _pick(item: Item, fields: tuple[str, ...]) -> Item:
     return {k: item[k] for k in fields if item.get(k) not in (None, "", [], {})}
 
 
+# -- name filters (project / container) -------------------------------------------------------------
+
+MAX_FILTER_CHARS = 100
+
+
+class NameFilter:
+    """Case-insensitive "name contains" filter on project and container names.
+
+    The values only narrow what a board shows: they are never put into a command or an API path.
+    """
+
+    def __init__(self, project: str | None = None, container: str | None = None) -> None:
+        self.project = _needle(project, "project")
+        self.container = _needle(container, "container")
+
+    def __bool__(self) -> bool:
+        return bool(self.project or self.container)
+
+    def project_ok(self, name: Any) -> bool:
+        return not self.project or self.project in str(name or "").lower()
+
+    def container_ok(self, name: Any, project: Any = None) -> bool:
+        """A container passes when its name and its project both match what was asked."""
+        if self.container and self.container not in str(name or "").lstrip("/").lower():
+            return False
+        return self.project_ok(project) if self.project else True
+
+    def as_dict(self) -> Item:
+        return {k: v for k, v in (("project", self.project), ("container", self.container)) if v}
+
+    def describe(self) -> str:
+        parts = [f"{k} name contains '{v}'" for k, v in self.as_dict().items()]
+        return " and ".join(parts)
+
+
+def filter_lists(names: NameFilter, containers: list[Item], projects: list[Item]) -> tuple[list[Item], list[Item]]:
+    """The containers and projects a filter keeps. A container filter keeps a project only when one of
+    its containers matches (so a stopped project with no containers drops out)."""
+    if not names:
+        return containers, projects
+    kept = [c for c in containers if names.container_ok(c.get("name"), c.get("project"))]
+    with_match = {str(c.get("project")) for c in kept if c.get("project")}
+    projects = [p for p in projects if names.project_ok(p.get("name"))
+                and (not names.container or str(p.get("name")) in with_match)]
+    return kept, projects
+
+
+def filter_line(payload: Item) -> str | None:
+    """'Filtered: ...' for render_text, when the payload was filtered."""
+    f = payload.get("filter")
+    return f"Filtered: only items whose {NameFilter(**f).describe()}." if f else None
+
+
+def _needle(value: str | None, what: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise policy.PolicyError(f"{what} must be a string")
+    v = value.strip().lstrip("/").lower()
+    if len(v) > MAX_FILTER_CHARS:
+        raise policy.PolicyError(f"{what} filter is too long (max {MAX_FILTER_CHARS} characters)")
+    if any(ord(ch) < 32 for ch in v):
+        raise policy.PolicyError(f"{what} filter has control characters")
+    return v or None
+
+
 def run_ro(runner: CliRunner, args: list[str], env: str | None) -> Item:
     """Run a command that must be read-only. Anything else is a programming error, not a runtime one."""
     decision = policy.evaluate(args, confirm=False, readonly=True)

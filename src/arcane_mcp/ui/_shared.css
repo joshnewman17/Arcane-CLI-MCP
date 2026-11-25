@@ -90,7 +90,7 @@
   table.grid th[tabindex]:focus-visible, table.grid tr.item:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .sortbar { display: none; gap: 6px; align-items: center; margin: 0 0 6px; font-size: 13px; color: var(--muted); }
-  .sortbar select { font: inherit; color: var(--text); background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 6px; }
+  .sortbar select, select.project-pick { font: inherit; color: var(--text); background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 6px; }
   .summary-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 13px; padding: 8px 0; }
   .tile.alert b { color: var(--bad); }
   .tile.heads b { color: var(--warn); }

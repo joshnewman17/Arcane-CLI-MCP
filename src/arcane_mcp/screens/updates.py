@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from .. import policy
 from ..cli import CliRunner
 from ..config import Settings
 from . import _common as common
@@ -57,17 +58,24 @@ def _auto_update(result: Item) -> Item | None:
     return None
 
 
-def collect(runner: CliRunner, env_id: str | None = None) -> Item:
+def collect(runner: CliRunner, env_id: str | None = None, project: str | None = None,
+            container: str | None = None) -> Item:
     settings: Settings = runner.settings
     payload, env = common.envelope(runner, env_id)
     if env is None:
         return payload
+    try:
+        names = common.NameFilter(project, container)
+    except policy.PolicyError as exc:
+        return common.failure(payload, str(exc))
+    if names:
+        payload["filter"] = names.as_dict()
     containers_r = common.run_ro(runner, ["containers", "list", "--all"], env)
     projects_r = common.run_ro(runner, ["projects", "list", "--all"], env)
     jobs_r = common.run_ro(runner, ["jobs", "list"], env)
 
     errors = [common.error_of(r) for r in (containers_r, projects_r) if not r.get("ok")]
-    containers, projects = _items(containers_r), _items(projects_r)
+    containers, projects = common.filter_lists(names, _items(containers_r), _items(projects_r))
     managed = {str(p.get("name")): p for p in projects}
     flagged_projects = {n for n, p in managed.items() if p.get("hasUpdate") or p.get("updateErrors")}
 
@@ -149,6 +157,8 @@ def render_text(p: Item) -> str:
     n = p["counts"]
     lines = [f"Updates in {p.get('env_name')}: {n['updates']} to update ({n.get('containers', 0)} containers), "
              f"{n['risky']} risky, {n['errors']} check errors"]
+    if common.filter_line(p):
+        lines.append(common.filter_line(p))
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for i in p.get("items") or []:
@@ -161,7 +171,7 @@ def render_text(p: Item) -> str:
         lines.append(f"- {i['name']}{where}: {image} -> {latest}{risk}{err} | run: "
                      f"{common.handoff_text(i['handoff'])}")
     if not p.get("items"):
-        lines.append("Everything is up to date.")
+        lines.append("Everything that matches is up to date." if p.get("filter") else "Everything is up to date.")
     if p.get("truncated"):
         lines.append("Some items were cut to fit the output limit.")
     if p.get("untagged"):
