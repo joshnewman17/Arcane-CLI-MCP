@@ -89,7 +89,13 @@ def collect(runner: CliRunner, env_id: str | None = None) -> Item:
         items.append(_project_item(settings, name, managed[name], by_project.get(name, []), env))
 
     items.sort(key=lambda i: (_rank(i), i["name"].lower()))
-    counts = {"updates": sum(1 for c in containers if c.get("hasUpdate")),
+    # One per thing to update: a project counts once (even with no containers, e.g. a stopped one),
+    # and a container only when it isn't already covered by its project. Check errors aren't updates.
+    to_update = sum(1 for c in containers if c.get("hasUpdate") and str(c.get("project")) not in flagged_projects) \
+        + sum(1 for n in flagged_projects
+              if managed[n].get("hasUpdate") or any(c.get("hasUpdate") for c in by_project.get(n, [])))
+    counts = {"updates": to_update,
+              "containers": sum(1 for c in containers if c.get("hasUpdate")),
               "risky": sum(1 for i in items if i["risk"]),
               "errors": sum(1 for i in items if i.get("updateError")),
               "untagged": len(untagged)}
@@ -141,8 +147,8 @@ def render_text(p: Item) -> str:
     if "counts" not in p:
         return f"Update review unavailable: {p.get('error')}"
     n = p["counts"]
-    lines = [f"Updates in {p.get('env_name')}: {n['updates']} containers, {n['risky']} risky, "
-             f"{n['errors']} check errors"]
+    lines = [f"Updates in {p.get('env_name')}: {n['updates']} to update ({n.get('containers', 0)} containers), "
+             f"{n['risky']} risky, {n['errors']} check errors"]
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for i in p.get("items") or []:
@@ -151,7 +157,8 @@ def render_text(p: Item) -> str:
         latest = i.get("latestVersion") or "newer image"
         risk = f" [{', '.join(i['risk'])}]" if i["risk"] else ""
         err = f" (check failed: {i['updateError']})" if i.get("updateError") else ""
-        lines.append(f"- {i['name']}{where}: {i['image'] or '?'} -> {latest}{risk}{err} | run: "
+        image = i["image"] or ("its images" if i["kind"] == "project" else "?")
+        lines.append(f"- {i['name']}{where}: {image} -> {latest}{risk}{err} | run: "
                      f"{common.handoff_text(i['handoff'])}")
     if not p.get("items"):
         lines.append("Everything is up to date.")

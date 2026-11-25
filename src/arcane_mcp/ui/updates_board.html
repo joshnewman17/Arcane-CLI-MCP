@@ -19,7 +19,7 @@
   <button id="expand" type="button" hidden>Expand</button>
 </header>
 <div class="controls" id="controls"></div>
-<main id="board"><div class="empty">Waiting for data…</div></main>
+<main id="board"><div class="empty waiting">Waiting for data…</div></main>
 <script>/*@shared-js*/</script>
 <script>
 const TOOL = "arcane_updates_board";
@@ -47,7 +47,7 @@ const APP = "arcane-updates-board";
 
   function imageCell(r) {
     const box = el("div");
-    box.append(el("div", null, r.image || "?"));
+    box.append(el("div", r.image ? null : "sub", r.image || (r.kind === "project" ? "whole project" : "?")));
     if (r.latestVersion) box.append(el("div", "sub", "latest: " + r.latestVersion));
     return box;
   }
@@ -118,10 +118,7 @@ const APP = "arcane-updates-board";
       return;
     }
     board = payload;
-    document.getElementById("stamp").textContent = payload.generated_at
-      ? (payload.env_name || "") + " as of "
-        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-      : "";
+    setStamp(payload.generated_at, payload.env_name || "");
     draw();
   }
 

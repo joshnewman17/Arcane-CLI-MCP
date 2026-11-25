@@ -370,13 +370,15 @@ at load time by `load_view`, so there is no build step):
 
 | Tool | View | What you can do in it |
 | --- | --- | --- |
-| `arcane_status_board` | `ui://arcane-cli-mcp/status-board.html` | Board of environments, projects and containers; "needs a look only" toggle. |
+| `arcane_status_board` | `ui://arcane-cli-mcp/status-board.html` | Board of environments, projects and containers. Leads with what needs a look (stopped projects count too) and hides the healthy rest behind "Show all". |
 | `arcane_updates_board` | `ui://arcane-cli-mcp/updates-board.html` | Filter All / Risky / Errors, text filter, sortable table; a row expands to its command. Risk tags are labelled "heuristic". |
-| `arcane_vuln_board` | `ui://arcane-cli-mcp/vuln-board.html` | Severity filter, "running only", sortable images; click an image for its CVE table (with "fix available") and next-step commands. |
-| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. Arcane's own `arcane-*` volumes (backups, scan caches) are never offered for deletion, and the "delete all unused volumes" command warns that it would remove them. |
+| `arcane_vuln_board` | `ui://arcane-cli-mcp/vuln-board.html` | Headline is critical/high in running images (all images second). Severity filter, "running only", sortable images; click an image for its CVE table (with "fix available") and next-step commands. |
+| `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Headline is what's worth reviewing (Arcane's own volumes are counted apart as kept). Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. Arcane's own `arcane-*` volumes (backups, scan caches) are never offered for deletion, and the "delete all unused volumes" command warns that it would remove them. |
 | `arcane_project_view` | `ui://arcane-cli-mcp/project-view.html` | Expandable containers of one project, "Recent logs" per container with a client-side line filter. |
 
-Hosts that support MCP Apps render them; they follow the host's light or dark theme and fit a phone.
+Hosts that support MCP Apps render them; they follow the host's light or dark theme and fit a phone: on narrow
+screens tables become stacked cards with a sort menu, touch targets are at least 44px, fullscreen respects the
+safe areas, and each card shows how old its data is.
 Claude Code and other text-only clients get the same information as text, so every tool is useful without
 the view. The views are read-only by design:
 

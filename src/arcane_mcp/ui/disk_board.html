@@ -30,7 +30,7 @@
   <button id="expand" type="button" hidden>Expand</button>
 </header>
 <div class="controls" id="controls"></div>
-<main id="board"><div class="empty">Waiting for data…</div></main>
+<main id="board"><div class="empty waiting">Waiting for data…</div></main>
 <script>/*@shared-js*/</script>
 <script>
 const TOOL = "arcane_disk_board";
@@ -155,11 +155,19 @@ const APP = "arcane-disk-board";
     const im = board.images || {};
     const rec = board.reclaimable || {};
     const tiles = el("div", "tiles");
-    tiles.append(tile(s.total_size || "?", (s.total || 0) + " volumes"),
-      tile(s.unreferenced_size || "0 B", (s.unreferenced_count || 0) + " unreferenced"),
-      tile((im.unused_mb || 0) + " MB", (im.unused || 0) + " unused images"),
-      tile(rec.volumes_size || "0 B", "volumes a prune would remove"));
+    // Lead with what is actually worth reviewing; Arcane's own volumes (like its scan cache) are kept.
+    const review = tile(rec.review_size || "0 B", "worth reviewing");
+    review.classList.add("heads");
+    tiles.append(review,
+      tile(rec.review_volumes_size || s.unreferenced_size || "0 B", "unused volumes"),
+      tile((im.unused_mb || 0) + " MB", (im.unused || 0) + " unused images"));
+    if (rec.kept_bytes) tiles.append(tile(rec.kept_size, "Arcane's own, kept"));
+    tiles.append(tile(s.total_size || "?", (s.total || 0) + " volumes in all"));
     main.append(tiles);
+    if (rec.volumes_size && rec.volumes_size !== rec.review_volumes_size) {
+      main.append(el("div", "note", "A full volume prune would remove " + rec.volumes_size
+        + ", including Arcane's own volumes. The candidates below leave those out."));
+    }
     if (board.error) main.append(el("div", "error", board.error));
     if (board.truncated) main.append(el("div", "note", "Some items were cut to fit the server's limit."));
     if (board.usage) main.append(usagePanel(board.usage));
@@ -187,10 +195,7 @@ const APP = "arcane-disk-board";
       return;
     }
     board = payload;
-    document.getElementById("stamp").textContent = payload.generated_at
-      ? (payload.env_name || "") + " as of "
-        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-      : "";
+    setStamp(payload.generated_at, payload.env_name || "");
     if (!payload.volumes) {
       main.replaceChildren(el("div", "error", payload.error || "No data."));
       return;

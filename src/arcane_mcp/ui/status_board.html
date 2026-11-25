@@ -28,6 +28,8 @@
   .dot.bad { background: var(--bad); }
   .dot.idle { background: var(--muted); }
   body.attention-only .fine { display: none; }
+  body:not(.attention-only) .hidden-note { display: none; }
+  .env .note { padding: 6px 0 0; }
 </style>
 </head>
 <body>
@@ -38,7 +40,7 @@
   <button id="refresh" type="button" hidden>Refresh</button>
   <button id="expand" type="button" hidden>Expand</button>
 </header>
-<main id="board"><div class="empty">Waiting for data…</div></main>
+<main id="board"><div class="empty waiting">Waiting for data…</div></main>
 <script>/*@shared-js*/</script>
 <script>
 const TOOL = "arcane_status_board";
@@ -70,9 +72,13 @@ const APP = "arcane-status-board";
     return row;
   }
 
+  function flaggedProject(p) {
+    return (p.issues || []).length > 0 || (p.containers || []).some((c) => (c.issues || []).length);
+  }
+
   function projectBlock(p) {
     const containers = p.containers || [];
-    const flagged = (p.issues || []).length || containers.some((c) => (c.issues || []).length);
+    const flagged = flaggedProject(p);
     const block = el("div", "proj" + (flagged ? "" : " fine"));
     const head = el("div", "row");
     head.append(el("span", "name", p.name || "?"));
@@ -87,7 +93,10 @@ const APP = "arcane-status-board";
   function envSection(env, single) {
     const details = el("details", "env");
     const counts = env.counts;
-    details.open = single || !counts || counts.unhealthy > 0 || counts.stopped > 0;
+    const attention = counts ? (counts.attention !== undefined ? counts.attention
+      : counts.unhealthy + counts.stopped + counts.updates) : 0;
+    // Open where something needs a look (or it couldn't be checked); a healthy environment stays a summary.
+    details.open = !counts || !!env.error || attention > 0 || (single && !counts.containers);
     const summary = el("summary");
     const title = el("div", "env-title");
     title.append(el("span", "env-name", env.name || env.id));
@@ -95,14 +104,18 @@ const APP = "arcane-status-board";
     summary.append(title);
     if (counts) {
       const tiles = el("div", "tiles");
+      const down = counts.projects_down || 0;
+      const look = tile(attention, "need a look");
+      if (attention) look.classList.add(counts.unhealthy || counts.stopped || down ? "alert" : "heads");
       tiles.append(
+        look,
         tile(counts.running + "/" + counts.containers, "running"),
         tile(counts.unhealthy, "unhealthy"),
-        tile(counts.stopped, "stopped"),
+        tile(counts.stopped + down, down ? "stopped (" + down + " project" + (down === 1 ? ")" : "s)") : "stopped"),
         tile(counts.updates, "updates"),
-        tile(counts.projects, "projects"),
       );
       summary.append(tiles);
+      if (!attention && !env.error) summary.append(el("div", "note", "Everything is running, healthy and up to date."));
     }
     details.append(summary);
 
@@ -122,6 +135,20 @@ const APP = "arcane-status-board";
     if (counts && !env.error && !(env.projects || []).length && !loose.length) {
       body.append(el("div", "note", "No projects or containers."));
     }
+    // With "Needs a look only" on, say what is hidden and offer to show it.
+    const fineProjects = (env.projects || []).filter((p) => !flaggedProject(p)).length;
+    const fineLoose = loose.filter((c) => !(c.issues || []).length).length;
+    if (fineProjects || fineLoose) {
+      const line = el("div", "summary-line hidden-note");
+      const parts = [];
+      if (fineProjects) parts.push(fineProjects + " healthy project" + (fineProjects === 1 ? "" : "s"));
+      if (fineLoose) parts.push(fineLoose + " other container" + (fineLoose === 1 ? "" : "s") + " running fine");
+      const show = el("button", null, "Show all");
+      show.type = "button";
+      show.addEventListener("click", () => setOnly(false));
+      line.append(el("span", null, parts.join(" and ") + " hidden."), show);
+      body.append(line);
+    }
     details.append(body);
     return details;
   }
@@ -138,18 +165,27 @@ const APP = "arcane-status-board";
       return;
     }
     const envs = board.environments || [];
-    document.getElementById("stamp").textContent = board.generated_at
-      ? "as of " + new Date(board.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-      : "";
+    setStamp(board.generated_at, "");
     if (!envs.length) main.append(el("div", "empty", "No environments."));
     for (const env of envs) main.append(envSection(env, envs.length === 1));
+    // First time only: lead with what needs a look when anything does (the toggle is the user's after that).
+    if (!touched) {
+      const anything = envs.some((e) => e.counts && (e.counts.attention !== undefined ? e.counts.attention
+        : e.counts.unhealthy + e.counts.stopped + e.counts.updates) > 0);
+      setOnly(anything, true);
+    }
     bridge.reportSize();
   }
 
-  document.getElementById("only").addEventListener("change", (e) => {
-    document.body.classList.toggle("attention-only", e.target.checked);
+  let touched = false;
+  const only = document.getElementById("only");
+  function setOnly(on, auto) {
+    only.checked = on;
+    if (!auto) touched = true;
+    document.body.classList.toggle("attention-only", on);
     bridge.reportSize();
-  });
+  }
+  only.addEventListener("change", (e) => setOnly(e.target.checked));
 
   bridge.start({ tool: TOOL, onResult: render });
 })();

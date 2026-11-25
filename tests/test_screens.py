@@ -158,8 +158,22 @@ def test_updates_items_risk_and_order(runner, update_cli):
     assert {i["name"] for i in p["items"]} == set(by_name)
     # Containers that are just in a flagged project aren't listed twice.
     assert "db" not in by_name and "paperless-web" not in by_name
-    assert p["counts"] == {"updates": 5, "risky": 3, "errors": 1, "untagged": 1}
+    # 4 things to update: arcane-cli-mcp and paperless (projects), mealie and traefik; flaky only failed.
+    assert p["counts"] == {"updates": 4, "containers": 5, "risky": 3, "errors": 1, "untagged": 1}
     assert p["untagged"] == [{"name": "tunnel", "image": "b" * 12}]
+
+
+def test_updates_counts_a_stopped_project_once(runner, cli):  # noqa: F811
+    # A stopped project has no containers; its update is still one thing to update, and the text
+    # doesn't show "?" for its image.
+    stopped = {**proj("app", update=True, running=0), "status": "stopped"}
+    cli(responses={("containers", "list"): (0, {"data": [ctr("solo", "example/solo:1.0", update=True)]}, ""),
+                   ("projects", "list"): (0, {"data": [stopped]}, ""), ("jobs", "list"): (0, {"data": {}}, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    p = updates.collect(runner)
+    assert [i["name"] for i in p["items"]] == ["app", "solo"]
+    assert p["counts"]["updates"] == 2 and p["counts"]["containers"] == 1
+    assert "- app (project): its images -> newer image" in updates.render_text(p)
 
 
 def test_updates_traefik_is_core_infra(runner, update_cli):
@@ -202,7 +216,7 @@ def test_updates_auto_update_from_jobs(runner, update_cli):
 
 def test_updates_text(runner, update_cli):
     text = updates.render_text(updates.collect(runner))
-    assert text.splitlines()[0] == "Updates in homelab: 5 containers, 3 risky, 1 check errors"
+    assert text.splitlines()[0] == "Updates in homelab: 4 to update (5 containers), 3 risky, 1 check errors"
     assert ('- mealie: ghcr.io/mealie-recipes/mealie:v1.0.0 -> v2.0.0 | run: '
             'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}') in text
     assert "- paperless (project): postgres:latest, ghcr.io/paperless-ngx/paperless-ngx:2.1 -> 2.2 " \
@@ -271,7 +285,7 @@ async def test_screen_unknown_env_is_flagged(tool, settings, cli):  # noqa: F811
 async def test_updates_tool_returns_text_and_structured_content(settings, update_cli):
     r = await call_tool(settings, "arcane_updates_board")
     assert not r.is_error and r.content[0].text.startswith("Updates in homelab")
-    assert r.structured_content["counts"]["updates"] == 5
+    assert r.structured_content["counts"]["updates"] == 4
 
 
 # -- disk review ---------------------------------------------------------------------------------------------
@@ -332,6 +346,24 @@ def test_disk_images_and_stopped_containers(runner, disk_cli):
                                                   ["networks", "prune"], ["volumes", "prune"]]
     assert all(h["approval"] == "asks first" for h in p["handoffs"])
     assert p["reclaimable"]["volumes_size"] == "1.3 GB" and p["reclaimable"]["images_mb"] == 160
+
+
+def test_disk_headline_leaves_out_arcanes_own_volumes(runner, cli):  # noqa: F811
+    # A prune would remove Arcane's unreferenced scan cache too, but the headline only counts what the
+    # board offers for review.
+    sizes = [{"name": "arcane-trivy-cache", "size": 3_800_000_000, "refCount": 0},
+             {"name": "hermes_shared_volume", "size": 1_300_000_000, "refCount": 0}]
+    cli(responses={("volumes", "sizes"): (0, sizes, ""), ("images", "list"): (0, DISK_IMAGES, ""),
+                   ("containers", "list"): (0, {"data": []}, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    p = disk.collect(runner)
+    r = p["reclaimable"]
+    assert r["volumes_size"] == "5.1 GB"  # what a full prune removes, still reported
+    assert r["kept_size"] == "3.8 GB" and r["review_volumes_size"] == "1.3 GB"
+    assert r["review_size"] == "1.5 GB"  # 1.3 GB of volumes + 160 MB of unused images
+    text = disk.render_text(p)
+    assert "Worth reviewing: about 1.5 GB (1.3 GB of unused volumes; 3.8 GB more is Arcane's own and kept" in text
+    assert "A full volume prune would remove 5.1 GB." in text
 
 
 def test_disk_keep_hint_for_data_like_names(runner, cli):  # noqa: F811
@@ -476,12 +508,14 @@ def test_vulns_ranks_running_first_then_critical(runner, vuln_cli):
     assert p["summary"] == {"critical": 4, "high": 31, "medium": 120, "low": 9, "total": 164, "scanned": 5,
                             "notScanned": 2}
     assert p["totals"] == {"critical": 4, "high": 14}
+    assert p["running_totals"] == {"critical": 1, "high": 14}  # redis:7 (3 critical) isn't running
 
 
 def test_vulns_text_without_image(runner, vuln_cli):
     text = vulns.render_text(vulns.collect(runner))
-    assert text.splitlines()[0] == ("Vulnerabilities in homelab: 4 critical, 31 high; 3 of 5 images affected "
-                                    "(2 running), 1 not scanned")
+    # Running images lead; the all-images numbers (including unused ones) come second.
+    assert text.splitlines()[0] == ("Vulnerabilities in homelab: running images have 1 critical, 14 high "
+                                    "(2 images); all images: 4 critical, 31 high, 3 of 5 affected, 1 not scanned")
     assert "- nginx:1 1C/5H running-by web update available" in text
     assert "- redis:7 3C/0H unused" in text
 

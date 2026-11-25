@@ -8,6 +8,39 @@
 // own tool and the server's approval rules still decide what happens. It never runs anything itself.
 const PROTOCOL_VERSION = "2026-01-26";
 
+let hostLocale;
+let hostTimeZone;
+
+// "as of 9:08 PM, 14 min ago" in the host's locale and time zone; stale after 10 minutes.
+function stampText(iso, prefix) {
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return "";
+  let clock;
+  try {
+    clock = when.toLocaleTimeString(hostLocale || [], { hour: "numeric", minute: "2-digit", timeZone: hostTimeZone });
+  } catch (_) {
+    clock = when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  const mins = Math.floor((Date.now() - when.getTime()) / 60000);
+  const age = mins < 1 ? "just now" : mins < 60 ? mins + " min ago" : Math.floor(mins / 60) + " h ago";
+  return (prefix ? prefix + " " : "") + "as of " + clock + ", " + age;
+}
+
+// Sets the header stamp and keeps its age current (tinted once the data is over 10 minutes old).
+let stampTimer = null;
+function setStamp(iso, prefix) {
+  const stamp = document.getElementById("stamp");
+  if (!stamp) return;
+  const paint = () => {
+    stamp.textContent = iso ? stampText(iso, prefix) : "";
+    const old = iso && Date.now() - new Date(iso).getTime() > 10 * 60000;
+    stamp.style.color = old ? "var(--warn)" : "";
+  };
+  paint();
+  if (stampTimer) clearInterval(stampTimer);
+  stampTimer = iso ? setInterval(paint, 60000) : null;
+}
+
 const bridge = (() => {
   const pending = new Map();
   let nextId = 1;
@@ -40,6 +73,10 @@ const bridge = (() => {
     switch (msg.method) {
       case "ui/notifications/tool-input":
         lastArgs = (msg.params && msg.params.arguments) || {};
+        showWaiting("Checking" + (lastArgs.env_id ? " " + String(lastArgs.env_id).slice(0, 60) : "") + "…");
+        break;
+      case "ui/notifications/tool-cancelled":
+        showWaiting("This check was cancelled. Ask again in the chat to see the board.");
         break;
       case "ui/notifications/tool-result":
         showResult(msg.params);
@@ -56,6 +93,12 @@ const bridge = (() => {
         }
     }
   });
+
+  // Replaces the "Waiting for data…" placeholder only while it is still showing.
+  function showWaiting(text) {
+    const placeholder = document.querySelector("main .empty.waiting");
+    if (placeholder) placeholder.textContent = text;
+  }
 
   // The structured payload when there is one, otherwise the text the model got.
   function showResult(result) {
@@ -78,6 +121,19 @@ const bridge = (() => {
         if (key.startsWith("--") && typeof value === "string") document.documentElement.style.setProperty(key, value);
       }
     }
+    // Phone fit: touch-sized targets when the host says it's a phone or a touch screen, and the
+    // safe-area insets (notch, home bar) as padding in fullscreen.
+    const root = document.documentElement;
+    if (ctx.platform === "mobile" || (ctx.deviceCapabilities && ctx.deviceCapabilities.touch)) root.dataset.touch = "1";
+    const inset = ctx.safeAreaInsets;
+    if (inset) {
+      for (const side of ["top", "right", "bottom", "left"]) {
+        const v = Number(inset[side]);
+        root.style.setProperty("--safe-" + side, (Number.isFinite(v) && v > 0 ? Math.min(v, 80) : 0) + "px");
+      }
+    }
+    if (typeof ctx.locale === "string") hostLocale = ctx.locale;
+    if (typeof ctx.timeZone === "string") hostTimeZone = ctx.timeZone;
     const expand = document.getElementById("expand");
     if (expand && Array.isArray(ctx.availableDisplayModes)) {
       expand.hidden = !ctx.availableDisplayModes.includes("fullscreen") || ctx.displayMode === "fullscreen";
@@ -228,6 +284,31 @@ function chipFilter(options, initial, onChange) {
 function sortableTable(columns, rows, opts) {
   opts = opts || {};
   const wrap = el("div", "tablewrap");
+  // On narrow screens the header row is hidden (rows become cards), so sorting moves to this bar.
+  const sortbar = el("div", "sortbar");
+  const sortSelect = el("select");
+  sortSelect.setAttribute("aria-label", "Sort by");
+  const flip = el("button", "pill", "↕");
+  flip.type = "button";
+  flip.setAttribute("aria-label", "Reverse the order");
+  const sortable = columns.filter((c) => c.sortable !== false && c.label);
+  if (sortable.length) {
+    sortSelect.append(el("option", null, "Sort: as listed"));
+    sortSelect.firstChild.value = "";
+    for (const c of sortable) {
+      const o = el("option", null, "Sort: " + c.label);
+      o.value = c.key;
+      sortSelect.append(o);
+    }
+    sortSelect.addEventListener("change", () => { sortKey = sortSelect.value || null; sortDir = 1; draw(); });
+    flip.addEventListener("click", () => {
+      if (!sortKey) sortKey = sortable[0].key;
+      sortDir = -sortDir;
+      draw();
+    });
+    sortbar.append(sortSelect, flip);
+    wrap.append(sortbar);
+  }
   const table = el("table", "grid");
   const thead = el("thead");
   const tbody = el("tbody");
@@ -251,19 +332,26 @@ function sortableTable(columns, rows, opts) {
     thead.replaceChildren();
     const tr = el("tr");
     for (const col of columns) {
-      const sortable = col.sortable !== false;
-      const arrow = col.key === sortKey ? (sortDir > 0 ? " ▲" : " ▼") : "";
-      const th = el("th", sortable ? "" : "nosort", col.label + arrow);
-      if (sortable) {
-        th.addEventListener("click", () => {
+      const canSort = col.sortable !== false;
+      const active = col.key === sortKey;
+      const arrow = active ? (sortDir > 0 ? " ▲" : " ▼") : "";
+      const th = el("th", canSort ? "" : "nosort", col.label + arrow);
+      th.scope = "col";
+      if (canSort) {
+        th.tabIndex = 0;
+        th.setAttribute("aria-sort", active ? (sortDir > 0 ? "ascending" : "descending") : "none");
+        const sortHere = () => {
           if (sortKey === col.key) sortDir = -sortDir; else { sortKey = col.key; sortDir = 1; }
           draw();
-        });
+        };
+        th.addEventListener("click", sortHere);
+        th.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sortHere(); } });
       }
       tr.append(th);
     }
     thead.append(tr);
 
+    if (sortable.length) sortSelect.value = sortKey || "";
     tbody.replaceChildren();
     const list = sortKey ? data.slice().sort(compare) : data;
     for (const row of list) {
@@ -271,6 +359,7 @@ function sortableTable(columns, rows, opts) {
       const rowEl = el("tr", "item");
       for (const col of columns) {
         const td = el("td");
+        td.dataset.label = col.label || "";
         const content = col.render ? col.render(row) : cell(col, row);
         if (content instanceof Node) td.append(content);
         else if (content !== undefined && content !== null) td.textContent = String(content);
@@ -279,12 +368,15 @@ function sortableTable(columns, rows, opts) {
       tbody.append(rowEl);
       if (opts.expand) {
         rowEl.tabIndex = 0;
+        rowEl.setAttribute("aria-expanded", open.has(key) ? "true" : "false");
         const toggle = () => {
           if (open.has(key)) open.delete(key); else open.add(key);
           draw();
         };
         rowEl.addEventListener("click", (e) => { if (!e.target.closest("button, a, input")) toggle(); });
-        rowEl.addEventListener("keydown", (e) => { if (e.key === "Enter") toggle(); });
+        rowEl.addEventListener("keydown", (e) => {
+          if ((e.key === "Enter" || e.key === " ") && e.target === rowEl) { e.preventDefault(); toggle(); }
+        });
         if (open.has(key)) {
           const detail = el("tr", "detail");
           const td = el("td");
