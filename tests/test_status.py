@@ -138,7 +138,35 @@ def test_filter_by_project_or_container(runner, scripted):
     assert "Filtered: only items whose container name contains 'tik'." in text
     assert "Everything that matches is running, healthy and up to date." in text
     text = render_text(StatusBoard(runner).collect("homelab", project="nope"))
-    assert "Nothing here matches the filter." in text
+    assert "No match in homelab [0]." in text and "Nothing matches the filter. Try a shorter name" in text
+
+
+def test_filtered_text_lists_each_match_with_its_image(runner, cli):  # noqa: F811
+    """"What version of Frigate am I running?" is answered by the scoped board's text: the image tag."""
+    containers = {"data": [
+        container("frigate", image="ghcr.io/blakeblackshear/frigate:0.18.2", health="healthy"),
+        container("frigate-mqtt", "frigate", image="eclipse-mosquitto:stable"),
+        container("immich_server", "immich", image="ghcr.io/immich-app/immich-server:v2.3.1"),
+    ]}
+    cli(responses={("projects", "list"): (0, {"data": [project("frigate"), project("immich")]}, ""),
+                   ("containers", "list"): (0, containers, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"},
+              {"id": "w1", "name": "Windows PC", "status": "online"}])
+    board = StatusBoard(runner).collect(container="frigate")
+    # (The fake CLI answers the same for every environment; the second one has nothing that matches here.)
+    board["environments"][1].update(projects=[], containers=[],
+                                    counts={k: 0 for k in board["environments"][1]["counts"]})
+    text = render_text(board)
+    assert "  Matching containers:" in text
+    assert "  - frigate: Up 2 days (healthy), image ghcr.io/blakeblackshear/frigate:0.18.2" in text
+    assert ("  - frigate-mqtt (frigate): Up 2 days, image eclipse-mosquitto:stable, a moving tag, "
+            "so the tag is not a version number") in text
+    assert "immich" not in text
+    # The other environment only gets one line at the end, so the answer stays on top.
+    assert text.rstrip().endswith("No match in Windows PC [w1].")
+    assert "Windows PC [w1]:" not in text
+    # Without a filter the text stays a summary (no per-container lines).
+    assert "Matching containers" not in render_text(StatusBoard(runner).collect())
 
 
 def test_filter_is_validated(runner, scripted):
@@ -237,3 +265,17 @@ def test_ui_enabled_setting(tmp_path):
             "ARCANE_MCP_STATE_DIR": str(tmp_path)}
     assert load_settings(base).ui_enabled is True
     assert load_settings({**base, "UI_ENABLED": "false"}).ui_enabled is False
+
+
+def test_descriptions_scope_questions_about_one_app():
+    """A question about one app ("what version of Frigate?") must get a filtered board, not the overview."""
+    from arcane_mcp import server
+    for desc in (server.STATUS_DESCRIPTION, server.UPDATES_DESCRIPTION, server.VULN_DESCRIPTION):
+        assert "ALWAYS pass" in desc
+    assert "never call this without a filter for a question\nabout one app" in server.STATUS_DESCRIPTION
+    assert '{"container": "frigate"}' in server.STATUS_DESCRIPTION
+    assert "ALWAYS pass that name as container=" in server.INSTRUCTIONS
+    assert "Never answer a question about one app with an unfiltered\n  board" in server.INSTRUCTIONS
+    # The project view needs an exact compose project; loose containers go to the filtered status board.
+    assert "use arcane_status_board with container= first" in server.INSTRUCTIONS.replace("\n  ", " ")
+    assert "arcane_status_board with `container` instead" in server.PROJECT_DESCRIPTION

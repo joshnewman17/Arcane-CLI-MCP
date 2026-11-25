@@ -98,13 +98,15 @@ const APP = "arcane-status-board";
     return block;
   }
 
-  function envSection(env, single) {
+  function envSection(env, single, filtered) {
     const details = el("details", "env");
     const counts = env.counts;
     const attention = counts ? (counts.attention !== undefined ? counts.attention
       : counts.unhealthy + counts.stopped + counts.updates) : 0;
     // Open where something needs a look (or it couldn't be checked); a healthy environment stays a summary.
-    details.open = !counts || !!env.error || attention > 0 || (single && !counts.containers);
+    // A filtered board (one app) opens where it matched, so the match and its image show without a tap.
+    details.open = !counts || !!env.error || attention > 0 || (single && !counts.containers)
+      || (filtered && counts.containers + counts.projects > 0);
     const summary = el("summary");
     const title = el("div", "env-title");
     title.append(el("span", "env-name", env.name || env.id));
@@ -123,7 +125,8 @@ const APP = "arcane-status-board";
         tile(counts.updates, "updates"),
       );
       summary.append(tiles);
-      if (!attention && !env.error) summary.append(el("div", "note", "Everything is running, healthy and up to date."));
+      if (!attention && !env.error) summary.append(el("div", "note", "Everything " + (filtered ? "that matches " : "")
+        + "is running, healthy and up to date."));
     }
     details.append(summary);
 
@@ -176,10 +179,21 @@ const APP = "arcane-status-board";
     setStamp(board.generated_at, "");
     const banner = filterBanner({ env_id: bridge.args().env_id, filter: board.filter });
     if (banner) main.append(banner);
+    const filtered = !!(board.filter && (board.filter.project || board.filter.container));
+    // With a filter, environments where nothing matched are one line at the end, so the matches lead.
+    const empty = (e) => filtered && e.counts && !e.error && !(e.counts.containers + e.counts.projects);
+    const shown = envs.filter((e) => !empty(e));
     if (!envs.length) main.append(el("div", "empty", "No environments."));
-    for (const env of envs) main.append(envSection(env, envs.length === 1));
+    for (const env of shown) main.append(envSection(env, shown.length === 1, filtered));
+    const missed = envs.filter(empty).map((e) => e.name || e.id);
+    if (missed.length) {
+      main.append(el("div", "note", (shown.length ? "No match in " + missed.join(", ")
+        : "Nothing matches the filter in " + missed.join(", ")) + "."));
+    }
     // First time only: lead with what needs a look when anything does (the toggle is the user's after that).
-    if (!touched) {
+    // A filtered board is about one app, so it always shows every match.
+    if (filtered && !touched) setOnly(false, true);
+    else if (!touched) {
       const anything = envs.some((e) => e.counts && (e.counts.attention !== undefined ? e.counts.attention
         : e.counts.unhealthy + e.counts.stopped + e.counts.updates) > 0);
       setOnly(anything, true);
