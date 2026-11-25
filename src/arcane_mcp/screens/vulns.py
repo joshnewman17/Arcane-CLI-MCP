@@ -96,6 +96,9 @@ def collect(runner: CliRunner, env_id: str | None = None, image: str | None = No
     payload.update(
         summary=summary,
         totals={"critical": sum(r["critical"] for r in rows), "high": sum(r["high"] for r in rows)},
+        # The headline: findings in images that something is running right now.
+        running_totals={"critical": sum(r["critical"] for r in rows if r["running"]),
+                        "high": sum(r["high"] for r in rows if r["running"])},
         images=affected[:MAX_ROWS],
         counts={"images": len(images), "affected": len(affected), "running_affected": sum(1 for r in affected if r["running"]),
                 "not_scanned": len(images) - len(scanned), "clean": len(scanned) - len(affected)},
@@ -149,8 +152,10 @@ def render_text(p: Item) -> str:
         return f"Vulnerability review unavailable: {p.get('error')}"
     s, c, t = p["summary"], p["counts"], p["totals"]
     crit, high = s.get("critical", t["critical"]), s.get("high", t["high"])
-    lines = [f"Vulnerabilities in {p.get('env_name')}: {crit} critical, {high} high; {c['affected']} of {c['images']} "
-             f"images affected ({c['running_affected']} running), {c['not_scanned']} not scanned"]
+    rt = p.get("running_totals") or {}
+    lines = [f"Vulnerabilities in {p.get('env_name')}: running images have {rt.get('critical', '?')} critical, "
+             f"{rt.get('high', '?')} high ({c['running_affected']} images); all images: {crit} critical, {high} high, "
+             f"{c['affected']} of {c['images']} affected, {c['not_scanned']} not scanned"]
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for w in p.get("warnings") or []:

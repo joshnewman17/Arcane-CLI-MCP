@@ -160,8 +160,7 @@ def collect(runner: CliRunner, env_id: str | None = None, volume: str | None = N
         volumes={"summary": summary, "named": named, "anonymous": anonymous, "note": sizes.get("note")},
         images={"total": len(images), "unused": len(unused), "unused_mb": unused_mb, "counts": image_counts},
         candidates=candidates, handoffs=handoffs,
-        reclaimable={"volumes_bytes": summary.get("unreferenced_bytes") or 0,
-                     "volumes_size": summary.get("unreferenced_size") or human_size(0), "images_mb": unused_mb},
+        reclaimable=_reclaimable(summary, named, anonymous, unused_mb),
     )
     if volume:
         payload["usage"] = _usage(runner, volume, env)
@@ -170,6 +169,24 @@ def collect(runner: CliRunner, env_id: str | None = None, volume: str | None = N
     if errors:
         payload.update(ok=False, error="; ".join(errors))
     return payload
+
+
+def _reclaimable(summary: Item, named: list[Item], anonymous: list[Item], unused_mb: int) -> Item:
+    """What a prune would remove, and the honest part of it: unreferenced volumes minus the ones the
+    board never offers (Arcane's own backups/scan cache, this server's own), plus unused images."""
+    unreferenced = summary.get("unreferenced_bytes")
+    if not isinstance(unreferenced, (int, float)):  # no summary: add up the rows we have
+        unreferenced = sum(v["bytes"] for v in named + anonymous if v.get("refCount") == 0)
+    unreferenced = int(unreferenced)
+    kept = sum(v["bytes"] for v in named if v.get("refCount") == 0 and (v.get("protected") or v.get("self")))
+    review = max(0, unreferenced - kept)
+    return {"volumes_bytes": unreferenced,
+            "volumes_size": summary.get("unreferenced_size") or human_size(unreferenced),
+            "images_mb": unused_mb,
+            # The headline numbers: what is worth reviewing, and what stays.
+            "review_volumes_bytes": review, "review_volumes_size": human_size(review),
+            "kept_bytes": kept, "kept_size": human_size(kept),
+            "review_size": human_size(review + unused_mb * 1_000_000)}
 
 
 def render_text(p: Item) -> str:
@@ -182,8 +199,10 @@ def render_text(p: Item) -> str:
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     r = p["reclaimable"]
-    lines.append(f"Reclaimable estimate: up to {r['volumes_size']} of unused volumes, {r['images_mb']} MB of unused images "
-                 "(deleted volume data can't be recovered)")
+    kept = f"; {r['kept_size']} more is Arcane's own and kept" if r.get("kept_bytes") else ""
+    lines.append(f"Worth reviewing: about {r.get('review_size', '?')} ({r.get('review_volumes_size', r['volumes_size'])} "
+                 f"of unused volumes{kept}, {r['images_mb']} MB of unused images; deleted volume data can't be "
+                 f"recovered). A full volume prune would remove {r['volumes_size']}.")
     lines.append("Candidates:" if p["candidates"] else "Nothing stands out as a cleanup candidate.")
     for c in p["candidates"]:
         if c["kind"] == "volume":

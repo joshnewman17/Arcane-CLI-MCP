@@ -27,7 +27,7 @@
   <button id="expand" type="button" hidden>Expand</button>
 </header>
 <div class="controls" id="controls"></div>
-<main id="board"><div class="empty">Waiting for data…</div></main>
+<main id="board"><div class="empty waiting">Waiting for data…</div></main>
 <script>/*@shared-js*/</script>
 <script>
 const TOOL = "arcane_vuln_board";
@@ -138,12 +138,24 @@ const APP = "arcane-vuln-board";
     const s = board.summary || {};
     const t = board.totals || {};
     const c = board.counts || {};
+    const rt = board.running_totals || {};
+    const allCrit = s.critical !== undefined ? s.critical : (t.critical || 0);
+    const allHigh = s.high !== undefined ? s.high : (t.high || 0);
     const tiles = el("div", "tiles");
-    tiles.append(tile(s.critical !== undefined ? s.critical : (t.critical || 0), "critical"),
-      tile(s.high !== undefined ? s.high : (t.high || 0), "high"),
-      tile(c.affected || 0, "images affected"), tile(c.running_affected || 0, "running"),
+    // Lead with running images: that is what is exposed now.
+    const crit = tile(rt.critical || 0, "critical, running");
+    if (rt.critical) crit.classList.add("alert");
+    tiles.append(crit, tile(rt.high || 0, "high, running"),
+      tile(c.running_affected || 0, "running images affected"),
       tile(c.not_scanned || 0, "not scanned"));
     main.append(tiles);
+    main.append(el("div", "note", "All images, unused ones included: " + allCrit + " critical, " + allHigh
+      + " high in " + (c.affected || 0) + " images."));
+    const unusedAffected = (c.affected || 0) - (c.running_affected || 0);
+    if (unusedAffected > 0) {
+      main.append(el("div", "note", unusedAffected + " affected image" + (unusedAffected === 1 ? " isn't" : "s aren't")
+        + " running. Removing unused images (see the disk board) clears those findings."));
+    }
     if (board.error) main.append(el("div", "error", board.error));
     for (const w of board.warnings || []) main.append(el("div", "note", w));
     if (board.image) main.append(detailPanel());
@@ -166,10 +178,7 @@ const APP = "arcane-vuln-board";
       return;
     }
     board = payload;
-    document.getElementById("stamp").textContent = payload.generated_at
-      ? (payload.env_name || "") + " as of "
-        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-      : "";
+    setStamp(payload.generated_at, payload.env_name || "");
     if (!payload.counts) {
       main.replaceChildren(el("div", "error", payload.error || "No data."));
       return;

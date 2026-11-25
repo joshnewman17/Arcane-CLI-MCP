@@ -88,9 +88,11 @@ class StatusBoard:
         containers = _items(containers_result)
         by_project: dict[str, list[Item]] = {}
         loose: list[Item] = []
+        flagged_containers = 0
         for c in containers:
             row = _pick(c, CONTAINER_FIELDS)
             row["issues"] = container_issues(row)
+            flagged_containers += bool(row["issues"])
             if c.get("project"):
                 by_project.setdefault(str(c["project"]), []).append(row)
             else:
@@ -108,13 +110,21 @@ class StatusBoard:
                              "containers": sorted(rows, key=_name_key)})
         projects.sort(key=lambda p: (not _flagged(p), _name_key(p)))
 
+        managed = [p for p in projects if not p.get("external")]
+        # A project's update counts on its own only when none of its containers already shows it
+        # (a stopped project has no containers, so its update would otherwise be missed).
+        project_updates = sum(1 for p in managed
+                              if p.get("hasUpdate") and not any(c.get("hasUpdate") for c in p["containers"]))
         out["counts"] = {
             "projects": len(projects),
             "containers": len(containers),
             "running": sum(1 for c in containers if c.get("state") == "running"),
             "stopped": sum(1 for c in containers if c.get("state") and c.get("state") != "running"),
+            "projects_down": sum(1 for p in managed if p.get("status") and p.get("status") != "running"),
             "unhealthy": sum(1 for c in containers if c.get("health") == "unhealthy"),
-            "updates": sum(1 for c in containers if c.get("hasUpdate")),
+            "updates": sum(1 for c in containers if c.get("hasUpdate")) + project_updates,
+            # Same items as the "Needs a look" list: projects with their own issues, then containers.
+            "attention": sum(1 for p in projects if p["issues"]) + flagged_containers,
         }
         out["projects"] = projects
         out["containers"] = sorted(loose, key=lambda c: (not c["issues"], _name_key(c)))
@@ -143,8 +153,10 @@ def render_text(board: Item) -> str:
             lines.append(f"{title}: not checked, {env.get('error')}")
             continue
         n = env["counts"]
+        down = f"{n['projects_down']} project{'s' if n['projects_down'] != 1 else ''} down, " \
+            if n.get("projects_down") else ""
         lines.append(f"{title}: {n['running']}/{n['containers']} containers running, {n['stopped']} stopped, "
-                     f"{n['unhealthy']} unhealthy, {n['updates']} with updates, {n['projects']} projects")
+                     f"{down}{n['unhealthy']} unhealthy, {n['updates']} with updates, {n['projects']} projects")
         if env.get("error"):
             lines.append(f"  Partial data: {env['error']}")
         if env.get("truncated"):

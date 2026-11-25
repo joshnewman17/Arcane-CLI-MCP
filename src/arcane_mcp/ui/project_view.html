@@ -31,7 +31,7 @@
   <button id="refresh" type="button" hidden>Refresh</button>
   <button id="expand" type="button" hidden>Expand</button>
 </header>
-<main id="board"><div class="empty">Waiting for data…</div></main>
+<main id="board"><div class="empty waiting">Waiting for data…</div></main>
 <script>/*@shared-js*/</script>
 <script>
 const TOOL = "arcane_project_view";
@@ -154,10 +154,7 @@ const APP = "arcane-project-view";
       main.replaceChildren(el("pre", "note", text || "No data."));
       return;
     }
-    document.getElementById("stamp").textContent = payload.generated_at
-      ? (payload.env_name || "") + " as of "
-        + new Date(payload.generated_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-      : "";
+    setStamp(payload.generated_at, payload.env_name || "");
     if (!payload.project) {
       main.replaceChildren(el("div", "error", payload.error || "No data."));
       return;

@@ -39,10 +39,11 @@
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; }
-  body { background: var(--bg); color: var(--text); font: 14px/1.45 var(--font); padding: 12px; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.45 var(--font);
+    padding: calc(12px + var(--safe-top, 0px)) calc(12px + var(--safe-right, 0px)) calc(12px + var(--safe-bottom, 0px)) calc(12px + var(--safe-left, 0px)); }
   header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
   h1 { font-size: 16px; font-weight: 600; margin: 0; flex: 1 1 auto; }
-  .stamp { color: var(--muted); font-size: 12px; }
+  .stamp { color: var(--muted); font-size: 13px; }
   button {
     font: inherit; font-size: 13px; color: var(--text); background: var(--bg2);
     border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 10px; cursor: pointer;
@@ -51,12 +52,12 @@
   label.toggle { font-size: 13px; color: var(--muted); display: inline-flex; gap: 4px; align-items: center; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .name { font-weight: 600; overflow-wrap: anywhere; }
-  .sub { color: var(--muted); font-size: 12px; }
-  .chip { font-size: 11px; border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; white-space: nowrap; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .chip { font-size: 12px; border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; white-space: nowrap; }
   .chip.bad { color: var(--bad); }
   .chip.warn { color: var(--warn); }
   .chip.info { color: var(--info); }
-  .note { color: var(--muted); font-size: 12px; padding: 6px 0; }
+  .note { color: var(--muted); font-size: 13px; padding: 6px 0; }
   .error { color: var(--bad); font-size: 13px; padding: 8px 0; }
   .empty { color: var(--muted); padding: 24px 0; text-align: center; }
   .tablewrap { overflow-x: auto; }
@@ -82,5 +83,47 @@
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 6px; margin: 0 0 10px; }
   .tile { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 8px; }
   .tile b { display: block; font-size: 18px; font-weight: 600; }
-  .tile span { color: var(--muted); font-size: 12px; }
+  .tile span { color: var(--muted); font-size: 13px; }
   pre.out { font-family: var(--mono); font-size: 12px; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; margin: 6px 0; overflow: auto; max-height: 360px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Keyboard focus is always visible. */
+  button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible,
+  table.grid th[tabindex]:focus-visible, table.grid tr.item:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .sortbar { display: none; gap: 6px; align-items: center; margin: 0 0 6px; font-size: 13px; color: var(--muted); }
+  .sortbar select { font: inherit; color: var(--text); background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 6px; }
+  .summary-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .tile.alert b { color: var(--bad); }
+  .tile.heads b { color: var(--warn); }
+
+  /* Touch screens (the host says so, or the pointer is coarse): 44px targets. */
+  :root[data-touch="1"] button, :root[data-touch="1"] select, :root[data-touch="1"] input.filter { min-height: 44px; }
+  :root[data-touch="1"] button.pill { min-height: 36px; padding: 6px 14px; }
+  :root[data-touch="1"] label.toggle { min-height: 44px; }
+  :root[data-touch="1"] details.more > summary { padding: 10px 0; }
+  @media (pointer: coarse) {
+    button, select, input.filter { min-height: 44px; }
+    button.pill { min-height: 36px; padding: 6px 14px; }
+    label.toggle { min-height: 44px; }
+    details.more > summary { padding: 10px 0; }
+  }
+
+  /* Narrow screens (a phone, or a narrow chat column): tables become stacked cards. */
+  @media (max-width: 560px) {
+    body { font-size: 15px; }
+    header { row-gap: 4px; }
+    header h1 { flex: 1 1 100%; }
+    .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .tablewrap { overflow-x: visible; }
+    .sortbar { display: flex; }
+    table.grid, table.grid tbody, table.grid tr, table.grid td { display: block; width: 100%; }
+    table.grid thead { display: none; }
+    table.grid tr.item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin: 0 0 8px; }
+    table.grid tr.item td { border: 0; padding: 2px 0; display: flex; gap: 8px; align-items: baseline; }
+    table.grid tr.item td::before { content: attr(data-label); flex: 0 0 34%; color: var(--muted); font-size: 13px; }
+    table.grid tr.item td[data-label=""]::before { display: none; }
+    table.grid tr.item td:first-child { font-size: 15px; }
+    table.grid tr.item td:first-child::before { display: none; }
+    table.grid tr.detail { margin: -6px 0 8px; }
+    table.grid tr.detail td { display: block; border: 1px solid var(--border); border-top: 0; border-radius: 0 0 var(--radius) var(--radius); padding: 8px 10px; }
+    code.cmd { font-size: 13px; }
+  }

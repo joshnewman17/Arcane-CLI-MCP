@@ -52,7 +52,8 @@ def test_board_groups_and_counts(runner, scripted):
     assert board["ok"] and board["default_env_id"] == "0"
     home, aws = board["environments"]
     assert home["ok"] and home["counts"] == {"projects": 4, "containers": 6, "running": 5, "stopped": 1,
-                                             "unhealthy": 1, "updates": 1}
+                                             "projects_down": 1, "unhealthy": 1, "updates": 1,
+                                             "attention": 5}
     names = [p["name"] for p in home["projects"]]
     # Projects that need a look come first; containers from a project Arcane doesn't manage are kept.
     assert names == ["immich", "mealie", "old", "compose-by-hand"]
@@ -109,10 +110,24 @@ def test_secrets_are_redacted(runner, cli):  # noqa: F811
     assert API_KEY not in json.dumps(board) and API_KEY not in render_text(board)
 
 
+def test_stopped_project_update_is_counted(runner, cli):  # noqa: F811
+    # A stopped project has no containers, so its update (and it being down) only shows at project level.
+    projects = {"data": [project("app", status="stopped", running=0, has_update=True),
+                         project("web", has_update=True)]}
+    containers = {"data": [container("web", "web", has_update=True), container("tika", has_update=True)]}
+    cli(responses={("projects", "list"): (0, projects, ""), ("containers", "list"): (0, containers, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    counts = StatusBoard(runner).collect()["environments"][0]["counts"]
+    # web's update is counted once (via its container), app's once (it has no container), plus tika.
+    assert counts["updates"] == 3
+    assert counts["projects_down"] == 1 and counts["stopped"] == 0
+    assert counts["attention"] == 4  # app, web (project), web and tika (containers)
+
+
 def test_render_text(runner, scripted):
     text = render_text(StatusBoard(runner).collect())
     assert text.startswith("Arcane status, 2 environments")
-    assert "homelab [0]: 5/6 containers running, 1 stopped, 1 unhealthy, 1 with updates, 4 projects" in text
+    assert "homelab [0]: 5/6 containers running, 1 stopped, 1 project down, 1 unhealthy, 1 with updates, 4 projects" in text
     assert "- immich_ml (immich): unhealthy" in text
     assert "- project mealie: update available" in text
     assert "- watchtower: exited" in text
