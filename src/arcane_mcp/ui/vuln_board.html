@@ -73,6 +73,7 @@ const APP = "arcane-vuln-board";
     const box = el("div");
     box.append(r.running ? chip("running", "warn") : chip("not running", "muted"));
     if ((r.usedBy || []).length) box.append(el("div", "sub", r.usedBy.join(", ")));
+    if ((r.projects || []).length) box.append(el("div", "sub", (r.projects.length === 1 ? "project " : "projects ") + r.projects.join(", ")));
     return box;
   }
 
@@ -82,7 +83,7 @@ const APP = "arcane-vuln-board";
     b.addEventListener("click", async () => {
       b.disabled = true;
       b.textContent = "Loading…";
-      try { await bridge.call({ env_id: board.env_id, image: r.tags && r.tags.length ? r.tags[0] : r.image }); }
+      try { await bridge.call(scopeArgs(board, { image: r.tags && r.tags.length ? r.tags[0] : r.image })); }
       catch (err) { b.textContent = "Failed: " + err.message; }
     });
     return b;
@@ -93,7 +94,8 @@ const APP = "arcane-vuln-board";
       if (severity === "critical" && !r.critical) return false;
       if (severity === "high" && !r.high) return false;
       if (runningOnly && !r.running) return false;
-      return !needle || (r.image + " " + (r.usedBy || []).join(" ")).toLowerCase().includes(needle);
+      if (projectPick && !(r.projects || []).includes(projectPick)) return false;
+      return !needle || (r.image + " " + (r.usedBy || []).join(" ") + " " + (r.projects || []).join(" ")).toLowerCase().includes(needle);
     });
   }
 
@@ -103,7 +105,7 @@ const APP = "arcane-vuln-board";
     head.append(el("span", "name", board.image));
     const back = el("button", null, "Back");
     back.type = "button";
-    back.addEventListener("click", () => bridge.call({ env_id: board.env_id }).catch(() => {}));
+    back.addEventListener("click", () => bridge.call(scopeArgs(board)).catch(() => {}));
     head.append(back);
     panel.append(head);
     const body = el("div");
@@ -141,6 +143,8 @@ const APP = "arcane-vuln-board";
     const rt = board.running_totals || {};
     const allCrit = s.critical !== undefined ? s.critical : (t.critical || 0);
     const allHigh = s.high !== undefined ? s.high : (t.high || 0);
+    const banner = filterBanner(board);
+    if (banner) main.append(banner);
     const tiles = el("div", "tiles");
     // Lead with running images: that is what is exposed now.
     const crit = tile(rt.critical || 0, "critical, running");
@@ -149,8 +153,8 @@ const APP = "arcane-vuln-board";
       tile(c.running_affected || 0, "running images affected"),
       tile(c.not_scanned || 0, "not scanned"));
     main.append(tiles);
-    main.append(el("div", "note", "All images, unused ones included: " + allCrit + " critical, " + allHigh
-      + " high in " + (c.affected || 0) + " images."));
+    main.append(el("div", "note", (board.filter ? "All matching images" : "All images") + ", unused ones included: "
+      + allCrit + " critical, " + allHigh + " high in " + (c.affected || 0) + " images."));
     const unusedAffected = (c.affected || 0) - (c.running_affected || 0);
     if (unusedAffected > 0) {
       main.append(el("div", "note", unusedAffected + " affected image" + (unusedAffected === 1 ? " isn't" : "s aren't")
@@ -183,10 +187,27 @@ const APP = "arcane-vuln-board";
       main.replaceChildren(el("div", "error", payload.error || "No data."));
       return;
     }
+    fillProjects();
     draw();
   }
 
   const controls = document.getElementById("controls");
+  // Narrow the list to one project's images (projects come from the containers using each image).
+  let projectPick = "";
+  const projectSelect = el("select", "project-pick");
+  projectSelect.setAttribute("aria-label", "Project");
+  projectSelect.hidden = true;
+  projectSelect.addEventListener("change", () => { projectPick = projectSelect.value; draw(); });
+  function fillProjects() {
+    const names = [...new Set((board && board.images || []).flatMap((r) => r.projects || []))]
+      .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    if (projectPick && !names.includes(projectPick)) projectPick = "";
+    const all = el("option", null, "All projects");
+    all.value = "";
+    projectSelect.replaceChildren(all, ...names.map((n) => { const o = el("option", null, n); o.value = n; return o; }));
+    projectSelect.value = projectPick;
+    projectSelect.hidden = names.length < 2;
+  }
   const running = el("label", "toggle");
   const runBox = el("input");
   runBox.type = "checkbox";
@@ -196,17 +217,14 @@ const APP = "arcane-vuln-board";
     chipFilter([{ value: "all", label: "All" }, { value: "critical", label: "Critical" }, { value: "high", label: "High" }],
       "all", (v) => { severity = v; draw(); }),
     running,
-    filterBox((v) => { needle = v; draw(); }, "Filter images…"),
+    projectSelect,
+    filterBox((v) => { needle = v; draw(); }, "Filter images, containers, projects…"),
   );
 
   bridge.start({
     tool: TOOL,
     onResult: render,
-    refreshArgs: () => {
-      const args = board && board.env_id ? { env_id: String(board.env_id) } : {};
-      if (board && board.image) args.image = board.image;
-      return args;
-    },
+    refreshArgs: () => scopeArgs(board, board && board.image ? { image: board.image } : {}),
   });
 })();
 </script>

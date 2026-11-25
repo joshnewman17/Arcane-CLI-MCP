@@ -253,6 +253,40 @@ function expandable(title, body, open) {
   return d;
 }
 
+// --- Server-side filters (project / container) ----------------------------------------------------
+// The arguments that keep the board's current scope (environment and filter) for Refresh and drill-downs.
+function scopeArgs(payload, extra) {
+  const args = {};
+  if (payload && payload.env_id) args.env_id = String(payload.env_id);
+  const f = (payload && payload.filter) || {};
+  if (f.project) args.project = String(f.project);
+  if (f.container) args.container = String(f.container);
+  return Object.assign(args, extra || {});
+}
+
+// "Showing only …" with a button that asks this board's own tool again without the filter.
+function filterBanner(payload) {
+  const f = (payload && payload.filter) || {};
+  const parts = [];
+  if (f.project) parts.push("project name contains \u201c" + f.project + "\u201d");
+  if (f.container) parts.push("container name contains \u201c" + f.container + "\u201d");
+  if (!parts.length) return null;
+  const line = el("div", "summary-line filter-banner");
+  line.append(el("span", null, "Showing only items whose " + parts.join(" and ") + "."));
+  if (bridge.canCall()) {
+    const all = el("button", null, "Show everything");
+    all.type = "button";
+    all.addEventListener("click", async () => {
+      all.disabled = true;
+      all.textContent = "Loading…";
+      const args = payload.env_id ? { env_id: String(payload.env_id) } : {};
+      try { await bridge.call(args); } catch (err) { all.disabled = false; all.textContent = "Failed: " + err.message; }
+    });
+    line.append(all);
+  }
+  return line;
+}
+
 // A text box that calls onInput(lower-cased, trimmed text) as the user types.
 function filterBox(onInput, placeholder) {
   const input = el("input", "filter");

@@ -5,11 +5,12 @@ import json
 import pytest
 from mcp import Client
 
+from arcane_mcp.config import load_settings, write_cli_config
 from arcane_mcp.server import STATUS_BOARD_URI, build_server
 from arcane_mcp.status import StatusBoard, render_text
 from arcane_mcp.ui import load_view
 
-from .conftest import API_KEY
+from .conftest import API_KEY, make_settings
 from .test_shaping import cli  # noqa: F401 - fixture
 
 
@@ -124,6 +125,27 @@ def test_stopped_project_update_is_counted(runner, cli):  # noqa: F811
     assert counts["attention"] == 4  # app, web (project), web and tika (containers)
 
 
+def test_filter_by_project_or_container(runner, scripted):
+    board = StatusBoard(runner).collect("homelab", project="immich")
+    home = board["environments"][0]
+    assert board["filter"] == {"project": "immich"}
+    assert [p["name"] for p in home["projects"]] == ["immich"] and home["containers"] == []
+    assert home["counts"]["containers"] == 2 and home["counts"]["unhealthy"] == 1 and home["counts"]["attention"] == 1
+    # A container filter keeps loose containers by name and projects only through a matching container.
+    home = StatusBoard(runner).collect("homelab", container="tik")["environments"][0]
+    assert home["projects"] == [] and [c["name"] for c in home["containers"]] == ["tika"]
+    text = render_text(StatusBoard(runner).collect("homelab", container="tik"))
+    assert "Filtered: only items whose container name contains 'tik'." in text
+    assert "Everything that matches is running, healthy and up to date." in text
+    text = render_text(StatusBoard(runner).collect("homelab", project="nope"))
+    assert "Nothing here matches the filter." in text
+
+
+def test_filter_is_validated(runner, scripted):
+    board = StatusBoard(runner).collect(project="x" * 200)
+    assert board["ok"] is False and "too long" in board["error"]
+
+
 def test_render_text(runner, scripted):
     text = render_text(StatusBoard(runner).collect())
     assert text.startswith("Arcane status, 2 environments")
@@ -159,7 +181,7 @@ async def test_tool_is_linked_to_the_ui_resource(settings, scripted):
         assert tool.meta["ui"]["resourceUri"] == STATUS_BOARD_URI
         assert tool.annotations.read_only_hint is True
         # Nothing on this tool can confirm or override a guard.
-        assert set(tool.input_schema["properties"]) == {"env_id"}
+        assert set(tool.input_schema["properties"]) == {"env_id", "project", "container"}
         listed = {str(r.uri): r for r in (await c.list_resources()).resources}
         assert listed[STATUS_BOARD_URI].mime_type == "text/html;profile=mcp-app"
         read = await c.read_resource(STATUS_BOARD_URI)
@@ -184,3 +206,34 @@ async def test_tool_error_is_flagged(settings, cli):  # noqa: F811
     async with Client(server) as c:
         r = await c.call_tool("arcane_status_board", {"env_id": "nope"})
     assert r.is_error and "unknown env_id" in r.content[0].text
+
+
+BOARDS = {"arcane_status_board", "arcane_updates_board", "arcane_disk_board", "arcane_vuln_board",
+          "arcane_project_view"}
+
+
+@pytest.mark.anyio
+async def test_ui_can_be_turned_off(tmp_path, scripted):
+    # UI_ENABLED=false keeps every board tool but without a view: no _meta.ui, no ui:// resources,
+    # and the answer is the same text and structured content.
+    off = make_settings(tmp_path, ui_enabled=False)
+    write_cli_config(off)
+    async with Client(build_server(off)) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert BOARDS <= set(tools)
+        for name in BOARDS:
+            assert not (tools[name].meta or {}).get("ui"), name
+            assert tools[name].annotations.read_only_hint is True
+        assert set(tools["arcane_status_board"].input_schema["properties"]) == {"env_id", "project", "container"}
+        resources = (await c.list_resources()).resources
+        assert not any(str(r.uri).startswith("ui://") for r in resources)
+        r = await c.call_tool("arcane_status_board", {"env_id": "homelab"})
+    assert not r.is_error and r.content[0].text.startswith("Arcane status")
+    assert r.structured_content["environments"][0]["counts"]["containers"] == 6
+
+
+def test_ui_enabled_setting(tmp_path):
+    base = {"ARCANE_URL": "http://arcane.test:3552", "ARCANE_API_KEY": API_KEY, "ALLOW_NO_AUTH": "true",
+            "ARCANE_MCP_STATE_DIR": str(tmp_path)}
+    assert load_settings(base).ui_enabled is True
+    assert load_settings({**base, "UI_ENABLED": "false"}).ui_enabled is False

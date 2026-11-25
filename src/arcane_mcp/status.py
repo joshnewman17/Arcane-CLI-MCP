@@ -14,7 +14,7 @@ from typing import Any
 
 from . import policy
 from .cli import CliRunner
-from .screens._common import _items, _pick  # noqa: F401 - shared with the screens, re-exported here
+from .screens._common import NameFilter, _items, _pick  # noqa: F401 - shared with the screens, re-exported here
 
 Item = dict[str, Any]
 
@@ -50,8 +50,15 @@ class StatusBoard:
     def __init__(self, runner: CliRunner) -> None:
         self.runner = runner
 
-    def collect(self, env_id: str | None = None) -> Item:
+    def collect(self, env_id: str | None = None, project: str | None = None,
+                container: str | None = None) -> Item:
         board: Item = {"ok": True, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        try:
+            names = NameFilter(project, container)
+        except policy.PolicyError as exc:
+            return {**board, "ok": False, "error": str(exc), "environments": []}
+        if names:
+            board["filter"] = names.as_dict()
         envs = self.runner.environments()
         if not envs.get("ok"):
             return {**board, "ok": False, "error": envs.get("error") or "could not list environments",
@@ -64,10 +71,11 @@ class StatusBoard:
             except policy.PolicyError as exc:
                 return {**board, "ok": False, "error": str(exc), "environments": []}
             known = [e for e in known if str(e.get("id")) == wanted] or [{"id": wanted, "name": wanted}]
-        board["environments"] = [self._environment(e) for e in known]
+        board["environments"] = [self._environment(e, names) for e in known]
         return board
 
-    def _environment(self, env: Item) -> Item:
+    def _environment(self, env: Item, names: NameFilter | None = None) -> Item:
+        names = names or NameFilter()
         out: Item = {"id": str(env.get("id")), "name": env.get("name") or str(env.get("id")),
                      "status": env.get("status")}
         if env.get("status") not in (None, "online"):
@@ -85,7 +93,8 @@ class StatusBoard:
         if projects_result.get("truncated") or containers_result.get("truncated"):
             out["truncated"] = True
 
-        containers = _items(containers_result)
+        # With a filter, everything below (lists and counts) is about the matching items only.
+        containers = [c for c in _items(containers_result) if names.container_ok(c.get("name"), c.get("project"))]
         by_project: dict[str, list[Item]] = {}
         loose: list[Item] = []
         flagged_containers = 0
@@ -100,6 +109,10 @@ class StatusBoard:
 
         projects = []
         for p in _items(projects_result):
+            if not names.project_ok(p.get("name")):
+                continue
+            if names.container and str(p.get("name")) not in by_project:
+                continue  # a container filter keeps only projects with a matching container
             row = _pick(p, PROJECT_FIELDS)
             row["issues"] = project_issues(row)
             row["containers"] = sorted(by_project.pop(str(p.get("name")), []), key=_name_key)
@@ -146,6 +159,9 @@ def render_text(board: Item) -> str:
     envs = board.get("environments") or []
     lines = [f"Arcane status, {len(envs)} environment{'s' if len(envs) != 1 else ''} "
              f"(as of {board.get('generated_at')})"]
+    names = NameFilter(**board["filter"]) if board.get("filter") else None
+    if names:
+        lines.append(f"Filtered: only items whose {names.describe()}.")
     for env in envs:
         lines.append("")
         title = f"{env.get('name')} [{env.get('id')}]"
@@ -177,8 +193,11 @@ def render_text(board: Item) -> str:
             lines += [f"  - {a}" for a in attention[:MAX_ATTENTION_LINES]]
             if len(attention) > MAX_ATTENTION_LINES:
                 lines.append(f"  - ... and {len(attention) - MAX_ATTENTION_LINES} more")
+        elif names and not n["projects"] and not n["containers"]:
+            lines.append("  Nothing here matches the filter.")
         else:
-            lines.append("  Everything is running, healthy and up to date.")
+            lines.append("  Everything " + ("that matches " if names else "")
+                         + "is running, healthy and up to date.")
 
         projects = sorted((p for p in env.get("projects") or [] if not p.get("external")), key=_name_key)
         if projects:

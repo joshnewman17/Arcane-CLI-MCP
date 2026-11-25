@@ -83,6 +83,9 @@ class Settings:
     # kept away from specific containers (case-insensitive names).
     logs_enabled: bool = True
     logs_exclude: tuple[str, ...] = ()
+    # MCP Apps: render the boards as interactive views in hosts that support them. Off, the same
+    # tools stay and answer with text (plus structured content) only.
+    ui_enabled: bool = True
     # arcane_docs: reads the upstream docs repository on GitHub (outbound internet needed).
     docs_enabled: bool = True
     docs_cache_ttl_s: int = 3600
@@ -192,6 +195,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         self_env=env.get("SELF_ENV", "").strip() or None,
         logs_enabled=_bool(env.get("LOGS_ENABLED"), default=True),
         logs_exclude=tuple(c.strip().lower() for c in env.get("LOGS_EXCLUDE", "").split(",") if c.strip()),
+        ui_enabled=_bool(env.get("UI_ENABLED"), default=True),
         docs_enabled=_bool(env.get("DOCS_ENABLED"), default=True),
         docs_cache_ttl_s=_int("DOCS_CACHE_TTL_S", env.get("DOCS_CACHE_TTL_S"), 3600),
         docs_repo=docs_repo,

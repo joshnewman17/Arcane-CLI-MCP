@@ -55,6 +55,7 @@ Manage a Docker homelab through Arcane (https://getarcane.app) via the official 
 Workflow:
 - Call arcane_environments first when more than one environment may exist, and pass env_id explicitly.
 - For "how is everything running" / "what's down or needs updating", call arcane_status_board (read-only).
+  For one app ("is Frigate up?"), pass project= or container= to the status, updates or vuln board.
 - To look into one project (state, containers, recent logs of one), call arcane_project_view (read-only; logs follow
   the LOGS_ENABLED / LOGS_EXCLUDE rules; restart/redeploy commands it shows are suggestions, not actions).
 - For CVEs / "is anything vulnerable", call arcane_vuln_board: images ranked with running ones first, and the
@@ -294,10 +295,15 @@ counts and everything that needs a look. It never changes anything; to act on wh
 arcane_run (and follow its confirmation rules).
 
 - env_id: an environment id or name to show only that one; omit it for every environment.
+- project: only projects whose name contains this (case-insensitive), with their containers.
+- container: only containers whose name contains this (case-insensitive), and their projects.
+
+Counts then cover only what matches. Use a filter when the user asks about one app ("is Frigate up?").
 
 Examples:
 - {}
 - {"env_id": "homelab"}
+- {"container": "frigate"}
 """
 
 UPDATES_DESCRIPTION = """\
@@ -310,10 +316,13 @@ applying them, then follow the arcane-safe-updates playbook. In Claude apps that
 connectors it is a sortable review table; elsewhere the text answer lists every item.
 
 - env_id: an environment id or name; omit it for the default environment.
+- project: only projects whose name contains this (case-insensitive), with their containers.
+- container: only containers whose name contains this (case-insensitive), and their projects.
 
 Examples:
 - {}
 - {"env_id": "homelab"}
+- {"project": "immich"}
 """
 
 DISK_DESCRIPTION = """\
@@ -346,10 +355,14 @@ a CVE drill-down; elsewhere the text answer lists the top images or CVEs.
 
 - env_id: an environment id or name; omit it for the default environment.
 - image: an image reference (for example `nginx:1.27`) to list that image's CVEs.
+- project: only the images used by containers of projects whose name contains this (case-insensitive).
+- container: only the images used by containers whose name contains this (case-insensitive).
+  With a filter the environment-wide scan summary is left out and the totals cover the matching images.
 
 Examples:
 - {}
 - {"env_id": "homelab", "image": "ghcr.io/example/app:1.2"}
+- {"project": "paperless"}
 """
 
 PROJECT_DESCRIPTION = """\
@@ -433,8 +446,15 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     # Hand-offs inside a payload are display-only; nothing here ever runs one.
     apps = Apps()
 
+    # UI_ENABLED=false keeps the same read-only tools but registers them without a view: no `ui://`
+    # resources, no `_meta.ui`, no MCP Apps capability, so every host shows the text answer.
+    plain_tools: list[tuple[str, str, str, Callable[..., Any]]] = []
+
     def _view(uri: str, name: str, title: str, description: str, html_name: str, fn: Callable[..., Any],
               *, clipboard: bool = True) -> None:
+        if not settings.ui_enabled:
+            plain_tools.append((name, title, description, fn))
+            return
         apps.tool(
             resource_uri=uri, name=name, title=title, description=description,
             annotations=ToolAnnotations(title=title, read_only_hint=True, open_world_hint=False),
@@ -452,14 +472,16 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         return CallToolResult(content=[TextContent(type="text", text=text(payload))],
                               structured_content=payload, is_error=not payload.get("ok"))
 
-    def arcane_status_board(env_id: str | None = None, ctx: Context | None = None) -> CallToolResult:
-        return _screen(ctx, lambda: status_board.collect(env_id), render_text)
+    def arcane_status_board(env_id: str | None = None, project: str | None = None, container: str | None = None,
+                            ctx: Context | None = None) -> CallToolResult:
+        return _screen(ctx, lambda: status_board.collect(env_id, project, container), render_text)
 
     _view(STATUS_BOARD_URI, "arcane_status_board", "Arcane status board", STATUS_DESCRIPTION, "status_board",
           arcane_status_board, clipboard=False)
 
-    def arcane_updates_board(env_id: str | None = None, ctx: Context | None = None) -> CallToolResult:
-        return _screen(ctx, lambda: updates.collect(runner, env_id), updates.render_text)
+    def arcane_updates_board(env_id: str | None = None, project: str | None = None, container: str | None = None,
+                             ctx: Context | None = None) -> CallToolResult:
+        return _screen(ctx, lambda: updates.collect(runner, env_id, project, container), updates.render_text)
 
     _view(UPDATES_BOARD_URI, "arcane_updates_board", "Arcane update review", UPDATES_DESCRIPTION,
           "updates_board", arcane_updates_board)
@@ -471,9 +493,9 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     _view(DISK_BOARD_URI, "arcane_disk_board", "Arcane disk review", DISK_DESCRIPTION, "disk_board",
           arcane_disk_board)
 
-    def arcane_vuln_board(env_id: str | None = None, image: str | None = None,
-                          ctx: Context | None = None) -> CallToolResult:
-        return _screen(ctx, lambda: vulns.collect(runner, env_id, image), vulns.render_text)
+    def arcane_vuln_board(env_id: str | None = None, image: str | None = None, project: str | None = None,
+                          container: str | None = None, ctx: Context | None = None) -> CallToolResult:
+        return _screen(ctx, lambda: vulns.collect(runner, env_id, image, project, container), vulns.render_text)
 
     _view(VULN_BOARD_URI, "arcane_vuln_board", "Arcane vulnerability review", VULN_DESCRIPTION, "vuln_board",
           arcane_vuln_board)
@@ -486,7 +508,11 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     _view(PROJECT_VIEW_URI, "arcane_project_view", "Arcane project", PROJECT_DESCRIPTION, "project_view",
           arcane_project_view)
 
-    mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS, extensions=[apps])
+    mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS,
+                    extensions=[apps] if settings.ui_enabled else [])
+    for name, title, description, fn in plain_tools:
+        mcp.tool(name=name, title=title, description=description,
+                 annotations=ToolAnnotations(title=title, read_only_hint=True, open_world_hint=False))(fn)
 
     @mcp.tool(
         name="arcane_run",
