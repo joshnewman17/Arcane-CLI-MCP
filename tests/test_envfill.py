@@ -301,4 +301,3 @@ async def test_project_create_points_to_env_fill(setup):
                                                          "confirm": True})).structured_content
     assert r["ok"] and "arcane_env_fill" in r["message"]
     assert 'kind="settings" for TZ' in r["message"] and 'kind="secrets" for DB_PASSWORD' in r["message"]
-
