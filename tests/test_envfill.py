@@ -250,3 +250,11 @@ async def test_project_create_points_to_env_fill(setup):
                                                          "confirm": True})).structured_content
     assert r["ok"] and "arcane_env_fill" in r["message"]
     assert 'kind="settings" for TZ' in r["message"] and 'kind="secrets" for DB_PASSWORD' in r["message"]
+
+
+def test_page_referrer_policy_keeps_origin_header():
+    # Browsers send `Origin: null` on a form POST from a no-referrer page, which same_origin() rightly
+    # refuses; the page must use a policy that still sends its real Origin.
+    from arcane_mcp.envfill import PAGE_HEADERS, page
+    assert PAGE_HEADERS["Referrer-Policy"] == "same-origin"
+    assert "no-referrer" not in page("t", "<p>x</p>")

@@ -191,7 +191,7 @@ let a server ask the user directly. This server uses it so that the **user**, no
   spec forbids it) but on a one-time page this server serves at `PUBLIC_URL/env-entry/<token>`. The token is
   32 random bytes, stored only as a hash, works once (used up before the write), expires after
   `SECRET_LINK_TTL_S`, is never in a tool result, the audit log or the access log, and behind Cloudflare Access
-  only works for the person who asked. The page sends no scripts, `no-store`, `no-referrer`, a strict CSP and
+  only works for the person who asked. The page sends no scripts, `no-store`, a `same-origin` referrer policy (with `no-referrer` browsers send `Origin: null` on the POST), a strict CSP and
   checks `Origin`. In bearer-token mode the token in the path is the credential (a browser can't send the MCP
   token); in Access mode the Access application must cover `/env-entry/` too (it does if it covers the whole
   hostname). Without URL elicitation or `PUBLIC_URL`, the result links the project in the Arcane UI.
