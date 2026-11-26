@@ -86,6 +86,10 @@ class Settings:
     # MCP Apps: render the boards as interactive views in hosts that support them. Off, the same
     # tools stay and answer with text (plus structured content) only.
     ui_enabled: bool = True
+    # MCP tasks: long commands (redeploys, builds, scans) run in the background for clients that declared
+    # io.modelcontextprotocol/tasks; tasks_ttl_s is how long a task and its result can be polled.
+    tasks_enabled: bool = True
+    tasks_ttl_s: int = 7200
     # arcane_env_copy / arcane_container_convert / arcane_container_cutover: move env values between
     # projects and containers server-side (values never reach the agent). Off, the three tools aren't offered.
     env_copy_enabled: bool = True
@@ -199,6 +203,8 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         logs_enabled=_bool(env.get("LOGS_ENABLED"), default=True),
         logs_exclude=tuple(c.strip().lower() for c in env.get("LOGS_EXCLUDE", "").split(",") if c.strip()),
         ui_enabled=_bool(env.get("UI_ENABLED"), default=True),
+        tasks_enabled=_bool(env.get("TASKS_ENABLED"), default=True),
+        tasks_ttl_s=_int("TASKS_TTL_S", env.get("TASKS_TTL_S"), 7200),
         env_copy_enabled=_bool(env.get("ENV_COPY_ENABLED"), default=True),
         docs_enabled=_bool(env.get("DOCS_ENABLED"), default=True),
         docs_cache_ttl_s=_int("DOCS_CACHE_TTL_S", env.get("DOCS_CACHE_TTL_S"), 3600),

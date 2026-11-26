@@ -25,6 +25,8 @@ Things that are in scope include, for example:
 - authentication bypasses in bearer-token or Cloudflare Access mode;
 - reading or writing files inside the MCP container through a tool argument.
 
+Background tasks (`TASKS_ENABLED`) are in scope too: a task created before a command's checks pass, or a task id that answers for a caller other than the one who started it.
+
 This is a personal project maintained in spare time, so responses are best effort.
 
 ## Supported versions
