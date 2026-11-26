@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from typing import Any
 
 from . import compact as compact_mod
 from . import policy
+from . import tasks as tasks_mod
 from .audit import AuditLog, Redactor, redact_argv
 from .compat import Compat, CompatError, Generation
 from .config import Settings
@@ -290,6 +292,12 @@ class CliRunner:
     def exec(self, argv: list[str], timeout: int) -> tuple[int | None, str, str, bool]:
         if argv and argv[0] == NO_CLI:
             return 127, "", self._compat_error or "no arcane-cli is available for this Arcane server", False
+        if (job := tasks_mod.current_job()) is not None:
+            # A background task's command: same result shape, but tasks/cancel can stop it.
+            try:
+                return tasks_mod.run_cancellable(argv, timeout, self.subprocess_env(), job)
+            except FileNotFoundError:
+                return 127, "", f"arcane-cli not found at {argv[0]}", False
         try:
             proc = subprocess.run(
                 argv,
@@ -385,7 +393,10 @@ class CliRunner:
             }
 
         timeout = self.timeout_for(decision.command_path)
-        code, stdout, stderr, timed_out = self.exec(self.base_argv() + cmd_args, timeout)
+        # Every check above has passed. For a long command in a call the client can poll, this is where
+        # it becomes a background task (see tasks.py); otherwise background_job does nothing.
+        with tasks_mod.background_job(base["command"]) if decision.long_running else contextlib.nullcontext():
+            code, stdout, stderr, timed_out = self.exec(self.base_argv() + cmd_args, timeout)
         duration_ms = int((time.monotonic() - started) * 1000)
         stderr = self.redactor.text(stderr)  # stdout is redacted in _shape, after JSON parsing
         result = self._shape(base, code, stdout, stderr, decision.command_path, compact=compact,

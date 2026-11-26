@@ -38,6 +38,7 @@ from .screens import project as project_screen
 from .status import StatusBoard, render_text
 from .envcopy import EnvTools
 from .inline import InlineTools
+from .tasks import TaskStore, Tasks
 from .templates import TemplateManager
 from .ui import load_view
 
@@ -759,8 +760,18 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     extensions: list[Any] = [apps] if settings.ui_enabled else []
     if settings.skills_enabled and playbooks:
         extensions.append(Skills(playbooks))
-    mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS,
-                    extensions=extensions)
+    # MCP tasks (io.modelcontextprotocol/tasks): for clients that declared it, arcane_run's long commands and
+    # arcane_image_build return a task once every check has passed, and the client polls tasks/get. Every
+    # other client, and every other tool, keeps the synchronous answer. Tasks are bound to the verified caller.
+    if settings.tasks_enabled:
+        def principal(ctx: Any) -> str | None:
+            headers = getattr(getattr(ctx, "request", None), "headers", None)
+            return headers.get(USER_HEADER) if headers is not None else None
+
+        extensions.append(Tasks(TaskStore(settings.state_dir / "tasks.sqlite3", settings.tasks_ttl_s),
+                                audit, principal))
+
+    mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS, extensions=extensions)
     for name, title, description, fn in plain_tools:
         mcp.tool(name=name, title=title, description=description,
                  annotations=ToolAnnotations(title=title, read_only_hint=True, open_world_hint=False))(fn)

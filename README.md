@@ -197,6 +197,8 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `LOGS_EXCLUDE` | Comma-separated container names `arcane_logs` must never read (e.g. auth proxies, password managers, databases) | – |
 | `UI_ENABLED` | Render the boards as interactive views (MCP Apps) in hosts that support them. `false` keeps the same read-only board tools but registers them without a view, so every host shows the text answer | `true` |
 | `SKILLS_ENABLED` | Serve the playbooks as MCP skills (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get` and `skill://` resources) in hosts that support it. `false` leaves the extension out; `arcane_playbook` and the prompts stay either way | `true` |
+| `TASKS_ENABLED` | Run long commands (redeploys, builds, pulls, scans, syncs) and `arcane_image_build` as background [MCP tasks](#background-tasks-mcp-tasks) for clients that support them. `false` keeps every call synchronous | `true` |
+| `TASKS_TTL_S` | How long a background task and its result can be polled, counted from when it started (keep it above `LONG_TIMEOUT_S`) | `7200` |
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
 | `DOCS_ENABLED` | Register the `arcane_docs` tool (it contacts only `api.github.com` and `raw.githubusercontent.com`) | `true` |
 | `DOCS_CACHE_TTL_S` | How long the docs page list is cached before GitHub is asked again | `3600` |
@@ -436,6 +438,33 @@ keeps the filter. The views are read-only by design:
 
 To try one, ask Claude something like "show me the Arcane status board" or "review my pending updates" in
 claude.ai, the desktop app or the mobile apps with this connector enabled.
+
+### Background tasks (MCP tasks)
+
+Long commands can take minutes, and a tunnel such as Cloudflare's cuts a response that sends nothing for
+about 100 seconds, so the agent used to see "timed out, may still be running in Arcane" while the job carried
+on. For clients that declare the [tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview)
+(`io.modelcontextprotocol/tasks`, 2026-07-28 protocol), the slow calls now return a task right away and the
+client polls `tasks/get` until the job is done:
+
+- `arcane_run` with a long-running command: `projects up|redeploy|pull|build|upgrade|copy|move|run-job`,
+  `images pull|build`, `containers update|redeploy`, `updater run`, `gitops sync`, `system prune`,
+  `images vulnerabilities scan`, `podman autoupdate` (`policy.LONG_RUNNING`).
+- `arcane_image_build`.
+
+A call only becomes a task after every check has passed: the command policy, read-only mode,
+`needs_confirmation` / `confirm=true`, the self-target guard and argument validation all answer inline,
+exactly as before, and nothing is started. The task's result is the same tool result the synchronous call
+returns (redacted and size-capped), under `result` in `tasks/get`. `tasks/cancel` stops the arcane-cli process;
+Arcane may still finish work it had already started on its side, and the task says so. Every other tool, every
+client without the extension and older protocol versions keep the synchronous answer.
+
+Tasks are bound to the caller: in Cloudflare Access mode a task id only answers for the verified email that
+started it (anyone else gets "unknown task"); with a bearer token there is one caller. Task records live in
+`tasks.sqlite3` under `ARCANE_MCP_STATE_DIR` (mode 0600) and expire after `TASKS_TTL_S`. If the server restarts
+mid-job (for example, it redeployed itself with `allow_self`), the task reports that its result was lost
+instead of hanging. At most four tasks run at once; a fifth long call runs synchronously.
+Turn it all off with `TASKS_ENABLED=false`.
 
 ### Claude Code (local)
 

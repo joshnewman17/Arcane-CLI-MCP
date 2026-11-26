@@ -7,11 +7,17 @@ output shaped like the real CLI's JSON mode.
 import json
 import os
 import sys
+import time
 
 argv = sys.argv[1:]
 home = os.environ.get("HOME", ".")
 with open(os.path.join(home, "calls.jsonl"), "a") as fh:
     fh.write(json.dumps({"argv": argv, "env": dict(os.environ)}) + "\n")
+
+# test_tasks.py holds a command mid-run with $HOME/hold, to look at a background task while it works.
+hold, give_up = os.path.join(home, "hold"), time.monotonic() + 30
+while os.path.exists(hold) and "--help" not in argv and "list" not in argv and time.monotonic() < give_up:
+    time.sleep(0.05)
 
 # Drop global flags to find the command words.
 words, skip = [], False
