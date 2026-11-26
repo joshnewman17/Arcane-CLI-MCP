@@ -243,16 +243,6 @@ def test_helpers():
     assert not same_origin(PUBLIC, None)
 
 
-async def test_project_create_points_to_env_fill(setup):
-    server, fake, stream, settings = setup()
-    compose = "services:\n  a:\n    image: x\n    environment:\n      TZ: ${TZ}\n      PW: ${DB_PASSWORD}\n"
-    async with Client(server) as c:
-        r = (await c.call_tool("arcane_project_create", {"project": "newapp", "compose": compose,
-                                                         "confirm": True})).structured_content
-    assert r["ok"] and "arcane_env_fill" in r["message"]
-    assert 'kind="settings" for TZ' in r["message"] and 'kind="secrets" for DB_PASSWORD' in r["message"]
-
-
 async def test_secret_page_marks_names_that_already_hold_a_value(setup):
     # IMAGE_TAG is set (1.2); asking for it next to an unfilled secret must say a typed value replaces it.
     server, fake, stream, settings = setup(public_url=PUBLIC)
@@ -302,3 +292,13 @@ def test_warns_only_when_the_state_dir_is_on_disk(tmp_path, caplog):
     assert warn_if_state_on_disk(on_disk, str(mounts)) is True
     assert "not tmpfs" in caplog.text and API_KEY not in caplog.text
     assert warn_if_state_on_disk(on_disk, str(tmp_path / "missing")) is False
+
+async def test_project_create_points_to_env_fill(setup):
+    server, fake, stream, settings = setup()
+    compose = "services:\n  a:\n    image: x\n    environment:\n      TZ: ${TZ}\n      PW: ${DB_PASSWORD}\n"
+    async with Client(server) as c:
+        r = (await c.call_tool("arcane_project_create", {"project": "newapp", "compose": compose,
+                                                         "confirm": True})).structured_content
+    assert r["ok"] and "arcane_env_fill" in r["message"]
+    assert 'kind="settings" for TZ' in r["message"] and 'kind="secrets" for DB_PASSWORD' in r["message"]
+
