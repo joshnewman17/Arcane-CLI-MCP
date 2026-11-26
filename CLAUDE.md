@@ -35,6 +35,7 @@ The pieces that take more than one file to understand:
 
 ## Conventions that tests enforce
 
+- **Write tools go through `gated` (`approvals.py`).** A tool that takes `confirm` passes `lambda c: impl(..., c)` and a `describe_*` form builder; `call(False)` must change nothing that needs approval. On clients with form elicitation the user approves in a form (deletes type the name); `APPROVAL_FORMS` (`auto`/`required`/`off`) picks the fallback. Never put log, file or env text in a form message. `arcane_env_fill` (`envfill.py`) asks settings in a form and secrets only on its one-time `/env-entry/` page (never in a form or a result).
 - Tool names live in hardcoded sets in `tests/test_server.py` (`test_lists_tools_with_examples`) and `tests/test_skills.py` (`TOOLS`). Adding, renaming or removing a tool means updating both, plus the README Tools table.
 - Every tool description must contain "Example" (except `arcane_playbook`), and `test_skills.py` fails if a `SKILL.md` names an unknown `arcane_*` tool or isn't linked from the README.
 - The `image` job in `.github/workflows/image.yml` must stay identical to `skills/arcane-github-deploy/templates/github-workflow.yml`.

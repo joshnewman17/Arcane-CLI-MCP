@@ -1,0 +1,252 @@
+"""arcane_env_fill: settings typed in a form, secrets typed on a one-time page; values never reach a result,
+an error or the audit log, and the one-time link never reaches a tool result or the log."""
+
+import io
+import json
+from urllib.parse import urlsplit
+
+import httpx
+import mcp_types as t
+import pytest
+from mcp import Client
+
+from arcane_mcp import cli as cli_mod
+from arcane_mcp.api import ApiClient
+from arcane_mcp.audit import AuditLog, Redactor
+from arcane_mcp.cli import CliRunner
+from arcane_mcp.envcopy import read_env
+from arcane_mcp.envfill import ENTRY_PATH, LinkStore, check_value, same_origin
+from arcane_mcp.server import build_server, http_app
+
+from .conftest import API_KEY, MCP_TOKEN, make_settings
+from .test_envcopy import Fake
+
+pytestmark = pytest.mark.anyio
+PUBLIC = "https://mcp.example.test"
+SECRET = "s3cr3t-Typed-On-The-Page-91"
+ENV = ("# app\nTZ=CHANGE_ME\nAPP_PORT=CHANGE_ME\nIMAGE_TAG=1.2\nDB_PASSWORD=CHANGE_ME\nAPI_TOKEN=CHANGE_ME\n")
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    def build(**overrides):
+        settings = make_settings(tmp_path, self_containers=("arcane-cli-mcp",), **overrides)
+        settings.state_dir.mkdir(parents=True, exist_ok=True)
+        stream = io.StringIO()
+        red = Redactor(settings.secrets())
+        audit = AuditLog(settings.audit_log_path, red, stream)
+        fake = Fake()
+        fake.projects["app"] = {"id": "p7", "env": ENV, "compose": "services: {}\n", "status": "stopped",
+                                "serviceCount": 1, "runningCount": 0}
+        monkeypatch.setattr(cli_mod.subprocess, "run", fake)
+        runner = CliRunner(settings, red, audit)
+        api = ApiClient(settings, red, audit, transport=httpx.MockTransport(fake.api))
+        return build_server(settings, runner=runner, api=api, audit_stream=stream), fake, stream, settings
+    return build
+
+
+class Answers:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.seen = []
+
+    async def __call__(self, context, params):
+        self.seen.append(params)
+        action, content = self.answers.pop(0) if self.answers else ("cancel", None)
+        return t.ElicitResult(action=action, content=content)
+
+
+async def call(server, args, cb=None, mode="auto"):
+    async with Client(server, elicitation_callback=cb, mode=mode) as c:
+        return (await c.call_tool("arcane_env_fill", args)).structured_content
+
+
+def env_of(fake, project="app"):
+    return read_env(fake.projects[project]["env"])[0]
+
+
+def seen_text(result, stream, settings):
+    text = json.dumps(result) + stream.getvalue()
+    if settings.audit_log_path.exists():
+        text += settings.audit_log_path.read_text()
+    return text
+
+
+# -- settings ----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_settings_form_writes_what_the_user_typed(setup, mode):
+    server, fake, stream, settings = setup()
+    cb = Answers(("accept", {"TZ": "Europe/Berlin", "APP_PORT": " 8080 "}))
+    r = await call(server, {"project": "app", "values": {"TZ": "UTC"}}, cb, mode)
+    assert r["ok"] and r["written"] == ["APP_PORT", "TZ"] and r["approval"] == "form"
+    assert r["env_unfilled"] == ["DB_PASSWORD", "API_TOKEN"]
+    (form,) = cb.seen
+    assert set(form.requested_schema["properties"]) == {"TZ", "APP_PORT"}
+    assert form.requested_schema["properties"]["TZ"]["default"] == "UTC"  # the model's suggestion, prefilled
+    assert "DB_PASSWORD" not in json.dumps(form.model_dump())  # secrets are never asked in a form
+    assert env_of(fake)["TZ"] == "Europe/Berlin" and env_of(fake)["APP_PORT"] == "8080"
+    assert env_of(fake)["DB_PASSWORD"] == "CHANGE_ME"
+    assert "Europe/Berlin" not in json.dumps(r)  # names only
+
+
+async def test_settings_form_declined_or_empty_changes_nothing(setup):
+    server, fake, stream, settings = setup()
+    r = await call(server, {"project": "app"}, Answers(("decline", None)))
+    assert r["declined"] and env_of(fake)["TZ"] == "CHANGE_ME"
+    r = await call(server, {"project": "app"}, Answers(("accept", {"TZ": ""})))
+    assert r["unchanged"] and [c for c in fake.calls if c[:2] == ["projects", "update"]] == []
+
+
+async def test_settings_without_forms_use_the_confirm_flow(setup):
+    server, fake, stream, settings = setup()
+    r = await call(server, {"project": "app", "values": {"TZ": "UTC"}})
+    assert not r["ok"] and r["missing"] == ["APP_PORT"]
+    args = {"project": "app", "values": {"TZ": "UTC", "APP_PORT": "80"}}
+    r = await call(server, args)
+    assert r["needs_confirmation"] and r["values"] == {"TZ": "UTC", "APP_PORT": "80"}
+    assert env_of(fake)["TZ"] == "CHANGE_ME"
+    r = await call(server, {**args, "confirm": True})
+    assert r["ok"] and env_of(fake)["APP_PORT"] == "80"
+
+
+async def test_settings_refuse_credentials_and_bad_values(setup):
+    server, fake, stream, settings = setup()
+    r = await call(server, {"project": "app", "values": {"DB_PASSWORD": "x"}})
+    assert not r["ok"] and 'kind="secrets"' in r["error"]
+    r = await call(server, {"project": "app", "keys": ["API_TOKEN"]})
+    assert not r["ok"]
+    r = await call(server, {"project": "app", "values": {"TZ": "a\nb"}})
+    assert not r["ok"] and "line breaks" in r["error"]
+    r = await call(server, {"project": "app", "kind": "secrets", "values": {"DB_PASSWORD": "x"}})
+    assert not r["ok"] and "never passed" in r["error"]
+
+
+async def test_refuses_own_project_and_readonly(setup):
+    server, fake, stream, settings = setup()
+    r = await call(server, {"project": "arcane-cli-mcp", "kind": "secrets"})
+    assert r["blocked"]
+    server, fake, stream, settings = setup(readonly=True)
+    r = await call(server, {"project": "app"})
+    assert r["blocked"] and "read-only" in r["error"]
+
+
+# -- secrets -----------------------------------------------------------------------------------------------
+
+async def test_secrets_without_a_public_url_point_to_the_arcane_ui(setup):
+    server, fake, stream, settings = setup(arcane_ui_url="https://arcane.example.test")
+    cb = Answers()
+    r = await call(server, {"project": "app", "kind": "secrets"}, cb)
+    assert r["needs_user"] and r["keys"] == ["DB_PASSWORD", "API_TOKEN"]
+    assert r["fill_in_ui"] == "https://arcane.example.test/projects/p7" and cb.seen == []
+
+
+def page_client(settings, server):
+    app = http_app(settings, server)
+    inner = app.app if hasattr(app, "app") else app
+    return inner.router.lifespan_context(inner), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=PUBLIC)
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_secret_link_works_once_and_never_shows_up(setup, mode):
+    server, fake, stream, settings = setup(public_url=PUBLIC)
+    cb = Answers(("accept", None))
+    r = await call(server, {"project": "app", "kind": "secrets"}, cb, mode)
+    assert r["ok"] and r["pending"] and r["keys"] == ["DB_PASSWORD", "API_TOKEN"]
+    (asked,) = cb.seen
+    assert isinstance(asked, t.ElicitRequestURLParams) and asked.url.startswith(PUBLIC + ENTRY_PATH)
+    secret_path = urlsplit(asked.url).path
+    assert secret_path not in seen_text(r, stream, settings)
+
+    lifespan, client = page_client(settings, server)
+    async with lifespan, client:
+        g = await client.get(secret_path)  # bearer mode: the path token is the credential
+        assert g.status_code == 200 and 'type=password' in g.text and "DB_PASSWORD" in g.text
+        for header in ("content-security-policy", "cache-control", "referrer-policy", "x-frame-options"):
+            assert header in g.headers
+        assert g.headers["cache-control"] == "no-store"
+        form = {"DB_PASSWORD": SECRET, "API_TOKEN": "", "TZ": "smuggled"}
+        bad = await client.post(secret_path, data=form, headers={"Origin": "https://evil.test"})
+        assert bad.status_code == 403
+        p = await client.post(secret_path, data=form, headers={"Origin": PUBLIC})
+        assert p.status_code == 200 and "DB_PASSWORD" in p.text and SECRET not in p.text
+        again = await client.post(secret_path, data=form, headers={"Origin": PUBLIC})
+        assert again.status_code == 410
+        assert (await client.get(secret_path)).status_code == 410
+
+    assert env_of(fake)["DB_PASSWORD"] == SECRET and env_of(fake)["TZ"] == "CHANGE_ME"
+    assert env_of(fake)["API_TOKEN"] == "CHANGE_ME"  # left empty: unchanged
+    r = await call(server, {"project": "app", "kind": "secrets"}, Answers(("decline", None)), mode)
+    assert r["declined"] and r["fill_in_ui"]
+    text = seen_text(r, stream, settings)
+    assert SECRET not in text and secret_path not in text and API_KEY not in text
+
+
+async def test_bad_secret_value_keeps_the_link_usable(setup):
+    server, fake, stream, settings = setup(public_url=PUBLIC)
+    cb = Answers(("accept", None))
+    await call(server, {"project": "app", "kind": "secrets"}, cb)
+    path = urlsplit(cb.seen[0].url).path
+    lifespan, client = page_client(settings, server)
+    async with lifespan, client:
+        r = await client.post(path, data={"DB_PASSWORD": "line\nbreak"}, headers={"Origin": PUBLIC})
+        assert r.status_code == 400 and "line\nbreak" not in r.text
+        r = await client.post(path, data={"DB_PASSWORD": SECRET})  # no Origin header (curl, some browsers)
+        assert r.status_code == 200
+        r = await client.post(path, content=b"{}", headers={"Content-Type": "application/json"})
+        assert r.status_code == 410
+
+
+async def test_new_link_replaces_the_old_and_the_mcp_route_still_needs_the_token(setup):
+    server, fake, stream, settings = setup(public_url=PUBLIC)
+    first, second = Answers(("accept", None)), Answers(("accept", None))
+    await call(server, {"project": "app", "kind": "secrets"}, first)
+    await call(server, {"project": "app", "kind": "secrets"}, second)
+    lifespan, client = page_client(settings, server)
+    async with lifespan, client:
+        assert (await client.get(urlsplit(first.seen[0].url).path)).status_code == 410
+        assert (await client.get(urlsplit(second.seen[0].url).path)).status_code == 200
+        assert (await client.get(ENTRY_PATH + "x" * 43)).status_code == 410
+        assert (await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})).status_code == 401
+        ok = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                               headers={"Authorization": f"Bearer {MCP_TOKEN}",
+                                        "Accept": "application/json, text/event-stream"})
+        assert ok.status_code != 401
+
+
+def test_link_store_expiry_single_use_and_cap():
+    now = [1000.0]
+    store = LinkStore(ttl_s=600, max_active=2, clock=lambda: now[0])
+    link, token = store.create("a", "0", ["X"], None)
+    assert token not in repr(link) and store.peek(token) is link
+    now[0] += 601
+    assert store.peek(token) is None and store.consume(token) is None
+    _, t1 = store.create("b", "0", ["X"], None)
+    store.create("c", "0", ["X"], None)
+    with pytest.raises(ValueError):
+        store.create("d", "0", ["X"], None)
+    assert store.consume(t1) is not None and store.consume(t1) is None
+
+
+def test_helpers():
+    assert check_value("K", "x" * 201, 200) and check_value("K", "ok", 200) is None
+    assert check_value("K", "a'b$c", 200)
+    assert same_origin(None, PUBLIC) and same_origin(PUBLIC, PUBLIC)
+    assert not same_origin("null", PUBLIC) and not same_origin("https://evil.test", PUBLIC)
+    assert not same_origin(PUBLIC, None)
+
+
+async def test_project_create_points_to_env_fill(setup):
+    server, fake, stream, settings = setup()
+    compose = "services:\n  a:\n    image: x\n    environment:\n      TZ: ${TZ}\n      PW: ${DB_PASSWORD}\n"
+    async with Client(server) as c:
+        r = (await c.call_tool("arcane_project_create", {"project": "newapp", "compose": compose,
+                                                         "confirm": True})).structured_content
+    assert r["ok"] and "arcane_env_fill" in r["message"]
+    assert 'kind="settings" for TZ' in r["message"] and 'kind="secrets" for DB_PASSWORD' in r["message"]

@@ -41,4 +41,11 @@ Only the latest commit on `main` and the `latest` image built from it receive fi
   dropped, `no-new-privileges`.
 - Use `ARCANE_MCP_READONLY=true` for a look-but-don't-touch setup, and `LOGS_ENABLED=false` or `LOGS_EXCLUDE`
   if container logs could hold secrets that redaction can't recognise.
+- Approval forms (`APPROVAL_FORMS`) only help when a person answers them. Some agent clients and automation
+  answer elicitation requests themselves, and clients without forms fall back to `confirm=true` unless you set
+  `APPROVAL_FORMS=required`. Treat forms as one more layer, not a replacement for a scoped key.
+- With `PUBLIC_URL` set, `/env-entry/<token>` pages accept secrets for a project's `.env`. In bearer-token mode
+  the one-time token in the link is the only credential, so anyone who gets an unused, unexpired link can
+  write those values (and only those) once. Prefer Cloudflare Access mode, where the link also needs the
+  requester's Access login, and keep `SECRET_LINK_TTL_S` short.
 - Keep secrets in your Arcane project `.env` or a Docker secret (`ARCANE_API_KEY_FILE`), never in git.

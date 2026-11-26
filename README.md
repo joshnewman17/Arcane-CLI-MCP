@@ -53,6 +53,7 @@ Arcane instance (LAN)
 | `arcane_env_copy(source, target, keys? \| all_keys=false, exclude?, overwrite=false, env_id?, target_env_id?, confirm=false)` | Copies environment values between projects (their `.env`) and standalone containers (their environment) without the values reaching the agent: they are read and written server-side, and results show variable names only, with added / overwritten / unchanged / skipped (with a reason) and `set` / `empty`. Existing target variables are kept unless `overwrite` is true or names them. A project target gets `projects update --env-file` (not redeployed; `unreferenced` lists names its compose file doesn't use yet); a container target is recreated through `containers edit --file`. Previews first. |
 | `arcane_container_convert(container, project, service?, env_id?, confirm=false)` | Builds a compose project from a standalone container (for example an Unraid-managed one): image, ports, binds and volumes (reused, so data carries over), networks with static IPs, restart policy, labels, limits; every env variable becomes `${KEY}` and its value goes into the new project's `.env` server-side. The preview shows the compose file, the variable names and notes on what Arcane can't see (devices, GPUs, Unraid Extra Parameters, MAC address). Creates the project without deploying it and leaves the container running. Host-level settings are refused. |
 | `arcane_container_cutover(container, project, env_id?, rollback=false, confirm=false)` | The separately confirmed switch after `arcane_container_convert`: stops the old container (never removes it), brings the project up, checks every service is running, and otherwise takes the project down and starts the old container again. `rollback=true` goes back. Warns about Unraid autostart and auto-update. |
+| `arcane_env_fill(project, kind="settings", keys?, values?, env_id?, confirm=false)` | Fills a project's unfilled (`CHANGE_ME`) `.env` values with the user typing them. `settings` (ports, `TZ`, tags...): a form on clients with MCP forms (the agent's `values` prefilled), otherwise `values` + preview + `confirm=true`; credential-looking names are refused. `secrets`: never in chat or a form. With URL elicitation and `PUBLIC_URL`, a one-time link (single use, expires after `SECRET_LINK_TTL_S`) to a page on this server that writes straight into the `.env`; otherwise `fill_in_ui`, the project in the Arcane UI. Results show names only. See [approval forms](#approval-forms). |
 
 ### Safety model (enforced in code: [`policy.py`](src/arcane_mcp/policy.py))
 
@@ -143,6 +144,10 @@ Arcane instance (LAN)
   or target, a value equal to one of its own credentials is never copied, and a value a `.env` can't hold exactly
   (newlines, or `$`/quotes/backslashes mixed) is skipped and named. Each previews first and needs `confirm=true`,
   is blocked in read-only mode, and `ENV_COPY_ENABLED=false` removes all three.
+- **Approval forms** ([`approvals.py`](src/arcane_mcp/approvals.py)): on clients that declare MCP form
+  elicitation, `confirm=true` no longer runs a confirm-marked write by itself. The server re-runs the preview and
+  shows the user a form; only their accept runs it. Deletes ask for the target's name to be typed. See
+  [approval forms](#approval-forms).
 - **Secrets:** the API key is written to a `0600` CLI config file on a tmpfs and passed with
   `--config`. The CLI child process gets a minimal environment (no key, no MCP token). All tool
   output and audit lines go through a redactor ([`audit.py`](src/arcane_mcp/audit.py)) that removes the key,
@@ -165,6 +170,34 @@ Arcane instance (LAN)
 
 Note that `--force` on `containers delete` / `volumes delete` also means "remove even if running or in use".
 Because it's always stripped, Claude has to stop a container before deleting it. That's deliberate.
+
+### Approval forms
+
+MCP clients that support [elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation)
+let a server ask the user directly. This server uses it so that the **user**, not the model, approves changes:
+
+- **Confirm-marked writes** (everything that returns `needs_confirmation`, in `arcane_run` and every write tool):
+  `confirm=false` previews as before (plus `approval: "form"`); `confirm=true` re-runs the preview and shows a
+  form with the command or target, the environment and a one-line summary (diff line counts, names; never log
+  or file text). The change runs only on the user's accept. `projects destroy`, `images|volumes|containers
+  remove`, `templates delete` and `arcane_container_cutover` ask for the target's name to be typed. A no, a
+  wrong name or a closed form returns `declined: true` and changes nothing. Both transports work: the
+  2026-07-28 input-required retry (the question's digest rides the SDK-sealed `request_state`, so an answer
+  only counts for the exact question shown) and the older mid-call `elicitation/create`.
+- **Fallback** (`APPROVAL_FORMS=auto`, the default): clients that don't declare form elicitation keep the
+  `needs_confirmation` -> ask in chat -> `confirm=true` flow, because many MCP clients have no forms yet and
+  `required` would make every change UI-only for them. Set `required` if your clients all have forms.
+- **Filling `.env` values** (`arcane_env_fill`): non-secret settings in a form; secrets never in a form (the
+  spec forbids it) but on a one-time page this server serves at `PUBLIC_URL/env-entry/<token>`. The token is
+  32 random bytes, stored only as a hash, works once (used up before the write), expires after
+  `SECRET_LINK_TTL_S`, is never in a tool result, the audit log or the access log, and behind Cloudflare Access
+  only works for the person who asked. The page sends no scripts, `no-store`, `no-referrer`, a strict CSP and
+  checks `Origin`. In bearer-token mode the token in the path is the credential (a browser can't send the MCP
+  token); in Access mode the Access application must cover `/env-entry/` too (it does if it covers the whole
+  hostname). Without URL elicitation or `PUBLIC_URL`, the result links the project in the Arcane UI.
+
+Some agent clients answer forms automatically; with those, the form is no better than `confirm=true`. See
+[SECURITY.md](SECURITY.md).
 
 ## How the CLI is authenticated
 
@@ -197,6 +230,10 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `LOGS_EXCLUDE` | Comma-separated container names `arcane_logs` must never read (e.g. auth proxies, password managers, databases) | – |
 | `UI_ENABLED` | Render the boards as interactive views (MCP Apps) in hosts that support them. `false` keeps the same read-only board tools but registers them without a view, so every host shows the text answer | `true` |
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
+| `APPROVAL_FORMS` | `auto`: confirm-marked writes are approved in a form where the client supports MCP form elicitation, with `confirm=true` elsewhere. `required`: a form or nothing (clients without forms can preview but not apply). `off`: `confirm=true` everywhere | `auto` |
+| `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`). Turns on the one-time secret-entry pages of `arcane_env_fill` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
+| `SECRET_LINK_TTL_S` | How long a one-time secret-entry link stays valid | `600` |
+| `ARCANE_UI_URL` | Where people open Arcane in a browser, for `fill_in_ui` links | `ARCANE_URL` |
 | `DOCS_ENABLED` | Register the `arcane_docs` tool (it contacts only `api.github.com` and `raw.githubusercontent.com`) | `true` |
 | `DOCS_CACHE_TTL_S` | How long the docs page list is cached before GitHub is asked again | `3600` |
 | `DOCS_REPO` / `DOCS_REF` | Upstream docs repository and branch, tag or commit to read (pin `DOCS_REF` to freeze the docs) | `getarcaneapp/website` / `main` |
@@ -467,6 +504,7 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-templates`](skills/arcane-templates/SKILL.md) | Find and review a template, create a project from it, fill credentials in the UI, deploy; save a stack as a template |
 | [`arcane-inline-edits`](skills/arcane-inline-edits/SKILL.md) | Change a standalone container, create one from a full spec, edit a project's include/config files, build an image from a Dockerfile in chat |
 | [`arcane-env-copy`](skills/arcane-env-copy/SKILL.md) | Copy env values between projects and containers without seeing them; turn a standalone (Unraid) container into a project and switch over |
+| [`arcane-approvals-and-env-fill`](skills/arcane-approvals-and-env-fill/SKILL.md) | How approval forms work; fill a new project's `CHANGE_ME` values (settings in a form, secrets on a one-time page or in the Arcane UI) |
 | [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
 
 The same files reach Claude three ways, so the server connection alone is enough:
