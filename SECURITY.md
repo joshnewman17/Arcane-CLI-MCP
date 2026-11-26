@@ -49,5 +49,10 @@ Only the latest commit on `main` and the `latest` image built from it receive fi
 - With `PUBLIC_URL` set, `/env-entry/<token>` pages accept secrets for a project's `.env`. In bearer-token mode
   the one-time token in the link is the only credential, so anyone who gets an unused, unexpired link can
   write those values (and only those) once. Prefer Cloudflare Access mode, where the link also needs the
-  requester's Access login, and keep `SECRET_LINK_TTL_S` short.
+  requester's Access login, and keep `SECRET_LINK_TTL_S` short. The agent chooses which names a page asks
+  for, and may include one that is already set; the page marks those, so only type a value there if you mean
+  to replace it.
+- Keep `ARCANE_MCP_STATE_DIR` on a tmpfs (the image's default, under the compose file's tmpfs `/tmp`). It holds
+  the CLI config with the API key and the short-lived copies of `.env` files handed to arcane-cli; the server
+  warns at startup when it is on a disk filesystem.
 - Keep secrets in your Arcane project `.env` or a Docker secret (`ARCANE_API_KEY_FILE`), never in git.

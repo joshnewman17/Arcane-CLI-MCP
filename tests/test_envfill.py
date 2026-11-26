@@ -15,6 +15,7 @@ from arcane_mcp.api import ApiClient
 from arcane_mcp.audit import AuditLog, Redactor
 from arcane_mcp.cli import CliRunner
 from arcane_mcp.envcopy import read_env
+from arcane_mcp.config import filesystem_type, warn_if_state_on_disk
 from arcane_mcp.envfill import ENTRY_PATH, LinkStore, check_value, same_origin
 from arcane_mcp.server import build_server, http_app
 
@@ -241,6 +242,56 @@ def test_helpers():
     assert not same_origin("null", PUBLIC) and not same_origin("https://evil.test", PUBLIC)
     assert not same_origin(PUBLIC, None)
 
+
+async def test_secret_page_marks_names_that_already_hold_a_value(setup):
+    # IMAGE_TAG is set (1.2); asking for it next to an unfilled secret must say a typed value replaces it.
+    server, fake, stream, settings = setup(public_url=PUBLIC)
+    cb = Answers(("accept", None))
+    r = await call(server, {"project": "app", "kind": "secrets", "keys": ["DB_PASSWORD", "IMAGE_TAG"]}, cb)
+    assert r["ok"] and r["present"] == ["IMAGE_TAG"] and "replaces the current one: IMAGE_TAG" in r["message"]
+    assert "Already set" in cb.seen[0].message and "IMAGE_TAG" in cb.seen[0].message
+    lifespan, client = page_client(settings, server)
+    async with lifespan, client:
+        g = await client.get(urlsplit(cb.seen[0].url).path)
+    marked = g.text.split("IMAGE_TAG</label>", 1)[1].split("<input", 1)[0]
+    assert "Already set" in marked and "aria-describedby" in g.text
+    assert "Already set" not in g.text.split("DB_PASSWORD</label>", 1)[1].split("<input", 1)[0]
+    assert "value=" not in g.text  # the current value itself is never put on the page
+
+
+async def test_unfilled_secrets_are_not_marked(setup):
+    server, fake, stream, settings = setup(public_url=PUBLIC)
+    r = await call(server, {"project": "app", "kind": "secrets"}, Answers(("accept", None)))
+    assert "present" not in r and "replaces" not in r["message"]
+
+
+MOUNTS = ("overlay / overlay rw 0 0\n"
+          "tmpfs /tmp tmpfs rw,nosuid 0 0\n"
+          "/dev/sdb1 /data xfs rw 0 0\n"
+          "/dev/sdb1 /tmp/on\\040disk xfs rw 0 0\n")
+
+
+def test_filesystem_type_picks_the_longest_mount(tmp_path):
+    mounts = tmp_path / "mounts"
+    mounts.write_text(MOUNTS)
+    from pathlib import Path
+    assert filesystem_type(Path("/tmp/arcane-cli-mcp"), str(mounts)) == "tmpfs"
+    assert filesystem_type(Path("/data/state"), str(mounts)) == "xfs"
+    assert filesystem_type(Path("/tmp/on disk/x"), str(mounts)) == "xfs"
+    assert filesystem_type(Path("/tmpfoo"), str(mounts)) == "overlay"
+    assert filesystem_type(Path("/x"), str(tmp_path / "missing")) is None
+
+
+def test_warns_only_when_the_state_dir_is_on_disk(tmp_path, caplog):
+    from pathlib import Path
+    mounts = tmp_path / "mounts"
+    mounts.write_text(MOUNTS)
+    on_tmpfs = make_settings(tmp_path, state_dir=Path("/tmp/arcane-cli-mcp"))
+    on_disk = make_settings(tmp_path, state_dir=Path("/data/state"))
+    assert warn_if_state_on_disk(on_tmpfs, str(mounts)) is False
+    assert warn_if_state_on_disk(on_disk, str(mounts)) is True
+    assert "not tmpfs" in caplog.text and API_KEY not in caplog.text
+    assert warn_if_state_on_disk(on_disk, str(tmp_path / "missing")) is False
 
 async def test_project_create_points_to_env_fill(setup):
     server, fake, stream, settings = setup()
