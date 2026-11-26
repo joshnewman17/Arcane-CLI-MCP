@@ -35,6 +35,7 @@ from .playbooks import Playbooks
 from .screens import disk, updates, vulns
 from .screens import project as project_screen
 from .status import StatusBoard, render_text
+from .envcopy import EnvTools
 from .inline import InlineTools
 from .templates import TemplateManager
 from .ui import load_view
@@ -92,7 +93,7 @@ Workflow:
   GitHub repo or installing an app from a template, call arcane_playbook first and follow the playbook it returns.
 - To change a project's compose file use arcane_project_compose (read it first, then write the full
   file; writes return a diff and need the user's confirmation). Project .env files hold secrets and
-  are only edited in the Arcane UI.
+  are only edited in the Arcane UI, except that arcane_env_copy can copy values into one server-side.
 - To create a NEW project use arcane_project_create. Reference every setting as ${VAR}; fill non-secret
   values with env_values. Credentials are always written as CHANGE_ME, the user fills them in the Arcane
   UI, and arcane_project_compose reports env_unfilled. Deploy only once env_unfilled is empty.
@@ -105,6 +106,10 @@ Workflow:
   arcane_container_create, read or write the other files in a project's folder (include: files, mounted
   config) with arcane_project_file, and build an image from a Dockerfile given as text with arcane_image_build.
   Each previews first and needs the user's confirmation; host-level settings and credentials are refused.
+- To move environment values (passwords, keys) between projects and standalone containers without seeing
+  them, use arcane_env_copy: values stay on the server and results show names only. To turn a standalone
+  (e.g. Unraid-managed) container into an Arcane project, use arcane_container_convert, then the separately
+  confirmed arcane_container_cutover. Read arcane_playbook name="arcane-env-copy" first.
 """
 
 PLAYBOOK_DESCRIPTION = """\
@@ -338,6 +343,67 @@ Examples:
 - {"container": "uptime-kuma", "changes": {"hostConfig": {"restartPolicy": {"name": "unless-stopped"}}},
    "env_set": {"TZ": "America/Chicago"}}   (returns a diff to approve)
 - the same arguments plus "confirm": true   (after the user approved)
+"""
+
+ENV_COPY_DESCRIPTION = """\
+Copy environment variables (passwords, API keys, any setting) from one project or container to another
+WITHOUT the values passing through you: they are read and written on the server, and results, previews and
+errors only ever show variable NAMES, what happens to each and whether its value is set or empty.
+
+- `source` / `target`: {"project": "<name>"} (its .env) or {"container": "<name>"} (its environment). A
+  container target must be standalone (a compose project's container: target the project instead).
+- Pick variables with `keys` (names) or all_keys=true (leaves out PATH/HOME/HOSTNAME and values that only
+  repeat the image's defaults); `exclude` drops names.
+- Variables the target already has are skipped unless `overwrite` is true or lists them.
+- Without confirm=true nothing changes: the result has needs_confirmation=true and the plan (added,
+  overwritten, unchanged, skipped with reasons, missing). Show it to the user; after they approve call again
+  with confirm=true. Into a project: only its .env is updated, redeploy it afterwards (ask first). Into a
+  container: it is RECREATED with the new environment. `unreferenced` lists copied names the project's
+  compose file doesn't use yet (add `KEY: ${KEY}` with arcane_project_compose).
+- This MCP server's own project/containers are refused, as are values equal to its own credentials.
+  `target_env_id` copies across environments.
+
+Examples:
+- {"source": {"container": "postgres"}, "target": {"project": "immich"}, "keys": ["POSTGRES_PASSWORD"]}
+- {"source": {"project": "old-app"}, "target": {"container": "app"}, "all_keys": true, "overwrite": ["TZ"]}
+- the same arguments plus "confirm": true   (after the user approved)
+"""
+
+CONTAINER_CONVERT_DESCRIPTION = """\
+Turn a STANDALONE container (for example one Unraid's Docker tab manages) into an Arcane compose project,
+keeping its settings and moving its environment values into the project's .env server-side (you only see
+variable names). Read arcane_playbook name="arcane-env-copy" first.
+
+- Builds a compose file from the container: image, ports, volumes and binds (named and anonymous volumes are
+  reused, so data carries over), networks with static IPs and aliases, restart policy (Unraid's "no" becomes
+  unless-stopped), labels, user, command, caps and limits. Every env variable becomes `KEY: ${KEY}`.
+- `project`: a NEW project name (lowercase). `service` defaults to the container name.
+- Without confirm=true nothing is created: the result has needs_confirmation=true, the compose file, the
+  env variable names and `notes` on what couldn't be carried (devices, GPUs, Unraid Extra Parameters, MAC
+  address, entrypoint, healthcheck). Show them to the user; after they approve call again with confirm=true.
+- On confirm the project is created but NOT deployed and the container is left running: switching over is
+  arcane_container_cutover. Host-level settings (privileged, Docker socket or system path mounts) are refused.
+
+Examples:
+- {"container": "dozzle", "project": "dozzle"}   (preview)
+- {"container": "binhex-plex", "project": "plex", "service": "plex", "confirm": true}   (after approval)
+"""
+
+CONTAINER_CUTOVER_DESCRIPTION = """\
+Switch from a standalone container to the project arcane_container_convert made from it: stop the container,
+bring the project up, check it is running, and if it isn't, take the project down and start the container
+again. The old container is stopped, never removed. rollback=true goes back (project down, container started).
+
+- Without confirm=true nothing changes: the result has needs_confirmation=true, the steps and `warnings`
+  (for Unraid: turn the old container's autostart off and keep auto-update away from it, or it comes back
+  and fights the project for its ports or IP). Show them; after the user approves call again with
+  confirm=true.
+- This MCP server's own project/containers are refused.
+
+Examples:
+- {"container": "dozzle", "project": "dozzle"}   (preview)
+- {"container": "dozzle", "project": "dozzle", "confirm": true}   (after approval)
+- {"container": "dozzle", "project": "dozzle", "rollback": true, "confirm": true}
 """
 
 CONTAINER_CREATE_DESCRIPTION = """\
@@ -598,6 +664,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     compose_editor = ComposeEditor(runner, api, redactor, audit)
     template_manager = TemplateManager(runner, compose_editor, redactor, audit)
     inline = InlineTools(runner, api, compose_editor, redactor, audit)
+    env_tools = EnvTools(runner, compose_editor, inline, redactor, audit)
     collector = LogCollector(api, runner, redactor, audit)
     docs = docs or DocsClient(settings, redactor, audit)
 
@@ -822,6 +889,42 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                            ctx: Context | None = None) -> dict[str, Any]:
         return as_caller(ctx, lambda: inline.image_build(dockerfile, tags, context, project, build_args, target,
                                                          no_cache, pull, env_id, confirm))
+
+    if settings.env_copy_enabled:
+        @mcp.tool(
+            name="arcane_env_copy",
+            description=ENV_COPY_DESCRIPTION,
+            annotations=ToolAnnotations(title="Copy env values", destructive_hint=True, open_world_hint=False),
+        )
+        def arcane_env_copy(source: dict[str, str], target: dict[str, str], keys: list[str] | None = None,
+                            all_keys: bool = False, exclude: list[str] | None = None,
+                            overwrite: bool | list[str] = False, env_id: str | None = None,
+                            target_env_id: str | None = None, confirm: bool = False,
+                            ctx: Context | None = None) -> dict[str, Any]:
+            return as_caller(ctx, lambda: env_tools.copy(source, target, keys, all_keys, exclude, overwrite,
+                                                         env_id, target_env_id, confirm))
+
+        @mcp.tool(
+            name="arcane_container_convert",
+            description=CONTAINER_CONVERT_DESCRIPTION,
+            annotations=ToolAnnotations(title="Convert a container to a project", destructive_hint=False,
+                                        open_world_hint=False),
+        )
+        def arcane_container_convert(container: str, project: str, service: str | None = None,
+                                     env_id: str | None = None, confirm: bool = False,
+                                     ctx: Context | None = None) -> dict[str, Any]:
+            return as_caller(ctx, lambda: env_tools.convert(container, project, service, env_id, confirm))
+
+        @mcp.tool(
+            name="arcane_container_cutover",
+            description=CONTAINER_CUTOVER_DESCRIPTION,
+            annotations=ToolAnnotations(title="Switch a container to its project", destructive_hint=True,
+                                        open_world_hint=False),
+        )
+        def arcane_container_cutover(container: str, project: str, env_id: str | None = None,
+                                     rollback: bool = False, confirm: bool = False,
+                                     ctx: Context | None = None) -> dict[str, Any]:
+            return as_caller(ctx, lambda: env_tools.cutover(container, project, env_id, rollback, confirm))
 
     @mcp.tool(
         name="arcane_environments",

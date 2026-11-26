@@ -50,6 +50,9 @@ Arcane instance (LAN)
 | `arcane_container_create(spec, env_id?, confirm=false)` | Creates and starts a container from Arcane's full create payload, for `containers create --file` (healthcheck, `capDrop`, `readonlyRootfs`, tmpfs and volume mounts, static IPs, limits). Unknown keys are refused: Arcane's API has no `devices`, `shm_size`, tmpfs size or `ulimits`. Credential-named variables must be `CHANGE_ME`; registry logins stay in the UI. Previews first. |
 | `arcane_project_file(project, file?, content?, env_id?, confirm=false)` | Lists the files in a project's folder, reads one (redacted), or creates/replaces one with `content`, for `projects workspace update --file` (`include:` files, mounted config). The main compose file goes through `arcane_project_compose`; `.env` files are never shown or written. YAML must parse, a file with `services:` gets the compose host-level checks, and credentials are refused. Previews a diff; nothing is redeployed. |
 | `arcane_image_build(dockerfile, tags, context? \| project?, build_args?, target?, no_cache=false, pull=false, env_id?, confirm=false)` | Builds an image from a Dockerfile given as text, for `images build --dockerfile-inline`. The context is a git URL or an existing project's folder (Arcane needs a context directory); with a project, `COPY .`, globs and anything that would copy or mount the `.env` are refused. Loads the image on the host (never pushes). Build args can't hold credentials. Previews first. |
+| `arcane_env_copy(source, target, keys? \| all_keys=false, exclude?, overwrite=false, env_id?, target_env_id?, confirm=false)` | Copies environment values between projects (their `.env`) and standalone containers (their environment) without the values reaching the agent: they are read and written server-side, and results show variable names only, with added / overwritten / unchanged / skipped (with a reason) and `set` / `empty`. Existing target variables are kept unless `overwrite` is true or names them. A project target gets `projects update --env-file` (not redeployed; `unreferenced` lists names its compose file doesn't use yet); a container target is recreated through `containers edit --file`. Previews first. |
+| `arcane_container_convert(container, project, service?, env_id?, confirm=false)` | Builds a compose project from a standalone container (for example an Unraid-managed one): image, ports, binds and volumes (reused, so data carries over), networks with static IPs, restart policy, labels, limits; every env variable becomes `${KEY}` and its value goes into the new project's `.env` server-side. The preview shows the compose file, the variable names and notes on what Arcane can't see (devices, GPUs, Unraid Extra Parameters, MAC address). Creates the project without deploying it and leaves the container running. Host-level settings are refused. |
+| `arcane_container_cutover(container, project, env_id?, rollback=false, confirm=false)` | The separately confirmed switch after `arcane_container_convert`: stops the old container (never removes it), brings the project up, checks every service is running, and otherwise takes the project down and starts the old container again. `rollback=true` goes back. Warns about Unraid autostart and auto-update. |
 
 ### Safety model (enforced in code: [`policy.py`](src/arcane_mcp/policy.py))
 
@@ -132,6 +135,14 @@ Arcane instance (LAN)
   capabilities and mounts of the Docker socket or system paths that it would add, credential values (use
   `CHANGE_ME`), `[REDACTED]` values and `.env` files. A container that already has such a setting keeps it, but its
   image (other than the tag), command, entrypoint, user and working directory can't be changed through MCP.
+- **Env copy and container conversion** (`arcane_env_copy`, `arcane_container_convert`, `arcane_container_cutover`,
+  [`envcopy.py`](src/arcane_mcp/envcopy.py)) handle real credential values, so values never leave the server:
+  results are built from variable names and fixed text, the CLI output of a write is never returned, errors go
+  through a redactor seeded with every value read in that call, and a final check withholds any result or audit
+  record that would still contain one (4+ characters). This server's own project and containers can't be a source
+  or target, a value equal to one of its own credentials is never copied, and a value a `.env` can't hold exactly
+  (newlines, or `$`/quotes/backslashes mixed) is skipped and named. Each previews first and needs `confirm=true`,
+  is blocked in read-only mode, and `ENV_COPY_ENABLED=false` removes all three.
 - **Secrets:** the API key is written to a `0600` CLI config file on a tmpfs and passed with
   `--config`. The CLI child process gets a minimal environment (no key, no MCP token). All tool
   output and audit lines go through a redactor ([`audit.py`](src/arcane_mcp/audit.py)) that removes the key,
@@ -185,6 +196,7 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `LOGS_ENABLED` | Register the `arcane_logs` tool. Log text can hold secrets that redaction can't recognise, so turn it off if that's a concern | `true` |
 | `LOGS_EXCLUDE` | Comma-separated container names `arcane_logs` must never read (e.g. auth proxies, password managers, databases) | – |
 | `UI_ENABLED` | Render the boards as interactive views (MCP Apps) in hosts that support them. `false` keeps the same read-only board tools but registers them without a view, so every host shows the text answer | `true` |
+| `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
 | `DOCS_ENABLED` | Register the `arcane_docs` tool (it contacts only `api.github.com` and `raw.githubusercontent.com`) | `true` |
 | `DOCS_CACHE_TTL_S` | How long the docs page list is cached before GitHub is asked again | `3600` |
 | `DOCS_REPO` / `DOCS_REF` | Upstream docs repository and branch, tag or commit to read (pin `DOCS_REF` to freeze the docs) | `getarcaneapp/website` / `main` |
@@ -454,6 +466,7 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-health-check`](skills/arcane-health-check/SKILL.md) | One read-only pass: environments, failed activities/jobs (no noise), unhealthy containers, pending updates. Good as a scheduled morning check |
 | [`arcane-templates`](skills/arcane-templates/SKILL.md) | Find and review a template, create a project from it, fill credentials in the UI, deploy; save a stack as a template |
 | [`arcane-inline-edits`](skills/arcane-inline-edits/SKILL.md) | Change a standalone container, create one from a full spec, edit a project's include/config files, build an image from a Dockerfile in chat |
+| [`arcane-env-copy`](skills/arcane-env-copy/SKILL.md) | Copy env values between projects and containers without seeing them; turn a standalone (Unraid) container into a project and switch over |
 | [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
 
 The same files reach Claude three ways, so the server connection alone is enough:

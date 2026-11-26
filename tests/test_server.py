@@ -61,7 +61,8 @@ async def test_lists_tools_with_examples(e2e):
                           "arcane_disk_board", "arcane_vuln_board",
                           "arcane_project_view", "arcane_template_read", "arcane_template_deploy",
                           "arcane_template_save", "arcane_container_edit", "arcane_container_create",
-                          "arcane_project_file", "arcane_image_build"}
+                          "arcane_project_file", "arcane_image_build", "arcane_env_copy",
+                              "arcane_container_convert", "arcane_container_cutover"}
     assert set(tools["arcane_project_compose"].input_schema["properties"]) == {"project", "compose", "env_id", "confirm"}
     assert set(tools["arcane_project_create"].input_schema["properties"]) == {
         "project", "compose", "env_id", "env_hints", "env_values", "confirm"}
@@ -90,7 +91,7 @@ async def test_playbook_tool_and_prompts(e2e):
     async with Client(server) as c:
         listing = (await c.call_tool("arcane_playbook", {})).structured_content
         names = {p["name"] for p in listing["playbooks"]}
-        assert "arcane-safe-updates" in names and len(names) == 9
+        assert "arcane-safe-updates" in names and len(names) == 10
         one = (await c.call_tool("arcane_playbook", {"name": "arcane-github-deploy"})).structured_content
         assert "needs_confirmation" in (await c.call_tool("arcane_playbook", {"name": "arcane-safe-updates"})).structured_content["playbook"]
         assert not one["playbook"].startswith("---") and "templates/compose.yaml" in one["playbook"]
