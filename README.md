@@ -196,6 +196,7 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `LOGS_ENABLED` | Register the `arcane_logs` tool. Log text can hold secrets that redaction can't recognise, so turn it off if that's a concern | `true` |
 | `LOGS_EXCLUDE` | Comma-separated container names `arcane_logs` must never read (e.g. auth proxies, password managers, databases) | – |
 | `UI_ENABLED` | Render the boards as interactive views (MCP Apps) in hosts that support them. `false` keeps the same read-only board tools but registers them without a view, so every host shows the text answer | `true` |
+| `SKILLS_ENABLED` | Serve the playbooks as MCP skills (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get` and `skill://` resources) in hosts that support it. `false` leaves the extension out; `arcane_playbook` and the prompts stay either way | `true` |
 | `TASKS_ENABLED` | Run long commands (redeploys, builds, pulls, scans, syncs) and `arcane_image_build` as background [MCP tasks](#background-tasks-mcp-tasks) for clients that support them. `false` keeps every call synchronous | `true` |
 | `TASKS_TTL_S` | How long a background task and its result can be polled, counted from when it started (keep it above `LONG_TIMEOUT_S`) | `7200` |
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
@@ -498,11 +499,19 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-env-copy`](skills/arcane-env-copy/SKILL.md) | Copy env values between projects and containers without seeing them; turn a standalone (Unraid) container into a project and switch over |
 | [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
 
-The same files reach Claude three ways, so the server connection alone is enough:
+The same files reach Claude several ways, so the server connection alone is enough:
 
-- **Over MCP (any client, including claude.ai):** the server serves them through `arcane_playbook` and as
-  MCP prompts. The image bundles `skills/`, so there is nothing to install.
-- **Claude plugin (Claude Code / desktop Code tab):** installs all nine as native skills at once.
+- **As MCP skills (hosts that support `io.modelcontextprotocol/skills`):** the server lists every playbook
+  with `skills/list` (name, description, and a manifest with each file's sha256 and size) and serves the
+  files with `resources/read` at `skill://<name>/SKILL.md` (plus `skill://arcane-github-deploy/templates/...`).
+  The host loads a skill only when a job needs it, and it updates with the server. The text is read once
+  from the bundled files at startup; nothing from your homelab (container names, logs, templates) ever goes
+  into a skill. Set `SKILLS_ENABLED=false` to turn this off.
+- **Over MCP (any client, including claude.ai):** the server also serves them through `arcane_playbook` and
+  as MCP prompts, for clients without the skills extension. The image bundles `skills/`, so there is
+  nothing to install.
+- **Claude plugin (Claude Code / desktop Code tab):** installs all of them as native skills at once. In a
+  host that also loads the server's MCP skills you'll see each playbook twice; the plugin is then optional.
   ```
   /plugin marketplace add joshnewman17/arcane-cli-mcp
   /plugin install arcane@arcane-mcp

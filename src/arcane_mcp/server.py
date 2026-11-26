@@ -32,6 +32,7 @@ from .config import ConfigError, Settings, load_settings, write_cli_config
 from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
+from .skills_ext import Skills
 from .screens import disk, updates, vulns
 from .screens import project as project_screen
 from .status import StatusBoard, render_text
@@ -753,10 +754,15 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     _view(PROJECT_VIEW_URI, "arcane_project_view", "Arcane project", PROJECT_DESCRIPTION, "project_view",
           arcane_project_view)
 
+    # Skills over MCP (io.modelcontextprotocol/skills): the same playbook files, listed with skills/list
+    # and read with resources/read, so supporting hosts load one only when a job needs it.
+    # arcane_playbook and the prompts below stay for every other client.
+    extensions: list[Any] = [apps] if settings.ui_enabled else []
+    if settings.skills_enabled and playbooks:
+        extensions.append(Skills(playbooks))
     # MCP tasks (io.modelcontextprotocol/tasks): for clients that declared it, arcane_run's long commands and
     # arcane_image_build return a task once every check has passed, and the client polls tasks/get. Every
     # other client, and every other tool, keeps the synchronous answer. Tasks are bound to the verified caller.
-    extensions: list[Any] = [apps] if settings.ui_enabled else []
     if settings.tasks_enabled:
         def principal(ctx: Any) -> str | None:
             headers = getattr(getattr(ctx, "request", None), "headers", None)
