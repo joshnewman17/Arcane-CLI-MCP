@@ -283,7 +283,7 @@ PAGE_HEADERS = {
                                "frame-ancestors 'none'; base-uri 'none'",
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "X-Robots-Tag": "noindex, nofollow",
@@ -300,7 +300,7 @@ _STYLE = ("body{font:16px/1.45 system-ui,sans-serif;max-width:34rem;margin:2rem 
 
 def page(title: str, body: str) -> str:
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport "
-            f"content='width=device-width,initial-scale=1'><meta name=referrer content=no-referrer>"
+            f"content='width=device-width,initial-scale=1'><meta name=referrer content=same-origin>"
             f"<title>{html.escape(title)}</title><style>{_STYLE}</style></head><body>{body}</body></html>")
 
 
