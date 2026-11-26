@@ -491,7 +491,7 @@ client polls `tasks/get` until the job is done:
 
 A call only becomes a task after every check has passed: the command policy, read-only mode,
 `needs_confirmation` / `confirm=true`, the self-target guard and argument validation all answer inline,
-exactly as before, and nothing is started. The task's result is the same tool result the synchronous call
+exactly as before, and nothing is started. With [approval forms](#approval-forms), the form is answered first and the task starts only after the user approves it; a no, or `approval: "unavailable"`, comes back inline with no task. The task's result is the same tool result the synchronous call
 returns (redacted and size-capped), under `result` in `tasks/get`. `tasks/cancel` stops the arcane-cli process;
 Arcane may still finish work it had already started on its side, and the task says so. Every other tool, every
 client without the extension and older protocol versions keep the synchronous answer.
