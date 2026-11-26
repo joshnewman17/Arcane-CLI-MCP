@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
 import logging
 import os
@@ -12,22 +13,27 @@ import threading
 import time
 from collections.abc import Callable
 from typing import Any, TextIO, TypeVar
+from urllib.parse import parse_qs
 
 import anyio.to_thread
 from mcp.server.apps import Apps, ResourcePermissions
 from mcp.server.mcpserver import Context, MCPServer
-from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from mcp_types import CallToolResult, ElicitResult, InputRequiredResult, TextContent, ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__
 from .access import HEADER as ACCESS_HEADER
 from .access import AccessDenied, AccessVerifier
 from .api import ApiClient
+from .approvals import (
+    Approvals, Ask, NoChannel, _modern, _state, describe_run, describe_tool, elicit, form_request, url_request,
+    url_supported,
+)
 from .audit import AuditLog, Redactor, current_user
 from .cli import CliRunner
 from .compat import Compat
-from .compose_edit import ComposeEditor
+from .compose_edit import ComposeEditor, is_secret_name
 from .config import ConfigError, Settings, load_settings, write_cli_config
 from .docs import DocsClient
 from .logs import LogCollector
@@ -37,6 +43,10 @@ from .screens import disk, updates, vulns
 from .screens import project as project_screen
 from .status import StatusBoard, render_text
 from .envcopy import EnvTools
+from .envfill import (
+    ENTRY_PATH, GONE, MAX_BODY_BYTES, MAX_KEYS, MAX_SETTING_CHARS, PAGE_HEADERS, EnvFill, check_value,
+    entry_form, page, same_origin, submitted_values,
+)
 from .inline import InlineTools
 from .tasks import TaskStore, Tasks
 from .templates import TemplateManager
@@ -112,6 +122,20 @@ Workflow:
   them, use arcane_env_copy: values stay on the server and results show names only. To turn a standalone
   (e.g. Unraid-managed) container into an Arcane project, use arcane_container_convert, then the separately
   confirmed arcane_container_cutover. Read arcane_playbook name="arcane-env-copy" first.
+- Approval forms: on clients that show MCP forms, a change that needs approval is approved by the user in a
+  form the client shows, not in chat. Preview as usual (confirm=false), and when the user wants it, call again
+  with confirm=true: the form opens and the change runs only if they approve it there (deletes ask them to type
+  the name). declined=true means they said no: don't retry unless they ask. approval="unavailable" means this
+  client can't show forms and the server requires them: point the user to the Arcane UI.
+- After creating a project (arcane_project_create, arcane_template_deploy, arcane_container_convert), fill its
+  CHANGE_ME values with arcane_env_fill: kind="settings" for ports, time zone, tags and other non-secret values,
+  kind="secrets" for passwords and keys. Secrets are typed by the user on a one-time page or in the Arcane UI,
+  never in the chat. Read arcane_playbook name="arcane-approvals-and-env-fill".
+"""
+
+APPROVAL_NOTE = """
+On clients that show MCP forms, confirm=true doesn't run the change by itself: a form asks the user, and it
+runs only if they approve it there (declined=true: they said no, don't retry unless they ask).
 """
 
 PLAYBOOK_DESCRIPTION = """\
@@ -629,6 +653,29 @@ Examples:
 - {"project": "mealie", "env_id": "homelab", "container": "mealie", "tail": 200}
 """
 
+ENV_FILL_DESCRIPTION = """\
+Fill a project's unfilled (CHANGE_ME) .env values, with the user typing them, not you.
+
+- kind="settings" (default): non-secret values such as ports, TZ, PUID/PGID, domains, host paths and image
+  tags. On clients that show MCP forms the user gets a form with one box per setting; pass `values` with
+  sensible suggestions and they appear prefilled. Elsewhere pass every value in `values`: the result is a
+  preview (needs_confirmation=true), and after the user approves call again with confirm=true. Names that look
+  like credentials are refused here: use kind="secrets".
+- kind="secrets": passwords, tokens, API keys. NEVER ask the user for them in chat and never pass them as
+  arguments. Where the client supports it, the user gets a one-time link (it works once and expires in about
+  10 minutes) to a page on this server where they type them; the values go straight into the .env and you
+  only ever see names. Otherwise the result gives `fill_in_ui`, the project's page in the Arcane UI, for the
+  user to fill them there. pending=true means the page is open: call again with kind="secrets" after the user
+  says they've saved it, to see what's still unfilled.
+- `keys` limits it to some names (default: every unfilled one of that kind). Results show names only,
+  never values. The project is not redeployed: ask the user before arcane_run ['projects', 'redeploy', ...].
+- The MCP server's own project, and read-only mode, are refused.
+
+Examples:
+- {"project": "paperless", "values": {"TZ": "Europe/Berlin", "PAPERLESS_PORT": "8010"}}
+- {"project": "paperless", "kind": "secrets"}
+"""
+
 ENV_DESCRIPTION = """\
 List Arcane environments (Docker hosts) as a small payload of {id, name, status}, plus the server's
 default env_id. Call this first and pass the chosen id (or the environment's name) as `env_id` to
@@ -683,6 +730,38 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         token = current_user.set((headers or {}).get(USER_HEADER) or None)
         try:
             return fn()
+        finally:
+            current_user.reset(token)
+
+    approvals = Approvals(settings.approval_forms, audit)
+    env_fill = EnvFill(env_tools, redactor, audit)
+
+    def with_fill_hint(result: Any, project: str) -> Any:
+        """After a project is created with CHANGE_ME values, point to arcane_env_fill."""
+        if not isinstance(result, dict) or not result.get("ok") or settings.readonly:
+            return result
+        names = [n for n in result.get("placeholders") or [] if isinstance(n, str)]
+        if not names:
+            return result
+        found = {kind: [n for n in names if is_secret_name(n) == (kind == "secrets")]
+                 for kind in ("settings", "secrets")}
+        how = " and ".join(f'kind="{kind}" for {", ".join(keys)}' for kind, keys in found.items() if keys)
+        hint = (f"Instead of the Arcane UI, the user can fill them with arcane_env_fill "
+                f"(project={project!r}): {how}. Secrets are typed by the user, never in the chat.")
+        return {**result, "message": f"{result.get('message') or ''} {hint}".strip()}
+
+    async def off_loop(ctx: Context | None, fn: Callable[[], T]) -> T:
+        return await anyio.to_thread.run_sync(lambda: as_caller(ctx, fn))
+
+    async def gated(ctx: Context | None, tool: str, confirm: bool, call: Callable[[bool], dict[str, Any]],
+                    describe: Callable[[dict[str, Any]], Ask], allow_self: bool = False,
+                    ) -> dict[str, Any] | InputRequiredResult:
+        """A write tool's call, approved in a form where the client shows one (see approvals.py)."""
+        user = as_caller(ctx, current_user.get)
+        token = current_user.set(user)
+        try:
+            return await approvals.gate(ctx, tool, confirm, call, describe, allow_self,
+                                        run=lambda fn: off_loop(ctx, fn))
         finally:
             current_user.reset(token)
 
@@ -778,19 +857,20 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     @mcp.tool(
         name="arcane_run",
-        description=RUN_DESCRIPTION,
+        description=RUN_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Run arcane-cli", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_run(args: list[str], env_id: str | None = None, confirm: bool = False,
+    async def arcane_run(args: list[str], env_id: str | None = None, confirm: bool = False,
                    compact: bool = True, allow_self: bool = False, exclude_types: list[str] | None = None,
                    filter_state: str | None = None, filter_has_update: bool | None = None,
                    filter_project: str | None = None, name_contains: str | None = None,
-                   ctx: Context | None = None) -> dict[str, Any]:
+                   ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
         filters = {"state": filter_state, "has_update": filter_has_update, "project": filter_project,
                    "name_contains": name_contains}
-        return as_caller(ctx, lambda: runner.run(args, env_id=env_id, confirm=confirm, compact=compact,
-                                                 allow_self=allow_self, exclude_types=exclude_types,
-                                                 filters=filters))
+        return await gated(ctx, "arcane_run", confirm,
+                           lambda c: runner.run(args, env_id=env_id, confirm=c, compact=compact,
+                                                allow_self=allow_self, exclude_types=exclude_types, filters=filters),
+                           describe_run(args, allow_self), allow_self=allow_self)
 
     @mcp.tool(
         name="arcane_cli_help",
@@ -811,138 +891,407 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     @mcp.tool(
         name="arcane_project_compose",
-        description=COMPOSE_DESCRIPTION,
+        description=COMPOSE_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Read or replace a project's compose file", destructive_hint=True,
                                     open_world_hint=False),
     )
-    def arcane_project_compose(project: str, compose: str | None = None, env_id: str | None = None,
-                               confirm: bool = False, ctx: Context | None = None) -> dict[str, Any]:
+    async def arcane_project_compose(project: str, compose: str | None = None, env_id: str | None = None,
+                                     confirm: bool = False,
+                                     ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
         if compose is None:
-            return as_caller(ctx, lambda: compose_editor.read(project, env_id))
-        return as_caller(ctx, lambda: compose_editor.write(project, compose, env_id, confirm))
+            return await off_loop(ctx, lambda: compose_editor.read(project, env_id))
+        return await gated(ctx, "arcane_project_compose", confirm,
+                           lambda c: compose_editor.write(project, compose, env_id, c),
+                           describe_tool("arcane_project_compose", project=project))
 
     @mcp.tool(
         name="arcane_project_create",
-        description=CREATE_DESCRIPTION,
+        description=CREATE_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Create a project", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_project_create(project: str, compose: str, env_id: str | None = None,
-                              env_hints: dict[str, str] | None = None, env_values: dict[str, str] | None = None,
-                              confirm: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: compose_editor.create(project, compose, env_id, env_hints, env_values,
-                                                            confirm))
+    async def arcane_project_create(project: str, compose: str, env_id: str | None = None,
+                                    env_hints: dict[str, str] | None = None,
+                                    env_values: dict[str, str] | None = None, confirm: bool = False,
+                                    ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return with_fill_hint(await gated(
+            ctx, "arcane_project_create", confirm,
+            lambda c: compose_editor.create(project, compose, env_id, env_hints, env_values, c),
+            describe_tool("arcane_project_create", project=project)), project)
 
     @mcp.tool(
         name="arcane_template_read",
         description=TEMPLATE_READ_DESCRIPTION,
         annotations=ToolAnnotations(title="Read templates", read_only_hint=True, open_world_hint=False),
     )
-    def arcane_template_read(template: str | None = None, search: str | None = None,
+    async def arcane_template_read(template: str | None = None, search: str | None = None,
                              ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: template_manager.read(template, search))
+        return await off_loop(ctx, lambda: template_manager.read(template, search))
 
     @mcp.tool(
         name="arcane_template_deploy",
-        description=TEMPLATE_DEPLOY_DESCRIPTION,
+        description=TEMPLATE_DEPLOY_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Create a project from a template", destructive_hint=True,
                                     open_world_hint=False),
     )
-    def arcane_template_deploy(template: str, project: str, env_id: str | None = None,
-                               env_hints: dict[str, str] | None = None, env_values: dict[str, str] | None = None,
-                               confirm: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: template_manager.deploy(template, project, env_id, env_hints, env_values,
-                                                              confirm))
+    async def arcane_template_deploy(template: str, project: str, env_id: str | None = None,
+                                     env_hints: dict[str, str] | None = None,
+                                     env_values: dict[str, str] | None = None, confirm: bool = False,
+                                     ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return with_fill_hint(await gated(
+            ctx, "arcane_template_deploy", confirm,
+            lambda c: template_manager.deploy(template, project, env_id, env_hints, env_values, c),
+            describe_tool("arcane_template_deploy", project=project, template=template)), project)
 
     @mcp.tool(
         name="arcane_template_save",
-        description=TEMPLATE_SAVE_DESCRIPTION,
+        description=TEMPLATE_SAVE_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Save a template", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_template_save(compose: str, name: str | None = None, description: str | None = None,
-                             template: str | None = None, env_hints: dict[str, str] | None = None,
-                             env_values: dict[str, str] | None = None, confirm: bool = False,
-                             ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: template_manager.save(compose, name, description, template, env_hints,
-                                                            env_values, confirm))
+    async def arcane_template_save(compose: str, name: str | None = None, description: str | None = None,
+                                   template: str | None = None, env_hints: dict[str, str] | None = None,
+                                   env_values: dict[str, str] | None = None, confirm: bool = False,
+                                   ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_template_save", confirm,
+                           lambda c: template_manager.save(compose, name, description, template, env_hints,
+                                                           env_values, c),
+                           describe_tool("arcane_template_save", name=name, template=template))
 
     @mcp.tool(
         name="arcane_container_edit",
-        description=CONTAINER_EDIT_DESCRIPTION,
+        description=CONTAINER_EDIT_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Edit a container", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_container_edit(container: str, changes: dict[str, Any] | None = None,
-                              env_set: dict[str, str] | None = None, env_unset: list[str] | None = None,
-                              env_id: str | None = None, confirm: bool = False,
-                              ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: inline.container_edit(container, changes, env_set, env_unset, env_id, confirm))
+    async def arcane_container_edit(container: str, changes: dict[str, Any] | None = None,
+                                    env_set: dict[str, str] | None = None, env_unset: list[str] | None = None,
+                                    env_id: str | None = None, confirm: bool = False,
+                                    ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_container_edit", confirm,
+                           lambda c: inline.container_edit(container, changes, env_set, env_unset, env_id, c),
+                           describe_tool("arcane_container_edit", container=container))
 
     @mcp.tool(
         name="arcane_container_create",
-        description=CONTAINER_CREATE_DESCRIPTION,
+        description=CONTAINER_CREATE_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Create a container", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_container_create(spec: dict[str, Any], env_id: str | None = None, confirm: bool = False,
-                                ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: inline.container_create(spec, env_id, confirm))
+    async def arcane_container_create(spec: dict[str, Any], env_id: str | None = None, confirm: bool = False,
+                                      ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_container_create", confirm,
+                           lambda c: inline.container_create(spec, env_id, c),
+                           describe_tool("arcane_container_create",
+                                         container=spec.get("name") if isinstance(spec, dict) else None))
 
     @mcp.tool(
         name="arcane_project_file",
-        description=PROJECT_FILE_DESCRIPTION,
+        description=PROJECT_FILE_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Project files", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_project_file(project: str, file: str | None = None, content: str | None = None,
-                            env_id: str | None = None, confirm: bool = False,
-                            ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: inline.project_file(project, file, content, env_id, confirm))
+    async def arcane_project_file(project: str, file: str | None = None, content: str | None = None,
+                                  env_id: str | None = None, confirm: bool = False,
+                                  ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        if content is None:
+            return await off_loop(ctx, lambda: inline.project_file(project, file, content, env_id, confirm))
+        return await gated(ctx, "arcane_project_file", confirm,
+                           lambda c: inline.project_file(project, file, content, env_id, c),
+                           describe_tool("arcane_project_file", project=project))
 
     @mcp.tool(
         name="arcane_image_build",
-        description=IMAGE_BUILD_DESCRIPTION,
+        description=IMAGE_BUILD_DESCRIPTION + APPROVAL_NOTE,
         annotations=ToolAnnotations(title="Build an image", destructive_hint=True, open_world_hint=False),
     )
-    def arcane_image_build(dockerfile: str, tags: list[str], context: str | None = None,
-                           project: str | None = None, build_args: dict[str, str] | None = None,
-                           target: str | None = None, no_cache: bool = False, pull: bool = False,
-                           env_id: str | None = None, confirm: bool = False,
-                           ctx: Context | None = None) -> dict[str, Any]:
-        return as_caller(ctx, lambda: inline.image_build(dockerfile, tags, context, project, build_args, target,
-                                                         no_cache, pull, env_id, confirm))
+    async def arcane_image_build(dockerfile: str, tags: list[str], context: str | None = None,
+                                 project: str | None = None, build_args: dict[str, str] | None = None,
+                                 target: str | None = None, no_cache: bool = False, pull: bool = False,
+                                 env_id: str | None = None, confirm: bool = False,
+                                 ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_image_build", confirm,
+                           lambda c: inline.image_build(dockerfile, tags, context, project, build_args, target,
+                                                        no_cache, pull, env_id, c),
+                           describe_tool("arcane_image_build"))
 
     if settings.env_copy_enabled:
         @mcp.tool(
             name="arcane_env_copy",
-            description=ENV_COPY_DESCRIPTION,
+            description=ENV_COPY_DESCRIPTION + APPROVAL_NOTE,
             annotations=ToolAnnotations(title="Copy env values", destructive_hint=True, open_world_hint=False),
         )
-        def arcane_env_copy(source: dict[str, str], target: dict[str, str], keys: list[str] | None = None,
-                            all_keys: bool = False, exclude: list[str] | None = None,
-                            overwrite: bool | list[str] = False, env_id: str | None = None,
-                            target_env_id: str | None = None, confirm: bool = False,
-                            ctx: Context | None = None) -> dict[str, Any]:
-            return as_caller(ctx, lambda: env_tools.copy(source, target, keys, all_keys, exclude, overwrite,
-                                                         env_id, target_env_id, confirm))
+        async def arcane_env_copy(source: dict[str, str], target: dict[str, str], keys: list[str] | None = None,
+                                  all_keys: bool = False, exclude: list[str] | None = None,
+                                  overwrite: bool | list[str] = False, env_id: str | None = None,
+                                  target_env_id: str | None = None, confirm: bool = False,
+                                  ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+            return await gated(ctx, "arcane_env_copy", confirm,
+                               lambda c: env_tools.copy(source, target, keys, all_keys, exclude, overwrite,
+                                                        env_id, target_env_id, c),
+                               describe_tool("arcane_env_copy", source=source, target=target))
 
         @mcp.tool(
             name="arcane_container_convert",
-            description=CONTAINER_CONVERT_DESCRIPTION,
+            description=CONTAINER_CONVERT_DESCRIPTION + APPROVAL_NOTE,
             annotations=ToolAnnotations(title="Convert a container to a project", destructive_hint=False,
                                         open_world_hint=False),
         )
-        def arcane_container_convert(container: str, project: str, service: str | None = None,
-                                     env_id: str | None = None, confirm: bool = False,
-                                     ctx: Context | None = None) -> dict[str, Any]:
-            return as_caller(ctx, lambda: env_tools.convert(container, project, service, env_id, confirm))
+        async def arcane_container_convert(container: str, project: str, service: str | None = None,
+                                           env_id: str | None = None, confirm: bool = False,
+                                           ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+            return with_fill_hint(await gated(
+                ctx, "arcane_container_convert", confirm,
+                lambda c: env_tools.convert(container, project, service, env_id, c),
+                describe_tool("arcane_container_convert", container=container, project=project)), project)
 
         @mcp.tool(
             name="arcane_container_cutover",
-            description=CONTAINER_CUTOVER_DESCRIPTION,
+            description=CONTAINER_CUTOVER_DESCRIPTION + APPROVAL_NOTE,
             annotations=ToolAnnotations(title="Switch a container to its project", destructive_hint=True,
                                         open_world_hint=False),
         )
-        def arcane_container_cutover(container: str, project: str, env_id: str | None = None,
-                                     rollback: bool = False, confirm: bool = False,
-                                     ctx: Context | None = None) -> dict[str, Any]:
-            return as_caller(ctx, lambda: env_tools.cutover(container, project, env_id, rollback, confirm))
+        async def arcane_container_cutover(container: str, project: str, env_id: str | None = None,
+                                           rollback: bool = False, confirm: bool = False,
+                                           ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+            return await gated(ctx, "arcane_container_cutover", confirm,
+                               lambda c: env_tools.cutover(container, project, env_id, rollback, c),
+                               describe_tool("arcane_container_cutover", container=container, project=project,
+                                             rollback=rollback))
+
+    @mcp.tool(
+        name="arcane_env_fill",
+        description=ENV_FILL_DESCRIPTION,
+        annotations=ToolAnnotations(title="Fill a project's .env values", destructive_hint=False,
+                                    open_world_hint=False),
+    )
+    async def arcane_env_fill(project: str, kind: str = "settings", keys: list[str] | None = None,
+                              values: dict[str, str] | None = None, env_id: str | None = None,
+                              confirm: bool = False,
+                              ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        plan = await off_loop(ctx, lambda: env_fill.plan(project, env_id, kind, keys, values))
+        if not plan.get("ok"):
+            return plan
+        user = as_caller(ctx, current_user.get)
+        token = current_user.set(user)
+        try:
+            if kind == "secrets":
+                return await fill_secrets(ctx, plan, user)
+            return await fill_settings(ctx, plan, values or {}, confirm)
+        finally:
+            current_user.reset(token)
+
+    def _plan_out(plan: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        base = {k: plan[k] for k in ("project", "env_id") if k in plan}
+        for k in ("unfilled_settings", "unfilled_secrets"):
+            if plan.get(k):
+                base[k] = plan[k]
+        return {**base, **extra}
+
+    async def fill_settings(ctx: Context | None, plan: dict[str, Any], values: dict[str, str],
+                            confirm: bool) -> dict[str, Any] | InputRequiredResult:
+        project, env, wanted = plan["project"], plan["env_id"], plan["keys"]
+        if not wanted:
+            more = (" Secrets still unfilled: " + ", ".join(plan["unfilled_secrets"]) + ' (use kind="secrets").'
+                    if plan.get("unfilled_secrets") else "")
+            return _plan_out(plan, ok=True, unchanged=True,
+                             message=f"No unfilled settings in project {project}'s .env.{more}")
+        if approvals.uses_forms(ctx):
+            props: dict[str, Any] = {}
+            for k in wanted:
+                field: dict[str, Any] = {"type": "string", "title": k, "maxLength": MAX_SETTING_CHARS}
+                if k in plan["values"]:
+                    field["default"] = plan["values"][k]
+                if k in plan.get("present", []):
+                    field["description"] = "Already set: leave empty to keep the current value."
+                props[k] = field
+            ask = Ask(f"Settings for project {project}", [
+                f"Environment: {env}", "These go into the project's .env. Leave a box empty to keep it as it is.",
+                "Passwords and keys are not entered here."])
+            try:
+                answer = await elicit(ctx, "settings", form_request(ask.message(), {"type": "object",
+                                                                                    "properties": props}))
+            except NoChannel:
+                answer = None
+            if isinstance(answer, InputRequiredResult):
+                return answer
+            if isinstance(answer, ElicitResult):
+                if answer.action != "accept":
+                    audit.record(tool="arcane_env_fill", action="approval", outcome="declined", form=answer.action,
+                                 project=project)
+                    return _plan_out(plan, ok=False, declined=True, approval="form",
+                                     message="The user closed the settings form, so nothing was changed. Don't ask "
+                                             "again unless they bring it up.")
+                content = answer.content or {}
+                updates = {k: v for k, v in content.items() if k in wanted and isinstance(v, str) and v.strip()}
+                problems = [p for k, v in updates.items() if (p := check_value(k, v.strip(), MAX_SETTING_CHARS))]
+                if problems:
+                    return _plan_out(plan, ok=False, approval="form", error="; ".join(problems))
+                if not updates:
+                    return _plan_out(plan, ok=True, unchanged=True, approval="form",
+                                     message="The user left every box empty, so nothing was changed.")
+                updates = {k: v.strip() for k, v in updates.items()}
+                result = await off_loop(ctx, lambda: env_fill.write(project, env, updates, "settings", "form"))
+                return _filled(result, plan, approval="form")
+        if approvals.mode == "required" and ctx is not None:
+            return _plan_out(plan, ok=False, approval="unavailable", keys=wanted,
+                             message="APPROVAL_FORMS=required and this client can't show forms: fill these in the "
+                                     "Arcane UI.")
+        missing = [k for k in wanted if k not in plan["values"]]
+        if missing:
+            return _plan_out(plan, ok=False, keys=wanted, missing=missing, message=(
+                "Ask the user for these settings (not passwords or keys), then call again with every value in "
+                f"`values`: {', '.join(missing)}."))
+        updates = {k: plan["values"][k] for k in wanted}
+        if not confirm:
+            audit.record(tool="arcane_env_fill", action="write", project=project, env_id=env, kind="settings",
+                         keys=sorted(updates), outcome="needs_confirmation")
+            return _plan_out(plan, ok=False, needs_confirmation=True, values=updates, message=(
+                "Nothing was changed. Show the user these values and ask them to approve, then call again with the "
+                "same arguments and confirm=true."))
+        result = await off_loop(ctx, lambda: env_fill.write(project, env, updates, "settings", "confirm"))
+        return _filled(result, plan)
+
+    def _filled(result: dict[str, Any], plan: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        if not result.get("ok"):
+            return {**result, **extra}
+        project = plan["project"]
+        still = result.get("env_unfilled")
+        tail_ = ("Still CHANGE_ME: " + ", ".join(still) + "." if still else
+                 "Nothing is left as CHANGE_ME." if still is not None else "")
+        return {**result, **extra, "message": (
+            f"Wrote {len(result.get('written') or [])} value(s) into project {project}'s .env. {tail_} The project "
+            f"is not redeployed: with the user's OK, arcane_run ['projects', 'up' (or 'redeploy'), '{project}'].")}
+
+    def _link_report(link: Any, plan: dict[str, Any], ui: str) -> dict[str, Any]:
+        if link is None or link.status in ("expired", "revoked"):
+            return _plan_out(plan, ok=False, expired=True, fill_in_ui=ui, message=(
+                "The secure link expired or was replaced before it was used, so nothing was changed. Call again "
+                "with kind=\"secrets\" for a new one, or have the user fill the values in the Arcane UI."))
+        if link.status == "written":
+            return _filled({"ok": True, "project": link.project, "env_id": link.env, "written": link.written,
+                            "env_unfilled": link.env_unfilled}, plan, approval="link")
+        if link.status == "failed":
+            return _plan_out(plan, ok=False, approval="link", fill_in_ui=ui,
+                             error=link.error or "writing the .env failed")
+        minutes = max(1, int((link.expires - env_fill.links.clock()) // 60) + 1)
+        return _plan_out(plan, ok=True, pending=True, approval="link", keys=link.keys, message=(
+            f"The user has a one-time page open for {', '.join(link.keys)} (it expires in about {minutes} "
+            "minute(s)). When they say they've saved it, call arcane_env_fill again with kind=\"secrets\" to see "
+            "what's still unfilled. Don't ask them for the values in chat."))
+
+    async def fill_secrets(ctx: Context | None, plan: dict[str, Any],
+                           user: str | None) -> dict[str, Any] | InputRequiredResult:
+        project, env, wanted = plan["project"], plan["env_id"], plan["keys"]
+        ui = env_fill.ui_link(env, plan["project_id"])
+        if not wanted:
+            more = (" Settings still unfilled: " + ", ".join(plan["unfilled_settings"]) + "."
+                    if plan.get("unfilled_settings") else "")
+            return _plan_out(plan, ok=True, unchanged=True,
+                             message=f"No unfilled secrets in project {project}'s .env.{more}")
+        usable = (approvals.mode != "off" and ctx is not None and bool(settings.public_url) and url_supported(ctx))
+        if usable:
+            modern = _modern(ctx)
+            if modern:
+                previous = _state(ctx).get("link")
+                answer = (ctx.input_responses or {}).get("secret")
+                if isinstance(previous, str) and isinstance(answer, ElicitResult):
+                    return _after_link(env_fill.links.get(previous), answer, plan, ui)
+            try:
+                link, secret = env_fill.links.create(project, env, wanted, user)
+            except ValueError as exc:
+                return _plan_out(plan, ok=False, fill_in_ui=ui, error=str(exc))
+            audit.record(tool="arcane_env_fill", action="link", project=project, env_id=env, kind="secrets",
+                         keys=wanted, link=link.short, outcome="created")
+            message = Ask(f"Enter secrets for project {project}", [
+                f"Opens a one-time page on this MCP server for: {', '.join(wanted)}.",
+                "What you type there goes straight into the project's .env; the assistant never sees it.",
+                f"The link works once and expires in about {max(1, settings.secret_link_ttl_s // 60)} minute(s)."]
+                          ).message()
+            request = url_request(message, env_fill.entry_url(secret), link.id)
+            del secret
+            if modern:
+                return InputRequiredResult(input_requests={"secret": request},
+                                           request_state=json.dumps({"v": 1, "link": link.id}))
+            try:
+                answer = await elicit(ctx, "secret", request)
+            except NoChannel:
+                env_fill.links.revoke(link.id)
+            else:
+                if isinstance(answer, ElicitResult):
+                    return _after_link(env_fill.links.get(link.id), answer, plan, ui)
+        return _plan_out(plan, ok=False, needs_user=True, keys=wanted, fill_in_ui=ui, message=(
+            f"Secrets are typed by the user, not in this chat. Ask them to open {ui} (project {project} in "
+            f"the Arcane UI), edit the .env and replace CHANGE_ME for: {', '.join(wanted)}. Then check with "
+            "arcane_project_compose (env_unfilled) before deploying."))
+
+    def _after_link(link: Any, answer: ElicitResult, plan: dict[str, Any], ui: str) -> dict[str, Any]:
+        if answer.action != "accept":
+            if link is not None:
+                env_fill.links.revoke(link.id)
+            audit.record(tool="arcane_env_fill", action="link", project=plan["project"], kind="secrets",
+                         link=link.short if link else None, outcome="declined", form=answer.action)
+            return _plan_out(plan, ok=False, declined=True, approval="link", fill_in_ui=ui, message=(
+                "The user didn't open the secure page, so nothing was changed. They can fill the values in the "
+                "Arcane UI instead. Don't ask them for the values in chat."))
+        return _link_report(link, plan, ui)
+
+    if settings.public_url:
+        @mcp.custom_route(ENTRY_PATH + "{token}", methods=["GET", "POST"], include_in_schema=False)
+        async def env_entry(request: Request) -> Response:
+            return await secret_page(request)
+
+    async def secret_page(request: Request) -> Response:
+        """The one-time page where the user types secrets into a project's .env (see envfill.py)."""
+        secret = request.path_params.get("token", "")
+        who = request.headers.get(USER_HEADER) or None
+
+        def reply(body: str, status: int = 200) -> Response:
+            return HTMLResponse(body, status_code=status, headers=PAGE_HEADERS)
+
+        link = env_fill.links.peek(secret)
+        if link is None or (link.user is not None and link.user != who):
+            return reply(GONE, 410)
+        minutes = max(1, int((link.expires - env_fill.links.clock()) // 60) + 1)
+        if request.method == "GET":
+            return reply(entry_form(link, minutes))
+        if not same_origin(request.headers.get("origin"), settings.public_url):
+            return reply(page("Not allowed", "<h1>This form can only be sent from its own page</h1>"), 403)
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/x-www-form-urlencoded":
+            return reply(page("Not allowed", "<h1>Unexpected form encoding</h1>"), 415)
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                return reply(page("Too large", "<h1>That was too much text</h1>"), 413)
+        try:
+            form = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=MAX_KEYS * 2)
+        except (UnicodeDecodeError, ValueError):
+            return reply(page("Not allowed", "<h1>The form couldn't be read</h1>"), 400)
+        updates, problems = submitted_values(link, form)
+        if problems:
+            items = "".join(f"<li>{html.escape(p)}</li>" for p in problems)
+            return reply(entry_form(link, minutes).replace("<form", f"<ul>{items}</ul><form", 1), 400)
+        link = env_fill.links.consume(secret)
+        if link is None:
+            return reply(GONE, 410)
+        if not updates:
+            link.status, link.written, link.env_unfilled = "written", [], None
+            return reply(page("Nothing saved", "<h1>Nothing was changed</h1><p>Every box was empty. You can "
+                                               "close this tab.</p>"))
+        token = current_user.set(who or link.user)
+        try:
+            result = await anyio.to_thread.run_sync(lambda: env_fill.write(
+                link.project, link.env, updates, "secrets", "link", seal=list(updates.values())))
+        finally:
+            current_user.reset(token)
+            updates.clear()
+        if not result.get("ok"):
+            link.status, link.error = "failed", result.get("error")
+            return reply(page("Not saved", "<h1>The values were not saved</h1><p>" + html.escape(
+                str(result.get("error") or "")) + "</p><p>This link is used up. Fill the values in the Arcane UI, "
+                "or ask the assistant for a new link.</p>"), 502)
+        link.status, link.written, link.env_unfilled = "written", result.get("written") or [], result.get(
+            "env_unfilled")
+        names = ", ".join(html.escape(n) for n in link.written)
+        return reply(page("Saved", f"<h1>Saved to {html.escape(link.project)}'s .env</h1><p>{names}</p><p>You "
+                                   "can close this tab and tell the assistant you're done. Redeploy the project "
+                                   "for running containers to see the new values.</p>"))
 
     @mcp.tool(
         name="arcane_environments",
@@ -1009,7 +1358,7 @@ async def _deny(send: Any, status: int, www_authenticate: bytes | None = None) -
 
 
 class AuthMiddleware:
-    """Authenticate every request except /healthz.
+    """Authenticate every request except /healthz (and, in bearer mode, the one-time /env-entry/ pages).
 
     - Cloudflare Access mode (``verifier`` set): require a valid ``Cf-Access-Jwt-Assertion`` JWT.
       The bearer token is not consulted; Claude's OAuth token is handled by Access.
@@ -1028,6 +1377,11 @@ class AuthMiddleware:
         if scope["type"] != "http" or scope.get("path") == "/healthz":
             await self.app(scope, receive, send)
             return
+        path = str(scope.get("path") or "")
+        # The one-time secret-entry page: its path holds a capability token, so it is never logged, and in
+        # bearer mode (where a browser can't send the MCP token) the token in the path is the credential.
+        entry = path.startswith(ENTRY_PATH)
+        shown = ENTRY_PATH + "…" if entry else path
         user_header = USER_HEADER.encode()
         headers = [(k, v) for k, v in scope.get("headers") or [] if k.lower() != user_header]
         lookup = {k.lower(): v for k, v in headers}
@@ -1037,12 +1391,12 @@ class AuthMiddleware:
             try:
                 identity = await anyio.to_thread.run_sync(self._verifier.verify, assertion)
             except AccessDenied as exc:
-                log.warning("rejected request to %s: %s", scope.get("path"), exc)
+                log.warning("rejected request to %s: %s", shown, exc)
                 await _deny(send, 401)
                 return
             if identity.email:
                 headers.append((user_header, identity.email.encode()))
-        elif self._token is not None:
+        elif self._token is not None and not entry:
             scheme, _, value = lookup.get(b"authorization", b"").partition(b" ")
             if scheme.lower() != b"bearer" or not hmac.compare_digest(value.strip(), self._token):
                 await _deny(send, 401, b'Bearer realm="arcane-cli-mcp"')

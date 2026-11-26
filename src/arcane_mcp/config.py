@@ -96,6 +96,15 @@ class Settings:
     # arcane_env_copy / arcane_container_convert / arcane_container_cutover: move env values between
     # projects and containers server-side (values never reach the agent). Off, the three tools aren't offered.
     env_copy_enabled: bool = True
+    # Approval forms (MCP elicitation) for writes the policy marks for confirmation: auto (a form where the
+    # client supports one, the confirm=true flow elsewhere), required (a form or nothing) or off.
+    approval_forms: str = "auto"
+    # The MCP's own public base URL (the tunnel hostname, e.g. https://arcane-mcp.example.com). Needed for the
+    # one-time secret-entry links of arcane_env_fill; without it secrets are filled in the Arcane UI.
+    public_url: str | None = None
+    # Where people open Arcane in a browser, for links into its UI (defaults to ARCANE_URL).
+    arcane_ui_url: str | None = None
+    secret_link_ttl_s: int = 600
     # arcane_docs: reads the upstream docs repository on GitHub (outbound internet needed).
     docs_enabled: bool = True
     docs_cache_ttl_s: int = 3600
@@ -170,6 +179,16 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     if cli_generation not in ("auto", "2", "3"):
         raise ConfigError("ARCANE_CLI_GENERATION must be auto, 2 or 3")
 
+    approval_forms = env.get("APPROVAL_FORMS", "auto").strip().lower() or "auto"
+    if approval_forms not in ("auto", "required", "off"):
+        raise ConfigError("APPROVAL_FORMS must be auto, required or off")
+    public_url = env.get("PUBLIC_URL", "").strip().rstrip("/") or None
+    if public_url and not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?", public_url):
+        raise ConfigError("PUBLIC_URL must be a plain http(s) URL such as https://arcane-mcp.example.com")
+    ui_url = env.get("ARCANE_UI_URL", "").strip().rstrip("/") or None
+    if ui_url and not ui_url.startswith(("http://", "https://")):
+        raise ConfigError("ARCANE_UI_URL must start with http:// or https://")
+
     docs_repo = env.get("DOCS_REPO", "getarcaneapp/website").strip() or "getarcaneapp/website"
     docs_ref = env.get("DOCS_REF", "main").strip() or "main"
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", docs_repo):
@@ -210,6 +229,10 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         tasks_enabled=_bool(env.get("TASKS_ENABLED"), default=True),
         tasks_ttl_s=_int("TASKS_TTL_S", env.get("TASKS_TTL_S"), 7200),
         env_copy_enabled=_bool(env.get("ENV_COPY_ENABLED"), default=True),
+        approval_forms=approval_forms,
+        public_url=public_url,
+        arcane_ui_url=ui_url,
+        secret_link_ttl_s=_int("SECRET_LINK_TTL_S", env.get("SECRET_LINK_TTL_S"), 600),
         docs_enabled=_bool(env.get("DOCS_ENABLED"), default=True),
         docs_cache_ttl_s=_int("DOCS_CACHE_TTL_S", env.get("DOCS_CACHE_TTL_S"), 3600),
         docs_repo=docs_repo,
