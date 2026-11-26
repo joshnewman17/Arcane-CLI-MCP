@@ -394,10 +394,10 @@ class ComposeEditor:
 
     def create(self, project: str, compose: str, env_id: str | None = None,
                env_hints: dict[str, str] | None = None, env_values: dict[str, str] | None = None,
-               confirm: bool = False) -> dict[str, Any]:
+               confirm: bool = False, audit_extra: dict[str, Any] | None = None) -> dict[str, Any]:
         started = time.monotonic()
         audit: dict[str, Any] = {"tool": "arcane_project_create", "action": "create", "project": project,
-                                 "env_id": env_id, "confirm": confirm}
+                                 "env_id": env_id, "confirm": confirm, **(audit_extra or {})}
         if self.settings.readonly:
             self.audit.record(**audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True,

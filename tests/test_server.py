@@ -59,10 +59,17 @@ async def test_lists_tools_with_examples(e2e):
                           "arcane_project_compose", "arcane_project_create", "arcane_logs", "arcane_playbook",
                           "arcane_docs", "arcane_status_board", "arcane_updates_board",
                           "arcane_disk_board", "arcane_vuln_board",
-                          "arcane_project_view"}
+                          "arcane_project_view", "arcane_template_read", "arcane_template_deploy",
+                          "arcane_template_save"}
     assert set(tools["arcane_project_compose"].input_schema["properties"]) == {"project", "compose", "env_id", "confirm"}
     assert set(tools["arcane_project_create"].input_schema["properties"]) == {
         "project", "compose", "env_id", "env_hints", "env_values", "confirm"}
+    assert set(tools["arcane_template_read"].input_schema["properties"]) == {"template", "search"}
+    assert set(tools["arcane_template_deploy"].input_schema["properties"]) == {
+        "template", "project", "env_id", "env_hints", "env_values", "confirm"}
+    assert set(tools["arcane_template_save"].input_schema["properties"]) == {
+        "compose", "name", "description", "template", "env_hints", "env_values", "confirm"}
+    assert tools["arcane_template_read"].annotations.read_only_hint is True
     for t in tools.values():
         assert "Example" in t.description or t.name == "arcane_playbook"
     assert "openapi.json" in tools["arcane_api_get"].description
@@ -74,7 +81,7 @@ async def test_playbook_tool_and_prompts(e2e):
     async with Client(server) as c:
         listing = (await c.call_tool("arcane_playbook", {})).structured_content
         names = {p["name"] for p in listing["playbooks"]}
-        assert "arcane-safe-updates" in names and len(names) == 7
+        assert "arcane-safe-updates" in names and len(names) == 8
         one = (await c.call_tool("arcane_playbook", {"name": "arcane-github-deploy"})).structured_content
         assert "needs_confirmation" in (await c.call_tool("arcane_playbook", {"name": "arcane-safe-updates"})).structured_content["playbook"]
         assert not one["playbook"].startswith("---") and "templates/compose.yaml" in one["playbook"]

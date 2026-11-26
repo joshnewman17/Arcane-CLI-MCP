@@ -35,6 +35,7 @@ from .playbooks import Playbooks
 from .screens import disk, updates, vulns
 from .screens import project as project_screen
 from .status import StatusBoard, render_text
+from .templates import TemplateManager
 from .ui import load_view
 
 log = logging.getLogger("arcane_mcp")
@@ -86,21 +87,25 @@ Workflow:
   system paths. Tell the user to do those in the Arcane web UI.
 - self_target=true means the command would restart this MCP server (its own project or containers) and
   the call would drop. Recommend the Arcane UI; never set allow_self=true on your own initiative.
-- For updates, cleanup, vulnerability review, health checks, GitOps syncs, broken-stack triage or deploying a
-  GitHub repo, call arcane_playbook first and follow the playbook it returns.
+- For updates, cleanup, vulnerability review, health checks, GitOps syncs, broken-stack triage, deploying a
+  GitHub repo or installing an app from a template, call arcane_playbook first and follow the playbook it returns.
 - To change a project's compose file use arcane_project_compose (read it first, then write the full
   file; writes return a diff and need the user's confirmation). Project .env files hold secrets and
   are only edited in the Arcane UI.
 - To create a NEW project use arcane_project_create. Reference every setting as ${VAR}; fill non-secret
   values with env_values. Credentials are always written as CHANGE_ME, the user fills them in the Arcane
   UI, and arcane_project_compose reports env_unfilled. Deploy only once env_unfilled is empty.
+- Templates (reusable compose files, shared by every environment): browse and read them with
+  arcane_template_read, create a project from one with arcane_template_deploy (same rules as
+  arcane_project_create), and save your own with arcane_template_save. Registry templates are third-party
+  compose files: show the user the images before creating a project from one.
 """
 
 PLAYBOOK_DESCRIPTION = """\
 Safe step-by-step workflows for this Arcane homelab. Call it BEFORE starting any of these tasks:
 checking or applying image/container updates, project triage (broken or unhealthy stacks), vulnerability
-review, disk cleanup or pruning, GitOps syncs, a read-only health check, or deploying a GitHub repo as a
-project. With no `name` it lists the playbooks and when to use each; with a `name` it returns the full
+review, disk cleanup or pruning, GitOps syncs, a read-only health check, deploying a GitHub repo as a
+project, or creating a project from a template (or saving one). With no `name` it lists the playbooks and when to use each; with a `name` it returns the full
 playbook to follow. They encode the confirmation rules (one change at a time, stop on needs_confirmation).
 """
 
@@ -243,6 +248,65 @@ Examples:
 - {"project": "paperless", "env_id": "homelab", "compose": "services:\\n  app:\\n    image: ...\\n    environment:\\n      SECRET: ${PAPERLESS_SECRET}\\n",
    "env_hints": {"PAPERLESS_SECRET": "Long random string (openssl rand -hex 32)"}}   (returns a preview to approve)
 - the same arguments plus "confirm": true   (after the user approved)
+"""
+
+TEMPLATE_READ_DESCRIPTION = """\
+Browse and read Arcane templates (reusable compose files plus a .env of defaults). Read-only.
+
+- No arguments: every template as {id, name, description, source, tags}. `source` is the registry name
+  (e.g. "Arcane Community Templates", third-party content) or "custom" for the user's own. Pass `search` (a
+  name, word or tag such as "dns") to narrow it.
+- `template` (an id or exact name): that template's compose file, its images, services and env variables
+  with their default values (credential values hidden), whether it is `editable`, and `risks` if it has
+  host-level settings.
+
+Examples:
+- {"search": "photo"}
+- {"template": "AdGuard Home"}
+"""
+
+TEMPLATE_DEPLOY_DESCRIPTION = """\
+Create a NEW project from a template. Same rules and result as arcane_project_create, with the template's
+compose file and its non-secret default values (ports, paths, TZ, ...) filling the project's .env.
+
+- `template`: an id or exact name (arcane_template_read lists them). `project`: the new project's name.
+- `env_values` ({VAR: "value"}) overrides non-secret defaults (TZ, PUID/PGID, ports, host paths, domains).
+  Credentials are never copied from the template or taken from you: they are CHANGE_ME, the user fills
+  them in the Arcane UI. `env_hints` ({VAR: "description"}) adds a comment above a variable.
+- Without confirm=true nothing is created: the result has needs_confirmation=true, the template, its
+  images, services and the .env that would be written. Show the user, and only after they approve call
+  again with confirm=true.
+- The project is NOT deployed. Once arcane_project_compose {"project": ...} shows env_unfilled: [] run,
+  with the user's OK, arcane_run ['projects', 'up', <project>].
+- Host-level settings (privileged, a mount of the Docker socket or a system path, ...) are refused
+  (`blocked`, `risks`); such stacks are created in the Arcane UI. Existing project names are refused.
+
+Examples:
+- {"template": "AdGuard Home", "project": "adguard", "env_id": "0", "env_values": {"TZ": "America/Chicago"}}
+  (returns a preview to approve)
+- the same arguments plus "confirm": true   (after the user approved)
+"""
+
+TEMPLATE_SAVE_DESCRIPTION = """\
+Create a custom template from compose content, or replace a custom template's compose file.
+
+- Create: `name` and `compose` (the COMPLETE docker-compose YAML), optional `description`.
+- Change: `template` (id or exact name of a custom template) and the complete new `compose`; `name` and
+  `description` rename or re-describe it. Registry templates can't be edited: save a copy under a new name.
+- Reference every setting as ${VAR}; never inline a secret. The template's .env is generated like a
+  project's: `env_values` holds non-secret defaults, `env_hints` adds comments, and credential-named
+  variables are always CHANGE_ME. When changing a template, its current non-secret defaults are kept unless
+  `env_values` overrides them.
+- To save an existing project as a template, read its compose with arcane_project_compose first.
+- Without confirm=true nothing changes: the result has needs_confirmation=true, the images, the .env and (on a
+  change) a diff. Templates are shared by every environment. Show the user, and only after they approve call
+  again with confirm=true. Host-level settings are refused. Delete a template with
+  arcane_run ['templates', 'delete', <id>] (asks for confirmation).
+
+Examples:
+- {"name": "Uptime Kuma (mine)", "compose": "services:\\n  kuma:\\n    image: louislam/uptime-kuma:2\\n",
+   "description": "Kuma with my defaults", "env_values": {"TZ": "America/Chicago"}}   (returns a preview)
+- {"template": "Uptime Kuma (mine)", "compose": "services:\\n  ...", "confirm": true}   (after the user approved)
 """
 
 LOGS_DESCRIPTION = """\
@@ -438,6 +502,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     api = api or ApiClient(settings, redactor, audit, compat=compat)
     health = HealthCache(runner)
     compose_editor = ComposeEditor(runner, api, redactor, audit)
+    template_manager = TemplateManager(runner, compose_editor, redactor, audit)
     collector = LogCollector(api, runner, redactor, audit)
     docs = docs or DocsClient(settings, redactor, audit)
 
@@ -586,6 +651,39 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                               confirm: bool = False, ctx: Context | None = None) -> dict[str, Any]:
         return as_caller(ctx, lambda: compose_editor.create(project, compose, env_id, env_hints, env_values,
                                                             confirm))
+
+    @mcp.tool(
+        name="arcane_template_read",
+        description=TEMPLATE_READ_DESCRIPTION,
+        annotations=ToolAnnotations(title="Read templates", read_only_hint=True, open_world_hint=False),
+    )
+    def arcane_template_read(template: str | None = None, search: str | None = None,
+                             ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: template_manager.read(template, search))
+
+    @mcp.tool(
+        name="arcane_template_deploy",
+        description=TEMPLATE_DEPLOY_DESCRIPTION,
+        annotations=ToolAnnotations(title="Create a project from a template", destructive_hint=True,
+                                    open_world_hint=False),
+    )
+    def arcane_template_deploy(template: str, project: str, env_id: str | None = None,
+                               env_hints: dict[str, str] | None = None, env_values: dict[str, str] | None = None,
+                               confirm: bool = False, ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: template_manager.deploy(template, project, env_id, env_hints, env_values,
+                                                              confirm))
+
+    @mcp.tool(
+        name="arcane_template_save",
+        description=TEMPLATE_SAVE_DESCRIPTION,
+        annotations=ToolAnnotations(title="Save a template", destructive_hint=True, open_world_hint=False),
+    )
+    def arcane_template_save(compose: str, name: str | None = None, description: str | None = None,
+                             template: str | None = None, env_hints: dict[str, str] | None = None,
+                             env_values: dict[str, str] | None = None, confirm: bool = False,
+                             ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: template_manager.save(compose, name, description, template, env_hints,
+                                                            env_values, confirm))
 
     @mcp.tool(
         name="arcane_environments",

@@ -198,6 +198,19 @@ def vulnerability(v: Item) -> Item:
     })
 
 
+def template(t: Item) -> Item:
+    """A template list row: who provides it (registry name, or custom) instead of the full registry object."""
+    meta = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
+    registry = t.get("registry") if isinstance(t.get("registry"), dict) else {}
+    return _drop_empty({
+        "id": t.get("id"),
+        "name": t.get("name"),
+        "description": _clip(t.get("description")),
+        "source": registry.get("name") or ("remote" if t.get("isRemote") else "custom"),
+        "tags": meta.get("tags"),
+    })
+
+
 def collapse_repeats(items: list[Any]) -> list[Any]:
     """Fold runs of consecutive activities with the same type, status and message into one entry."""
     out: list[Any] = []
@@ -404,6 +417,7 @@ PROJECTIONS: dict[tuple[str, ...], Callable[[Item], Item]] = {
     _p("activities list"): activity,
     _p("images vulnerabilities image"): vulnerability,
     _p("images vulnerabilities list"): vulnerability,
+    _p("templates list"): template,
 }
 
 
