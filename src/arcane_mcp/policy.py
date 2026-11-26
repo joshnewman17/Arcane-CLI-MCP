@@ -383,6 +383,10 @@ _FILE_FLAG_ALTERNATIVES: dict[Path, str] = {
     _p("templates create"): "Use arcane_template_save to create a template from compose content.",
     _p("templates update"): "Use arcane_template_save with `template` to change a template's compose file.",
     _p("templates default save"): "Change the default templates for new projects in the Arcane UI.",
+    _p("containers edit"): "Use arcane_container_edit to change a standalone container's settings.",
+    _p("containers create"): "Use arcane_container_create to create a container from a JSON spec.",
+    _p("projects workspace update"): "Use arcane_project_file to write a file into a project's folder.",
+    _p("images build"): "Use arcane_image_build to build from a Dockerfile given as text.",
 }
 
 # Commands where ``-f/--file`` is a path inside a remote build context, not a local file.

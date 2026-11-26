@@ -35,6 +35,7 @@ from .playbooks import Playbooks
 from .screens import disk, updates, vulns
 from .screens import project as project_screen
 from .status import StatusBoard, render_text
+from .inline import InlineTools
 from .templates import TemplateManager
 from .ui import load_view
 
@@ -99,13 +100,19 @@ Workflow:
   arcane_template_read, create a project from one with arcane_template_deploy (same rules as
   arcane_project_create), and save your own with arcane_template_save. Registry templates are third-party
   compose files: show the user the images before creating a project from one.
+- Content that arcane-cli only reads from a file goes through dedicated tools instead: change a standalone
+  container's settings with arcane_container_edit, create a container from a full JSON spec with
+  arcane_container_create, read or write the other files in a project's folder (include: files, mounted
+  config) with arcane_project_file, and build an image from a Dockerfile given as text with arcane_image_build.
+  Each previews first and needs the user's confirmation; host-level settings and credentials are refused.
 """
 
 PLAYBOOK_DESCRIPTION = """\
 Safe step-by-step workflows for this Arcane homelab. Call it BEFORE starting any of these tasks:
 checking or applying image/container updates, project triage (broken or unhealthy stacks), vulnerability
 review, disk cleanup or pruning, GitOps syncs, a read-only health check, deploying a GitHub repo as a
-project, or creating a project from a template (or saving one). With no `name` it lists the playbooks and when to use each; with a `name` it returns the full
+project, creating a project from a template (or saving one), or editing containers, project files and
+inline image builds. With no `name` it lists the playbooks and when to use each; with a `name` it returns the full
 playbook to follow. They encode the confirmation rules (one change at a time, stop on needs_confirmation).
 """
 
@@ -309,6 +316,93 @@ Examples:
 - {"template": "Uptime Kuma (mine)", "compose": "services:\\n  ...", "confirm": true}   (after the user approved)
 """
 
+CONTAINER_EDIT_DESCRIPTION = """\
+Read or change the settings of a STANDALONE container (one that isn't part of a compose project).
+
+- `container` alone: its editable settings (image, command, entrypoint, user, env, labels, healthcheck,
+  hostConfig: binds, mounts, ports, restart policy, caps, memory/CPU limits). Read-only. Credential-named
+  env values are hidden.
+- `changes`: only the fields to change, in the same shape (e.g. {"image": "nginx:1.27"} or
+  {"hostConfig": {"restartPolicy": {"name": "unless-stopped"}}}). `labels`, `binds` and `capAdd` replace the
+  whole list. Environment variables go in `env_set` ({VAR: "value"}) and `env_unset` ([VAR]) so hidden
+  values are kept; credentials can't be set here (use CHANGE_ME, then the user edits it in the Arcane UI).
+- Containers of a compose project are refused (use arcane_project_compose). Arcane's API has no devices,
+  shm_size, tmpfs size or ulimits: such containers belong in a project.
+- Without confirm=true nothing changes: the result has needs_confirmation=true and a diff. Applying it
+  RECREATES the container (new ID, restart; data not in a volume is lost). Show the user the diff and only
+  after they approve call again with confirm=true. Privileged mode, dangerous capabilities and mounts of the
+  Docker socket or system paths are refused (`blocked`, `risks`).
+
+Examples:
+- {"container": "uptime-kuma"}   (read its settings)
+- {"container": "uptime-kuma", "changes": {"hostConfig": {"restartPolicy": {"name": "unless-stopped"}}},
+   "env_set": {"TZ": "America/Chicago"}}   (returns a diff to approve)
+- the same arguments plus "confirm": true   (after the user approved)
+"""
+
+CONTAINER_CREATE_DESCRIPTION = """\
+Create (and start) a standalone container from a full JSON spec: Arcane's container create payload, for
+settings arcane_run ['containers', 'create', ...] flags don't cover (healthcheck, capDrop, readonlyRootfs,
+mounts incl. tmpfs, static IPs in networkingConfig, memory/CPU limits, labels, user, entrypoint).
+
+- `spec` needs `name` and `image`. Common keys: environment ["K=V"], ports {"8080/tcp": "8080"} or
+  hostConfig.portBindings, volumes ["volume:/path"], hostConfig {restartPolicy {name}, binds, mounts
+  [{type: bind|volume|tmpfs, source, target, readOnly}], capAdd, capDrop, readonlyRootfs, memory, nanoCpus},
+  networks [...], healthcheck {test, interval, ...}, labels {...}, command [...], entrypoint [...], user.
+  Unknown keys are refused: Arcane's API has no devices, shm_size, tmpfs size or ulimits (use a project).
+- Credentials are never passed through chat: credential-named variables must be CHANGE_ME, which the user
+  replaces in the Arcane UI afterwards. Registry logins are set up in the Arcane UI.
+- Prefer a compose project (arcane_project_create) for anything long-lived; this is for one-off containers.
+- Without confirm=true nothing is created: the result has needs_confirmation=true and the spec. Show the user
+  and only after they approve call again with confirm=true. Existing names, privileged mode, dangerous
+  capabilities and mounts of the Docker socket or system paths are refused.
+
+Examples:
+- {"spec": {"name": "whoami", "image": "traefik/whoami:v1.10", "ports": {"80/tcp": "8081"},
+   "hostConfig": {"restartPolicy": {"name": "unless-stopped"}, "readonlyRootfs": true, "capDrop": ["ALL"]}}}
+- the same arguments plus "confirm": true   (after the user approved)
+"""
+
+PROJECT_FILE_DESCRIPTION = """\
+Read or write the OTHER files in a compose project's folder: files pulled in by `include:`, config files
+the stack mounts (e.g. ./nginx.conf), scripts. The main compose file goes through arcane_project_compose;
+.env files hold secrets and are only edited in the Arcane UI.
+
+- `project` alone: the files in the project's folder (name, size, editable). Read-only.
+- `project` + `file`: that file's content (redacted). Read-only.
+- `project` + `file` + `content` (the COMPLETE new file): creates or replaces it. Arcane writes files at the
+  top level of the project folder only, so `file` is a plain name ("db.compose.yaml", not "conf/db.yaml").
+  YAML must parse; a file with `services:` is checked for host-level settings like a compose file.
+  Credentials are refused: reference them as ${VAR} from the project's .env.
+- Without confirm=true nothing changes: the result has needs_confirmation=true and a diff. Show the user and
+  only after they approve call again with confirm=true. The project is not redeployed; ask the user before
+  arcane_run ['projects', 'redeploy', <project>].
+
+Examples:
+- {"project": "immich"}
+- {"project": "immich", "file": "hwaccel.yml"}
+- {"project": "immich", "file": "hwaccel.yml", "content": "services:\\n  ...\\n"}   (returns a diff to approve)
+"""
+
+IMAGE_BUILD_DESCRIPTION = """\
+Build a Docker image on the Arcane host from a Dockerfile given as text (no repository needed). The image is
+loaded into the host's Docker (not pushed) and nothing is started.
+
+- `dockerfile`: the Dockerfile content. `tags`: 1-5 names like ["myapp:1.0"]. Optional `build_args`
+  ({NAME: "value"}, no credentials: they stay in the image's history), `target`, `no_cache`, `pull`.
+- Build context, exactly one of: `context` = a git repository URL, or `project` = an existing project, whose
+  folder becomes the context (for a Dockerfile that needs no files, or only that project's files, copied by
+  name; COPY . and the .env are refused). For a Dockerfile inside a repo, arcane_run
+  ['images', 'build', <git-url>, '-t', <tag>] is enough.
+- Without confirm=true nothing is built: the result has needs_confirmation=true, the base images and the
+  Dockerfile. Show the user and only after they approve call again with confirm=true. Use the tag in a
+  compose file afterwards.
+
+Examples:
+- {"dockerfile": "FROM alpine:3.22\\nRUN apk add --no-cache curl jq\\n", "tags": ["toolbox:1"], "project": "tools"}
+- {"dockerfile": "FROM node:22-alpine\\n...", "tags": ["site:dev"], "context": "https://github.com/me/site.git"}
+"""
+
 LOGS_DESCRIPTION = """\
 Collect recent logs from a container, or from every container of a compose project. Read-only.
 
@@ -503,6 +597,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     health = HealthCache(runner)
     compose_editor = ComposeEditor(runner, api, redactor, audit)
     template_manager = TemplateManager(runner, compose_editor, redactor, audit)
+    inline = InlineTools(runner, api, compose_editor, redactor, audit)
     collector = LogCollector(api, runner, redactor, audit)
     docs = docs or DocsClient(settings, redactor, audit)
 
@@ -684,6 +779,49 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                              ctx: Context | None = None) -> dict[str, Any]:
         return as_caller(ctx, lambda: template_manager.save(compose, name, description, template, env_hints,
                                                             env_values, confirm))
+
+    @mcp.tool(
+        name="arcane_container_edit",
+        description=CONTAINER_EDIT_DESCRIPTION,
+        annotations=ToolAnnotations(title="Edit a container", destructive_hint=True, open_world_hint=False),
+    )
+    def arcane_container_edit(container: str, changes: dict[str, Any] | None = None,
+                              env_set: dict[str, str] | None = None, env_unset: list[str] | None = None,
+                              env_id: str | None = None, confirm: bool = False,
+                              ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: inline.container_edit(container, changes, env_set, env_unset, env_id, confirm))
+
+    @mcp.tool(
+        name="arcane_container_create",
+        description=CONTAINER_CREATE_DESCRIPTION,
+        annotations=ToolAnnotations(title="Create a container", destructive_hint=True, open_world_hint=False),
+    )
+    def arcane_container_create(spec: dict[str, Any], env_id: str | None = None, confirm: bool = False,
+                                ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: inline.container_create(spec, env_id, confirm))
+
+    @mcp.tool(
+        name="arcane_project_file",
+        description=PROJECT_FILE_DESCRIPTION,
+        annotations=ToolAnnotations(title="Project files", destructive_hint=True, open_world_hint=False),
+    )
+    def arcane_project_file(project: str, file: str | None = None, content: str | None = None,
+                            env_id: str | None = None, confirm: bool = False,
+                            ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: inline.project_file(project, file, content, env_id, confirm))
+
+    @mcp.tool(
+        name="arcane_image_build",
+        description=IMAGE_BUILD_DESCRIPTION,
+        annotations=ToolAnnotations(title="Build an image", destructive_hint=True, open_world_hint=False),
+    )
+    def arcane_image_build(dockerfile: str, tags: list[str], context: str | None = None,
+                           project: str | None = None, build_args: dict[str, str] | None = None,
+                           target: str | None = None, no_cache: bool = False, pull: bool = False,
+                           env_id: str | None = None, confirm: bool = False,
+                           ctx: Context | None = None) -> dict[str, Any]:
+        return as_caller(ctx, lambda: inline.image_build(dockerfile, tags, context, project, build_args, target,
+                                                         no_cache, pull, env_id, confirm))
 
     @mcp.tool(
         name="arcane_environments",
