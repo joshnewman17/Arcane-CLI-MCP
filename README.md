@@ -229,6 +229,9 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `LOGS_ENABLED` | Register the `arcane_logs` tool. Log text can hold secrets that redaction can't recognise, so turn it off if that's a concern | `true` |
 | `LOGS_EXCLUDE` | Comma-separated container names `arcane_logs` must never read (e.g. auth proxies, password managers, databases) | – |
 | `UI_ENABLED` | Render the boards as interactive views (MCP Apps) in hosts that support them. `false` keeps the same read-only board tools but registers them without a view, so every host shows the text answer | `true` |
+| `SKILLS_ENABLED` | Serve the playbooks as MCP skills (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get` and `skill://` resources) in hosts that support it. `false` leaves the extension out; `arcane_playbook` and the prompts stay either way | `true` |
+| `TASKS_ENABLED` | Run long commands (redeploys, builds, pulls, scans, syncs) and `arcane_image_build` as background [MCP tasks](#background-tasks-mcp-tasks) for clients that support them. `false` keeps every call synchronous | `true` |
+| `TASKS_TTL_S` | How long a background task and its result can be polled, counted from when it started (keep it above `LONG_TIMEOUT_S`) | `7200` |
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
 | `APPROVAL_FORMS` | `auto`: confirm-marked writes are approved in a form where the client supports MCP form elicitation, with `confirm=true` elsewhere. `required`: a form or nothing (clients without forms can preview but not apply). `off`: `confirm=true` everywhere | `auto` |
 | `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`). Turns on the one-time secret-entry pages of `arcane_env_fill` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
@@ -473,6 +476,33 @@ keeps the filter. The views are read-only by design:
 To try one, ask Claude something like "show me the Arcane status board" or "review my pending updates" in
 claude.ai, the desktop app or the mobile apps with this connector enabled.
 
+### Background tasks (MCP tasks)
+
+Long commands can take minutes, and a tunnel such as Cloudflare's cuts a response that sends nothing for
+about 100 seconds, so the agent used to see "timed out, may still be running in Arcane" while the job carried
+on. For clients that declare the [tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview)
+(`io.modelcontextprotocol/tasks`, 2026-07-28 protocol), the slow calls now return a task right away and the
+client polls `tasks/get` until the job is done:
+
+- `arcane_run` with a long-running command: `projects up|redeploy|pull|build|upgrade|copy|move|run-job`,
+  `images pull|build`, `containers update|redeploy`, `updater run`, `gitops sync`, `system prune`,
+  `images vulnerabilities scan`, `podman autoupdate` (`policy.LONG_RUNNING`).
+- `arcane_image_build`.
+
+A call only becomes a task after every check has passed: the command policy, read-only mode,
+`needs_confirmation` / `confirm=true`, the self-target guard and argument validation all answer inline,
+exactly as before, and nothing is started. The task's result is the same tool result the synchronous call
+returns (redacted and size-capped), under `result` in `tasks/get`. `tasks/cancel` stops the arcane-cli process;
+Arcane may still finish work it had already started on its side, and the task says so. Every other tool, every
+client without the extension and older protocol versions keep the synchronous answer.
+
+Tasks are bound to the caller: in Cloudflare Access mode a task id only answers for the verified email that
+started it (anyone else gets "unknown task"); with a bearer token there is one caller. Task records live in
+`tasks.sqlite3` under `ARCANE_MCP_STATE_DIR` (mode 0600) and expire after `TASKS_TTL_S`. If the server restarts
+mid-job (for example, it redeployed itself with `allow_self`), the task reports that its result was lost
+instead of hanging. At most four tasks run at once; a fifth long call runs synchronously.
+Turn it all off with `TASKS_ENABLED=false`.
+
 ### Claude Code (local)
 
 Over HTTP:
@@ -507,11 +537,19 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-approvals-and-env-fill`](skills/arcane-approvals-and-env-fill/SKILL.md) | How approval forms work; fill a new project's `CHANGE_ME` values (settings in a form, secrets on a one-time page or in the Arcane UI) |
 | [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
 
-The same files reach Claude three ways, so the server connection alone is enough:
+The same files reach Claude several ways, so the server connection alone is enough:
 
-- **Over MCP (any client, including claude.ai):** the server serves them through `arcane_playbook` and as
-  MCP prompts. The image bundles `skills/`, so there is nothing to install.
-- **Claude plugin (Claude Code / desktop Code tab):** installs all nine as native skills at once.
+- **As MCP skills (hosts that support `io.modelcontextprotocol/skills`):** the server lists every playbook
+  with `skills/list` (name, description, and a manifest with each file's sha256 and size) and serves the
+  files with `resources/read` at `skill://<name>/SKILL.md` (plus `skill://arcane-github-deploy/templates/...`).
+  The host loads a skill only when a job needs it, and it updates with the server. The text is read once
+  from the bundled files at startup; nothing from your homelab (container names, logs, templates) ever goes
+  into a skill. Set `SKILLS_ENABLED=false` to turn this off.
+- **Over MCP (any client, including claude.ai):** the server also serves them through `arcane_playbook` and
+  as MCP prompts, for clients without the skills extension. The image bundles `skills/`, so there is
+  nothing to install.
+- **Claude plugin (Claude Code / desktop Code tab):** installs all of them as native skills at once. In a
+  host that also loads the server's MCP skills you'll see each playbook twice; the plugin is then optional.
   ```
   /plugin marketplace add joshnewman17/arcane-cli-mcp
   /plugin install arcane@arcane-mcp

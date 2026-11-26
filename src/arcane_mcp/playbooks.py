@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,8 @@ class Playbook:
     name: str
     description: str
     path: Path
+    # The whole YAML frontmatter, as written (served as-is in the skills extension's frontmatter).
+    meta: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 def default_root() -> Path:
@@ -32,9 +34,9 @@ class Playbooks:
         root = root or default_root()
         for skill in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
             match = _FRONTMATTER.match(skill.read_text())
-            meta = yaml.safe_load(match.group(1)) if match else {}
+            meta = (yaml.safe_load(match.group(1)) if match else None) or {}
             name = meta.get("name") or skill.parent.name
-            self._items[name] = Playbook(name, str(meta.get("description", "")), skill)
+            self._items[name] = Playbook(name, str(meta.get("description", "")), skill, meta)
 
     def __iter__(self):
         return iter(self._items.values())

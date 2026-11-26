@@ -47,6 +47,7 @@ from .api import ApiClient
 from .audit import REDACTED, AuditLog, Redactor
 from .cli import CliRunner, clean_error, parse_json, tail
 from .compose_edit import MAX_DIFF_CHARS, PLACEHOLDER, ComposeEditor, _image_repo, is_secret_name, parse_env
+from .tasks import background_job
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_DOCKERFILE_BYTES = 64 * 1024
@@ -658,8 +659,10 @@ class InlineTools:
                     "message": "Nothing was built. Show the user the Dockerfile and tags and ask them to approve, "
                                "then call arcane_image_build again with the same arguments and confirm=true. The "
                                "image is built on the Docker host and loaded there (not pushed); nothing is started."}
-        code, stdout, stderr, timed_out = self._with_file(
-            "build-", "Dockerfile", dockerfile, cmd, env, self.runner.timeout_for(("images", "build")))
+        # Confirmed and validated: a client that can poll gets a background task from here (tasks.py).
+        with background_job(f"image build of {', '.join(tags)}"):
+            code, stdout, stderr, timed_out = self._with_file(
+                "build-", "Dockerfile", dockerfile, cmd, env, self.runner.timeout_for(("images", "build")))
         preview.pop("dockerfile")
         result = self._finish(audit, started, code, stdout, stderr, timed_out, preview)
         if isinstance(result.get("data"), list) and len(result["data"]) > 20:
