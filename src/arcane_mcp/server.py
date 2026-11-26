@@ -34,7 +34,7 @@ from .audit import AuditLog, Redactor, current_user
 from .cli import CliRunner
 from .compat import Compat
 from .compose_edit import ComposeEditor, is_secret_name
-from .config import ConfigError, Settings, load_settings, write_cli_config
+from .config import ConfigError, Settings, load_settings, warn_if_state_on_disk, write_cli_config
 from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
@@ -1078,7 +1078,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     def _plan_out(plan: dict[str, Any], **extra: Any) -> dict[str, Any]:
         base = {k: plan[k] for k in ("project", "env_id") if k in plan}
-        for k in ("unfilled_settings", "unfilled_secrets"):
+        for k in ("unfilled_settings", "unfilled_secrets", "present"):
             if plan.get(k):
                 base[k] = plan[k]
         return {**base, **extra}
@@ -1173,7 +1173,9 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         return _plan_out(plan, ok=True, pending=True, approval="link", keys=link.keys, message=(
             f"The user has a one-time page open for {', '.join(link.keys)} (it expires in about {minutes} "
             "minute(s)). When they say they've saved it, call arcane_env_fill again with kind=\"secrets\" to see "
-            "what's still unfilled. Don't ask them for the values in chat."))
+            "what's still unfilled. Don't ask them for the values in chat."
+            + (f" Already set, so a value typed for it replaces the current one: {', '.join(link.replaces)}."
+               if link.replaces else "")))
 
     async def fill_secrets(ctx: Context | None, plan: dict[str, Any],
                            user: str | None) -> dict[str, Any] | InputRequiredResult:
@@ -1193,13 +1195,15 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                 if isinstance(previous, str) and isinstance(answer, ElicitResult):
                     return _after_link(env_fill.links.get(previous), answer, plan, ui)
             try:
-                link, secret = env_fill.links.create(project, env, wanted, user)
+                link, secret = env_fill.links.create(project, env, wanted, user, plan.get("present"))
             except ValueError as exc:
                 return _plan_out(plan, ok=False, fill_in_ui=ui, error=str(exc))
             audit.record(tool="arcane_env_fill", action="link", project=project, env_id=env, kind="secrets",
                          keys=wanted, link=link.short, outcome="created")
             message = Ask(f"Enter secrets for project {project}", [
                 f"Opens a one-time page on this MCP server for: {', '.join(wanted)}.",
+                *([f"Already set (a value typed there replaces it): {', '.join(plan['present'])}."]
+                  if plan.get("present") else []),
                 "What you type there goes straight into the project's .env; the assistant never sees it.",
                 f"The link works once and expires in about {max(1, settings.secret_link_ttl_s // 60)} minute(s)."]
                           ).message()
@@ -1430,6 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("configuration error: %s", exc)
         return 2
     write_cli_config(settings)
+    warn_if_state_on_disk(settings)
     if opts.transport == "stdio":
         import anyio
 

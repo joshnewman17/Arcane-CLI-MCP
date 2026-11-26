@@ -72,6 +72,7 @@ class Link:
     keys: list[str]
     user: str | None
     expires: float
+    replaces: list[str] = field(default_factory=list)  # keys that already hold a value (typing one replaces it)
     status: str = "open"  # open -> used (consumed) -> written | failed; or revoked/expired
     written: list[str] = field(default_factory=list)
     env_unfilled: list[str] | None = None
@@ -104,7 +105,8 @@ class LinkStore:
             if link.expires + self.ttl_s <= now:  # keep finished links a little while for status checks
                 del self._links[link.id]
 
-    def create(self, project: str, env: str, keys: list[str], user: str | None) -> tuple[Link, str]:
+    def create(self, project: str, env: str, keys: list[str], user: str | None,
+               replaces: list[str] | None = None) -> tuple[Link, str]:
         with self._lock:
             self._sweep()
             for link in self._links.values():  # one open link per project: a new one replaces the old
@@ -114,7 +116,8 @@ class LinkStore:
                 raise ValueError("too many secret-entry links are open; wait for them to expire or be used")
             token = pysecrets.token_urlsafe(32)
             link = Link(id=uuid.uuid4().hex, digest=self._digest(token), project=project, env=env, keys=list(keys),
-                        user=user, expires=self.clock() + self.ttl_s)
+                        user=user, expires=self.clock() + self.ttl_s,
+                        replaces=[k for k in (replaces or []) if k in keys])
             self._links[link.id] = link
             return link, token
 
@@ -227,6 +230,8 @@ class EnvFill:
                        present=[k for k in wanted if k in current and current[k] != PLACEHOLDER])
         else:
             out["keys"] = (asked or secret_open)[:MAX_KEYS]
+            # A name the agent picked that already holds a real value: the page and prompt say it gets replaced.
+            out["present"] = [k for k in out["keys"] if k in current and current[k] != PLACEHOLDER]
         out["unfilled_settings"] = setting_open
         out["unfilled_secrets"] = secret_open
         return out
@@ -293,9 +298,9 @@ _STYLE = ("body{font:16px/1.45 system-ui,sans-serif;max-width:34rem;margin:2rem 
           "background:#fff}h1{font-size:1.25rem}label{display:block;margin:1rem 0 .25rem;font-weight:600;"
           "font-family:ui-monospace,monospace}input{width:100%;box-sizing:border-box;padding:.55rem;font:inherit;"
           "border:1px solid #888;border-radius:6px}button{margin-top:1.25rem;padding:.6rem 1.2rem;font:inherit;"
-          "border:0;border-radius:6px;background:#1b1b1b;color:#fff}p.m{color:#555;font-size:.9rem}"
+          "border:0;border-radius:6px;background:#1b1b1b;color:#fff}p.m{color:#555;font-size:.9rem}p.w{margin:0 0 .35rem;color:#8a4b00;font-size:.9rem}"
           "@media(prefers-color-scheme:dark){body{background:#151515;color:#eee}input{background:#222;color:#eee}"
-          "button{background:#eee;color:#151515}p.m{color:#aaa}}")
+          "button{background:#eee;color:#151515}p.m{color:#aaa}p.w{color:#f0b46a}}")
 
 
 def page(title: str, body: str) -> str:
@@ -306,8 +311,11 @@ def page(title: str, body: str) -> str:
 
 def entry_form(link: Link, minutes: int) -> str:
     fields = "".join(
-        f"<label for=f{i}>{html.escape(k)}</label><input id=f{i} name={html.escape(k)} type=password "
-        f"autocomplete=new-password spellcheck=false maxlength={MAX_SECRET_CHARS}>"
+        f"<label for=f{i}>{html.escape(k)}</label>"
+        + (f"<p class=w id=w{i}>Already set. A value typed here replaces the current one; leave it empty to "
+           "keep it.</p>" if k in link.replaces else "")
+        + f"<input id=f{i} name={html.escape(k)} type=password autocomplete=new-password spellcheck=false "
+        f"maxlength={MAX_SECRET_CHARS}" + (f" aria-describedby=w{i}" if k in link.replaces else "") + ">"
         for i, k in enumerate(link.keys))
     return page("Enter secrets", (
         f"<h1>Secrets for project {html.escape(link.project)}</h1>"

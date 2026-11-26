@@ -194,7 +194,7 @@ let a server ask the user directly. This server uses it so that the **user**, no
   only works for the person who asked. The page sends no scripts, `no-store`, `no-referrer`, a strict CSP and
   checks `Origin`. In bearer-token mode the token in the path is the credential (a browser can't send the MCP
   token); in Access mode the Access application must cover `/env-entry/` too (it does if it covers the whole
-  hostname). Without URL elicitation or `PUBLIC_URL`, the result links the project in the Arcane UI.
+  hostname). **In bearer-token mode a link is not tied to a person:** anyone who sees an unused, unexpired link can submit it once, so prefer Access mode for this page. A requested name that already holds a value is marked on the page (and in the prompt) as one a typed value replaces. The write reads the `.env`, merges the values in and writes the whole file back, so an edit made to the same `.env` in the Arcane UI during that moment can be lost; the result re-reads the file and lists any key it couldn't verify (`not_verified`). Without URL elicitation or `PUBLIC_URL`, the result links the project in the Arcane UI.
 
 Some agent clients answer forms automatically; with those, the form is no better than `confirm=true`. See
 [SECURITY.md](SECURITY.md).
@@ -234,7 +234,7 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `TASKS_TTL_S` | How long a background task and its result can be polled, counted from when it started (keep it above `LONG_TIMEOUT_S`) | `7200` |
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
 | `APPROVAL_FORMS` | `auto`: confirm-marked writes are approved in a form where the client supports MCP form elicitation, with `confirm=true` elsewhere. `required`: a form or nothing (clients without forms can preview but not apply). `off`: `confirm=true` everywhere | `auto` |
-| `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`). Turns on the one-time secret-entry pages of `arcane_env_fill` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
+| `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`; not Arcane's own URL, which is `ARCANE_UI_URL`). Turns on the one-time secret-entry pages of `arcane_env_fill` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
 | `SECRET_LINK_TTL_S` | How long a one-time secret-entry link stays valid | `600` |
 | `ARCANE_UI_URL` | Where people open Arcane in a browser, for `fill_in_ui` links | `ARCANE_URL` |
 | `DOCS_ENABLED` | Register the `arcane_docs` tool (it contacts only `api.github.com` and `raw.githubusercontent.com`) | `true` |
@@ -248,7 +248,7 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `ARCANE_CLI_PATH_V2` / `ARCANE_CLI_PATH_V3` | The `arcane-cli` for Arcane v2 / v3 servers (see [Arcane v2 and v3](#arcane-v2-and-v3)). Set by the image; for local dev they default to `arcane-cli-v2` / `arcane-cli-v3` on `PATH` | – |
 | `ARCANE_CLI_PATH` | A single `arcane-cli`, used when it is the only one: its own `--version` says which Arcane major it serves | `arcane-cli` on `PATH` |
 | `ARCANE_CLI_GENERATION` | `auto` asks the Arcane server which major it runs; `2` or `3` pins it (no probe) | `auto` |
-| `ARCANE_MCP_STATE_DIR` | Set by the image; override for local dev | – |
+| `ARCANE_MCP_STATE_DIR` | Set by the image (`/tmp/arcane-cli-mcp`); override for local dev. Holds the CLI config and short-lived copies of `.env` files, so keep it on a tmpfs: the server logs a warning at startup when it isn't | – |
 
 `/healthz` (unauthenticated) runs `arcane-cli doctor --json`, caches the result for 60s, and returns 200 or 503.
 

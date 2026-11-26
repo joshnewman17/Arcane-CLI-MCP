@@ -241,6 +241,40 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     )
 
 
+MEMORY_FS = {"tmpfs", "ramfs"}
+
+
+def filesystem_type(path: Path, mounts: str = "/proc/self/mounts") -> str | None:
+    """The type of the filesystem ``path`` lives on (Linux only; None when it can't be told)."""
+    try:
+        lines = Path(mounts).read_text().splitlines()
+    except OSError:
+        return None
+    target, best, kind = str(path.resolve()), -1, None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        point = parts[1].replace("\\040", " ")
+        inside = target == point or target.startswith(point.rstrip("/") + "/")
+        if inside and len(point) > best:
+            best, kind = len(point), parts[2]
+    return kind
+
+
+def warn_if_state_on_disk(settings: Settings, mounts: str = "/proc/self/mounts") -> bool:
+    """Log a warning when the state dir isn't in memory: the CLI config (API key) and the short-lived
+    files that carry a project's .env to arcane-cli are written there. Returns True when it warned."""
+    kind = filesystem_type(settings.state_dir, mounts)
+    if kind is None or kind in MEMORY_FS:
+        return False
+    logging.getLogger("arcane_mcp").warning(
+        "ARCANE_MCP_STATE_DIR %s is on a %s filesystem, not tmpfs: the CLI config (with the API key) and "
+        "temporary copies of project .env files are written there. Mount a tmpfs at it (the example compose "
+        "file mounts one at /tmp).", settings.state_dir, kind)
+    return True
+
+
 def write_cli_config(settings: Settings) -> Path:
     """Write the arcane-cli YAML config (0600) and return its path."""
     settings.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
