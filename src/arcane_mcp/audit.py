@@ -109,6 +109,25 @@ def _is_secret_key(key: str) -> bool:
     return bool(_SECRET_KEYS.match(key) or _SECRET_LABELS.search(key))
 
 
+# Variable names that hold credentials, for `{key, value}` pairs: a template's `envVariables`
+# (`templates content`) and global variables (`variables list`) carry the name in `key` and the
+# secret in `value`, which the key-name rule above can't see.
+_SECRET_VAR_NAME = re.compile(
+    r"(?i)^(?:[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE|SALT|WEBHOOK)[A-Z0-9_]*"
+    r"|(?:[A-Z0-9_]*_)?(?:PASS|PWD|DSN))$"
+)
+
+
+def _is_secret_pair(item: dict[str, Any]) -> bool:
+    """A ``{key|name, value}`` variable whose value is a credential (by name, or marked ``isSecret``)."""
+    if not isinstance(item.get("value"), str) or not item["value"]:
+        return False
+    if item.get("isSecret") is True:
+        return True
+    name = item.get("key", item.get("name"))
+    return isinstance(name, str) and bool(_SECRET_VAR_NAME.match(name))
+
+
 def _keep_prefix(m: re.Match[str]) -> str:
     """Replace the credential (group 2), keeping the key before it and any closing quote (group 3)."""
     if m.group(2) == REDACTED:
@@ -141,8 +160,10 @@ class Redactor:
                 value = redact_argv(value)
             return [self.obj(v) for v in value]
         if isinstance(value, dict):
+            pair = _is_secret_pair(value)
             return {
-                k: REDACTED if isinstance(v, str) and v and _is_secret_key(str(k)) else self.obj(v)
+                k: REDACTED if isinstance(v, str) and v and (_is_secret_key(str(k)) or (pair and k == "value"))
+                else self.obj(v)
                 for k, v in value.items()
             }
         return value

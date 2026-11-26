@@ -42,6 +42,9 @@ Arcane instance (LAN)
 | `arcane_project_view(project, env_id?, container?, tail=100)` | Read-only view of one compose project: status, services running, update flag, and each container's state, health, image and ports with what needs a look. `container` (a container of that project) adds its recent log lines (max 500) through the same collector as `arcane_logs`, so `LOGS_ENABLED`, `LOGS_EXCLUDE`, redaction and the output cap apply; a container of another project is rejected. Restart, redeploy, upgrade and stop commands are display-only hand-offs, left out for this server's own project. Runs `projects get` and `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_playbook(name?)` | Lists the bundled playbooks (with when to use each), or returns one in full. The server's instructions and this tool's description tell Claude to call it before updates, cleanup, CVE review, GitOps syncs, triage or GitHub deploys. The same playbooks are also exposed as MCP prompts (slash commands in clients that support them). |
 | `arcane_project_compose(project, compose?, env_id?, confirm=false)` | Reads a project's compose file, or replaces it with the full new content. A write first returns `needs_confirmation` with a diff, and only runs with `confirm=true`. The project's `.env` is never read or written here, and nothing is redeployed. |
+| `arcane_template_read(template?, search?)` | Read-only. With no `template`, lists Arcane's templates (yours and the registries') as `{id, name, description, source, tags}`, narrowed by `search`. With a `template` (id or exact name), returns its compose file, images, services and env defaults (credential values hidden), whether it is editable, and any host-level `risks`. |
+| `arcane_template_deploy(template, project, env_id?, env_values?, env_hints?, confirm=false)` | Creates a new project from a template, through the same code as `arcane_project_create`: the template's non-secret defaults fill the generated `.env` (overridden by `env_values`), credentials are `CHANGE_ME`, host-level settings are refused, the preview lists the images it runs, and nothing is deployed. arcane-cli has no deploy-from-template command; the Arcane UI does the same copy. |
+| `arcane_template_save(compose, name?, description?, template?, env_values?, env_hints?, confirm=false)` | Creates a custom template from compose content, or (with `template`) replaces a custom template's compose file and shows a diff. The template's `.env` is generated like a project's, so it never holds a credential. Registry templates can't be edited. Previews first; runs only with `confirm=true`. |
 | `arcane_project_create(project, compose, env_id?, env_values?, env_hints?, confirm=false)` | Creates a new project from compose content. The server generates its `.env` from the compose file's `${VAR}` references: non-secret settings from `env_values` (TZ, PUID, domains, paths) or the compose default, and `CHANGE_ME` for anything that looks like a credential, so no secret passes through chat. Previews first (`needs_confirmation`), runs only with `confirm=true`, refuses existing projects, and doesn't deploy. `arcane_project_compose` then reports `env_unfilled` (names only) until the user fills the values in the Arcane UI. |
 
 ### Safety model (enforced in code: [`policy.py`](src/arcane_mcp/policy.py))
@@ -112,6 +115,11 @@ Arcane instance (LAN)
   API_KEY, `*_KEY`, AUTH, SALT, ...) or a value the redactor would hide is refused, and such variables are always
   `CHANGE_ME`. The user fills those in the Arcane UI before `projects up`. A compose file with any of the host-level
   settings listed above is refused.
+- **Templates** are saved through `arcane_template_save` instead of `templates create|update --file/--env-file`,
+  with the same private-temp-file upload and generated `.env` (credentials always `CHANGE_ME`, so a template never
+  carries a secret). `arcane_template_deploy` reuses `arcane_project_create`'s checks, and copies only the template's
+  non-secret defaults. `templates delete`, `templates update`, `templates fetch` and the registry update/delete
+  commands ask first through `arcane_run`; `templates default save` is left to the Arcane UI.
 - **Secrets:** the API key is written to a `0600` CLI config file on a tmpfs and passed with
   `--config`. The CLI child process gets a minimal environment (no key, no MCP token). All tool
   output and audit lines go through a redactor ([`audit.py`](src/arcane_mcp/audit.py)) that removes the key,
@@ -432,13 +440,14 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-disk-cleanup`](skills/arcane-disk-cleanup/SKILL.md) | Measure volumes/images before pruning anything |
 | [`arcane-gitops`](skills/arcane-gitops/SKILL.md) | Inspect and trigger GitOps syncs, follow the activity to completion |
 | [`arcane-health-check`](skills/arcane-health-check/SKILL.md) | One read-only pass: environments, failed activities/jobs (no noise), unhealthy containers, pending updates. Good as a scheduled morning check |
+| [`arcane-templates`](skills/arcane-templates/SKILL.md) | Find and review a template, create a project from it, fill credentials in the UI, deploy; save a stack as a template |
 | [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
 
 The same files reach Claude three ways, so the server connection alone is enough:
 
 - **Over MCP (any client, including claude.ai):** the server serves them through `arcane_playbook` and as
   MCP prompts. The image bundles `skills/`, so there is nothing to install.
-- **Claude plugin (Claude Code / desktop Code tab):** installs all seven as native skills at once.
+- **Claude plugin (Claude Code / desktop Code tab):** installs all eight as native skills at once.
   ```
   /plugin marketplace add joshnewman17/arcane-cli-mcp
   /plugin install arcane@arcane-mcp

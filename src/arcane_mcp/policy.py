@@ -225,6 +225,14 @@ CONFIRM: tuple[Rule, ...] = (
                                       "databases, app secrets) that redaction may not recognise."),
     # GitOps deploys a compose file from git that this server never sees, so its host-level checks can't apply.
     # Backup and bidirectional syncs push project files to git instead (or as well); see _confirm_reason.
+    # Templates are global (shared by every environment). Projects made from one keep their own copy.
+    Rule(_p("templates delete"), "Deletes a template for every environment; projects already created from it "
+                                 "keep their own compose file."),
+    Rule(_p("templates update"), "Changes a template for every environment."),
+    Rule(_p("templates registries update"), "Changes a template registry: where Arcane downloads community "
+                                            "templates (third-party compose files) from, or whether it is used."),
+    Rule(_p("templates registries delete"), "Removes a template registry and the templates it provides."),
+    Rule(_p("templates fetch"), "Makes the Arcane server download a template registry index from the given URL."),
     Rule(_p("gitops sync"), _GITOPS_SYNC),
     Rule(_p("gitops create"), _GITOPS),
     Rule(_p("gitops import"), _GITOPS),
@@ -372,6 +380,9 @@ FORCE_SHORT_F: frozenset[Path] = frozenset(
 _FILE_FLAG_ALTERNATIVES: dict[Path, str] = {
     _p("projects create"): "Use arcane_project_create to create a project from compose content.",
     _p("projects update"): "Use arcane_project_compose to replace a project's compose file.",
+    _p("templates create"): "Use arcane_template_save to create a template from compose content.",
+    _p("templates update"): "Use arcane_template_save with `template` to change a template's compose file.",
+    _p("templates default save"): "Change the default templates for new projects in the Arcane UI.",
 }
 
 # Commands where ``-f/--file`` is a path inside a remote build context, not a local file.
