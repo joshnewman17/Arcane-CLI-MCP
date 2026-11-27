@@ -49,6 +49,14 @@ def _update(info: Any) -> Item:
     out: Item = {"hasUpdate": info.get("hasUpdate")}
     if info.get("latestVersion") and info.get("latestVersion") != info.get("currentVersion"):
         out["latestVersion"] = info["latestVersion"]
+        if info.get("currentVersion"):
+            out["currentVersion"] = info["currentVersion"]
+    if info.get("hasUpdate"):
+        # Only for items with an update, to keep long lists small: what kind of update, and when it was seen.
+        if info.get("updateType"):
+            out["updateType"] = info["updateType"]
+        if info.get("checkTime"):
+            out["checkedAt"] = info["checkTime"]
     if info.get("error"):
         out["updateError"] = _clip(info["error"])
     return out
@@ -110,14 +118,34 @@ def container(c: Item) -> Item:
     })
 
 
+def _container_name(s: Item) -> Any:
+    """The service's container name (from the running container, or ``container_name`` in its compose config)."""
+    config = s.get("serviceConfig") if isinstance(s.get("serviceConfig"), dict) else {}
+    return s.get("containerName") or config.get("container_name")
+
+
+def _service_updates(info: Item) -> list[Item]:
+    """Per-service update details (``updateInfo.serviceUpdates``) for the services that have an update."""
+    out = []
+    updates = info.get("serviceUpdates") if isinstance(info.get("serviceUpdates"), dict) else {}
+    for service, entry in sorted(updates.items()):
+        detail = entry.get("updateInfo") if isinstance(entry, dict) else None
+        if not isinstance(detail, dict) or not detail.get("hasUpdate"):
+            continue
+        out.append(_drop_empty({"service": service, "image": entry.get("imageRef"), **_update(detail)}))
+    return out
+
+
 def project(p: Item) -> Item:
     info = p.get("updateInfo") or {}
-    services = [
-        _drop_empty({"name": s.get("name"), "status": s.get("status"), "health": s.get("health"),
-                     "image": s.get("image")})
-        for s in p.get("runtimeServices") or []
-        if isinstance(s, dict)
-    ]
+    services = []
+    for s in p.get("runtimeServices") or []:
+        if not isinstance(s, dict):
+            continue
+        cname = _container_name(s)
+        services.append(_drop_empty({"name": s.get("name"), "status": s.get("status"), "health": s.get("health"),
+                                     "image": s.get("image"),
+                                     "container": cname if cname and cname != s.get("name") else None}))
     return _drop_empty({
         "id": p.get("id"),
         "name": p.get("name"),
@@ -126,14 +154,25 @@ def project(p: Item) -> Item:
         "hasUpdate": info.get("hasUpdate"),
         "imagesWithUpdates": info.get("imagesWithUpdates") or None,
         "updateErrors": info.get("errorCount") or None,
+        "checkedAt": info.get("lastCheckedAt") if info.get("hasUpdate") else None,
+        "serviceUpdates": _service_updates(info) if info.get("hasUpdate") else None,
         "services": services,
         "archived": p.get("isArchived") or None,
         "tags": p.get("tags"),
     })
 
 
+def _scan_state(scan: Any) -> Item:
+    """A vulnerability scan that didn't complete (failed, pending, scanning), with its error."""
+    if not isinstance(scan, dict) or scan.get("status") in (None, "", "completed"):
+        return {}
+    return {"scanStatus": scan.get("status"), "scanError": _clip(scan.get("error"), 300) or None,
+            "scanTime": scan.get("scanTime")}
+
+
 def image(i: Item) -> Item:
-    scan = (i.get("vulnerabilityScan") or {}).get("summary") or {}
+    raw_scan = i.get("vulnerabilityScan")
+    scan = (raw_scan or {}).get("summary") or {}
     size = i.get("size")
     return _drop_empty({
         "id": _short(i.get("id")),
@@ -143,6 +182,7 @@ def image(i: Item) -> Item:
         "usedBy": [u.get("name") for u in i.get("usedBy") or [] if isinstance(u, dict)],
         **_update(i.get("updateInfo")),
         "vulns": {k: scan[k] for k in ("critical", "high") if k in scan} or None,
+        **_scan_state(raw_scan),
     })
 
 
@@ -178,6 +218,7 @@ def activity(a: Item) -> Item:
         "type": a.get("type"),
         "status": a.get("status"),
         "resource": a.get("resourceType"),
+        "resourceName": a.get("resourceName"),
         "message": _clip(message, 200),
         "error": _clip(a.get("error"), 300) if a.get("error") != message else None,
         "environment": a.get("sourceEnvironmentName"),
@@ -322,6 +363,35 @@ def jobs(data: Any) -> Any:
     })
 
 
+STALE_FLAG_NOTE = "already up to date: the 'update available' flag was stale (the image digest didn't change)"
+
+
+def updater_result(data: Any) -> Any:
+    """``containers update`` / ``projects upgrade``: explain stale-flag skips and say how to roll back.
+
+    Only adds fields (``note``, ``previousImage``, ``rollback``) to each item; nothing is removed."""
+    inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+    if not isinstance(inner, dict) or not isinstance(inner.get("items"), list):
+        return None
+    items = []
+    for item in inner["items"]:
+        if not isinstance(item, dict):
+            items.append(item)
+            continue
+        item = dict(item)
+        if item.get("status") == "skipped" and "digest unchanged" in str(item.get("error") or ""):
+            item["note"] = STALE_FLAG_NOTE
+        old = (item.get("oldImages") or {}).get("main") if isinstance(item.get("oldImages"), dict) else None
+        if old and item.get("status") == "updated":
+            item["previousImage"] = old
+            item["rollback"] = (f"The previous image ({old}) stays on the host until an image prune removes it. "
+                                "To roll back, pin it in the compose file (arcane_project_compose) or the "
+                                "container's image (arcane_container_edit), then redeploy.")
+        items.append(item)
+    shaped = {**inner, "items": items}
+    return {**data, "data": shaped} if inner is not data else shaped
+
+
 def strip_noisy_labels(value: Any) -> Any:
     """Drop image-metadata labels (see NOISY_LABEL_PREFIXES) from any ``labels`` mapping."""
     if isinstance(value, list):
@@ -425,6 +495,8 @@ SHAPERS: dict[tuple[str, ...], Callable[[Any], Any]] = {
     _p("volumes sizes"): volume_sizes,
     _p("jobs list"): jobs,
     _p("containers get"): strip_noisy_labels,
+    _p("containers update"): updater_result,
+    _p("projects upgrade"): updater_result,
 }
 
 

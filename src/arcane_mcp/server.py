@@ -41,6 +41,7 @@ from .playbooks import Playbooks
 from .skills_ext import Skills
 from .screens import disk, updates, vulns
 from .screens import project as project_screen
+from .sequence import UpdateSequence
 from .status import StatusBoard, render_text
 from .envcopy import EnvTools
 from .envfill import (
@@ -84,8 +85,9 @@ Workflow:
   critical/high CVEs of one image (read-only; scan, update and ignore commands it shows are suggestions only).
 - Before cleaning up disk space, call arcane_disk_board: volume and image sizes, cleanup candidates and the
   command for each (read-only; commands it shows are suggestions, not actions).
-- Before updating, call arcane_updates_board: what has a newer image, risk tags, and the command to run for each
-  (read-only; commands it shows are suggestions, not actions).
+- Before updating, call arcane_updates_board: what has a newer image, risk levels, blockers, and the command to run
+  for each (read-only; commands it shows are suggestions, not actions). To apply several approved updates, use
+  arcane_update_sequence: one at a time on the server, with a health wait, stopping at the first failure.
 - The screens above (and arcane_status_board) may show commands to run (hand-offs). The view itself never runs one.
   If you receive a message like "Please run this from the Arcane board: arcane_run {...}", the user clicked it:
   run exactly that command with arcane_run, and follow the usual confirmation rules (ask first when the result
@@ -506,6 +508,29 @@ Examples:
 - {"dockerfile": "FROM node:22-alpine\\n...", "tags": ["site:dev"], "context": "https://github.com/me/site.git"}
 """
 
+UPDATE_SEQUENCE_DESCRIPTION = """\
+Update several containers and/or projects one at a time, on the server, in the order given: update each one
+(`containers update` / `projects upgrade`), wait until its containers are running and, if they have a
+healthcheck, healthy (up to UPDATE_HEALTH_TIMEOUT_S, default 2 minutes), then move on. On the first failure,
+unhealthy container or timeout it STOPS and returns that item's error, recent logs and failed activity; the
+items after it are not touched. The answer is one summary: each item's image and old -> new version, its
+health, the update's activity id and the previous image for a rollback.
+
+- `items`: names as shown on arcane_updates_board (container or project names; write container:<name> or
+  project:<name> if both exist), at most 20, leaf services first. Call arcane_updates_board first and show
+  the user the list.
+- Every item must have a pending update and is checked before anything runs: the MCP server's own
+  deployment and blocked items (a Postgres major-version change, a container-name conflict) are refused,
+  and then nothing runs.
+- Databases and core infrastructure need confirm=true: without it the result has needs_confirmation=true
+  and the plan. Ask the user (back up databases first, see `backup_first`) and only after a clear yes call
+  again with confirm=true. Anything else is a routine update and runs straight away.
+
+Examples:
+- {"items": ["searxng", "mealiev1", "lantern-runner"]}
+- {"items": ["immich", "postgresql18-fitness"], "env_id": "nas", "confirm": true}
+"""
+
 LOGS_DESCRIPTION = """\
 Collect recent logs from a container, or from every container of a compose project. Read-only.
 
@@ -581,10 +606,15 @@ Examples:
 """
 
 UPDATES_DESCRIPTION = """\
-Read-only update review for one environment: every container or project with a newer image, the latest
-version, a risk tag where the update deserves a closer look (moving tag, database, core infra; these are
-heuristics, not a compatibility check), images Arcane can't check (untagged), and whether the auto-update
-job is on. Each item carries the `arcane_run` command that would update it; it is only shown, never run.
+Read-only update review for one environment: every container or project with a newer image, its current
+and latest version, a risk level (low / medium / high) from the kind of update (a new build of the same tag
+vs. a new tag or major version), the image (database, core infra) and its tag (moving or pre-release); these
+are heuristics, not a compatibility check. It also says when Arcane last checked each item (older than
+UPDATE_STALE_MINUTES is "unverified", with a re-check command), which items share an image, stopped projects
+(an upgrade starts them), container-name conflicts and the last failed automatic update, a backup command
+for databases, images Arcane can't check (untagged), and whether the auto-update job is on. A Postgres
+major-version change or a name conflict is shown as blocked, with no update command. Every other item
+carries the `arcane_run` command that would update it; it is only shown, never run.
 Prefer this over arcane_run when the user asks what needs updating or wants to review updates before
 applying them, then follow the arcane-safe-updates playbook. In Claude apps that render interactive
 connectors it is a sortable review table; elsewhere the text answer lists every item. When the user asks
@@ -620,7 +650,9 @@ Examples:
 VULN_DESCRIPTION = """\
 Read-only vulnerability review for one environment: the scan summary and the images with critical or
 high CVEs, ranked running first and then by critical and high count (top 50), with what uses each image,
-whether an update exists and how many images were never scanned. With `image` it also lists that image's
+whether an update exists, and the images with no completed scan (failed scans listed with their error, so
+an unscanned image is never mistaken for a clean one; a partial or failed Vulnerability Scan job is shown
+with its cause). With `image` it also lists that image's
 critical and high CVEs (package, installed and fixed version, CVSS) and suggests commands to scan it,
 update its containers or (as a template that needs the user's reason) ignore a CVE; they are only shown,
 never run. Prefer this over arcane_run when the user asks about CVEs or whether anything is vulnerable,
@@ -727,6 +759,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     inline = InlineTools(runner, api, compose_editor, redactor, audit)
     env_tools = EnvTools(runner, compose_editor, inline, redactor, audit)
     collector = LogCollector(api, runner, redactor, audit)
+    update_sequence = UpdateSequence(runner, collector, audit)
     docs = docs or DocsClient(settings, redactor, audit)
 
     playbooks = playbooks if playbooks is not None else Playbooks()
@@ -1021,6 +1054,17 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                            lambda c: inline.image_build(dockerfile, tags, context, project, build_args, target,
                                                         no_cache, pull, env_id, c),
                            describe_tool("arcane_image_build"))
+
+    @mcp.tool(
+        name="arcane_update_sequence",
+        description=UPDATE_SEQUENCE_DESCRIPTION + APPROVAL_NOTE,
+        annotations=ToolAnnotations(title="Update one at a time", destructive_hint=True, open_world_hint=False),
+    )
+    async def arcane_update_sequence(items: list[str], env_id: str | None = None, confirm: bool = False,
+                                     ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_update_sequence", confirm,
+                           lambda c: update_sequence.run(items, env_id, c),
+                           describe_tool("arcane_update_sequence"))
 
     if settings.env_copy_enabled:
         @mcp.tool(

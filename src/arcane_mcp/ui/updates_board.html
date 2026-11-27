@@ -29,12 +29,19 @@ const APP = "arcane-updates-board";
   let board = null;
   let mode = "all";
   let needle = "";
+  const LEVEL_ORDER = { low: 0, medium: 1, high: 2 };
+  const LEVEL_CHIP = { low: "ok", medium: "info", high: "warn" };
+  function ago(min) {
+    if (min < 90) return min + " min ago";
+    if (min < 48 * 60) return Math.round(min / 60) + " h ago";
+    return Math.round(min / 1440) + " days ago";
+  }
 
   const columns = [
     { key: "name", label: "Name", render: (r) => nameCell(r) },
     { key: "project", label: "Project", value: (r) => r.project || "" },
     { key: "image", label: "Image", render: (r) => imageCell(r), value: (r) => r.image || "" },
-    { key: "risk", label: "Risk (heuristic)", value: (r) => (r.risk || []).length, render: (r) => riskCell(r) },
+    { key: "risk", label: "Risk (heuristic)", value: (r) => LEVEL_ORDER[r.level] || 0, render: (r) => riskCell(r) },
   ];
   const table = sortableTable(columns, [], { key: (r) => r.kind + ":" + r.name, expand: detail });
 
@@ -48,13 +55,20 @@ const APP = "arcane-updates-board";
   function imageCell(r) {
     const box = el("div");
     box.append(el("div", r.image ? null : "sub", r.image || (r.kind === "project" ? "whole project" : "?")));
-    if (r.latestVersion) box.append(el("div", "sub", "latest: " + r.latestVersion));
+    if (r.currentVersion && r.latestVersion) box.append(el("div", "sub", r.currentVersion + " → " + r.latestVersion));
+    else if (r.latestVersion) box.append(el("div", "sub", "latest: " + r.latestVersion));
+    if ((r.sameImage || []).length) box.append(el("div", "sub", "same image as " + r.sameImage.join(", ")));
+    if (r.checkedAt) box.append(el("div", "sub", "checked " + ago(r.checkedMinutesAgo)));
     return box;
   }
 
   function riskCell(r) {
     const box = el("div", "chips");
-    for (const tag of r.risk || []) box.append(chip(tag, tag === "moving tag" ? "info" : "warn"));
+    if (r.level) box.append(chip(r.level, LEVEL_CHIP[r.level] || "info"));
+    for (const tag of r.risk || []) box.append(chip(tag, "muted"));
+    if ((r.blockers || []).length) box.append(chip(r.migration ? "needs migration" : "blocked", "bad"));
+    if (r.stale) box.append(chip("unverified", "info"));
+    if (r.lastFailure) box.append(chip("last update failed", "bad"));
     if (r.updateError) box.append(chip("check failed", "bad"));
     if (r.autoUpdate) box.append(chip("auto-update", "muted"));
     if (r.self) box.append(chip("this server", "warn"));
@@ -64,13 +78,28 @@ const APP = "arcane-updates-board";
   function detail(r) {
     const box = el("div");
     if (r.updateError) box.append(el("div", "error", "Update check failed: " + r.updateError));
+    for (const b of r.blockers || []) box.append(el("div", "error", b));
+    if (r.lastFailure) {
+      const f = r.lastFailure;
+      box.append(el("div", "error", "Last failed " + (f.type || "update") + (f.repeated ? " (x" + f.repeated + ")" : "")
+        + " at " + (f.at || "?") + ": " + (f.message || "")));
+    }
     if ((r.containers || []).length) box.append(el("div", "sub", "Containers: " + r.containers.join(", ")));
+    if (r.stale) {
+      box.append(el("div", "note", "Arcane last checked this " + ago(r.checkedMinutesAgo)
+        + "; the flag may be stale. Re-check before updating:"));
+      if (r.recheck) box.append(handoffBlock(r.recheck));
+    }
+    if ((r.backup || []).length) {
+      box.append(el("div", "note", "Back up first. arcane-cli can't run commands inside a container, so run this on the Docker host:"));
+      for (const b of r.backup) box.append(el("pre", "note", b));
+    }
     if (r.handoff) box.append(handoffBlock(r.handoff));
     return box;
   }
 
   function visible(r) {
-    if (mode === "risky" && !(r.risk || []).length) return false;
+    if (mode === "risky" && r.level !== "high") return false;
     if (mode === "errors" && !r.updateError) return false;
     if (!needle) return true;
     return [r.name, r.project, r.image, (r.risk || []).join(" ")].join(" ").toLowerCase().includes(needle);
@@ -85,7 +114,7 @@ const APP = "arcane-updates-board";
     const banner = filterBanner(board);
     if (banner) main.append(banner);
     const tiles = el("div", "tiles");
-    tiles.append(tile(counts.updates || 0, "updates"), tile(counts.risky || 0, "risky"),
+    tiles.append(tile(counts.updates || 0, "updates"), tile(counts.risky || 0, "high risk"),
       tile(counts.errors || 0, "check errors"), tile(counts.untagged || 0, "untagged"));
     main.append(tiles);
     if (board.error) main.append(el("div", "error", board.error));
@@ -97,7 +126,7 @@ const APP = "arcane-updates-board";
       table.setRows(items.filter(visible));
       main.append(table.node);
       main.append(el("div", "note",
-        "Risk tags are heuristics from the safe-updates playbook (moving tag, database, core infra), "
+        "Risk levels are heuristics from the safe-updates playbook (update type, database, core infra, moving tag), "
         + "not a compatibility or security check."));
     }
     const untagged = board.untagged || [];

@@ -1,12 +1,20 @@
 """Update review: what has a newer image, how risky each update is, and what to run for it.
 
-Fed by ``containers list --all``, ``projects list --all`` and ``jobs list`` (all read-only). Risk tags
-are heuristics copied from the arcane-safe-updates playbook; they say "look closer", not "unsafe".
+Fed by ``containers list --all``, ``projects list --all``, ``jobs list`` and ``activities list --status failed``
+(all read-only). Risk levels and notes are heuristics from the arcane-safe-updates playbook; they say "look
+closer", not "unsafe".
+
+Each item gets a ``level`` (low / medium / high) from what kind of update it is (``updateType``: a new digest of the
+same tag, or a different tag), the kind of image (database, core infrastructure) and whether its tag moves. A
+Postgres major-version change is never offered as an update ("needs migration"). Items also say when Arcane last
+checked them (``checkedAt``, ``stale`` past UPDATE_STALE_MINUTES), which other items share their image, whether a
+project is stopped or has a container-name conflict, and the last failed automatic update.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from .. import policy
 from ..cli import CliRunner
@@ -16,9 +24,17 @@ from ._common import Item, _items
 
 MAX_UPDATE_ROWS = 100
 MOVING_TAGS = frozenset({"latest", "stable", "nightly", "dev", "edge"})
+# Moving tags that track unreleased builds: an update there is an unreviewed snapshot.
+PRERELEASE_TAGS = frozenset({"nightly", "dev", "edge"})
 _MOVING_PREFIX = re.compile(r"^(main|develop)(-|$)")
-_DATABASE = re.compile(r"postgres|mysql|mariadb|mongo|redis")
+_DATABASE = re.compile(r"postgres|postgis|timescale|mysql|mariadb|mongo|redis")
+_POSTGRES = re.compile(r"postgres|postgis|timescale")
 _INFRA = re.compile(r"traefik|caddy|nginx-proxy|cloudflared|pihole|adguard|authelia|authentik")
+_MAJOR = re.compile(r"^v?(\d+)")
+_NAME_CONFLICT = re.compile(r'container name \\?"/?([\w.-]+)\\?" is already in use')
+LEVELS = ("low", "medium", "high")
+FAILED_ACTIVITY_LIMIT = 50
+_UPDATE_ACTIVITY_TYPES = {"auto_update", "project_deploy", "project_redeploy", "container_redeploy"}
 
 
 def split_image(ref: str) -> tuple[str, str | None]:
@@ -36,6 +52,10 @@ def is_moving_tag(image: str) -> bool:
     return tag is None or tag.lower() in MOVING_TAGS or bool(_MOVING_PREFIX.match(tag.lower()))
 
 
+def is_database(image: str | None) -> bool:
+    return bool(image) and bool(_DATABASE.search(split_image(image)[0]))
+
+
 def risk_tags(image: str | None) -> list[str]:
     if not image:
         return []
@@ -50,9 +70,82 @@ def risk_tags(image: str | None) -> list[str]:
     return tags
 
 
+def _major(version: str | None) -> int | None:
+    m = _MAJOR.match(str(version or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def major_change(image: str | None, current: str | None, latest: str | None) -> tuple[int, int] | None:
+    """``(from, to)`` when an update moves to another major version (from the versions, else the tag)."""
+    old = _major(current) if _major(current) is not None else _major(split_image(image or "")[1])
+    new = _major(latest)
+    return (old, new) if old is not None and new is not None and old != new else None
+
+
+def assess(image: str | None, update_type: str | None = None, current: str | None = None,
+           latest: str | None = None) -> Item:
+    """``{level, notes, migration?}`` for one image's update. Heuristic only."""
+    if not image:
+        return {"level": "medium", "notes": []}
+    base, tag = split_image(image)
+    moving, db, infra = is_moving_tag(image), bool(_DATABASE.search(base)), bool(_INFRA.search(base))
+    notes: list[str] = []
+    level = 0 if update_type == "digest" else 1  # a rebuild of the same tag vs. a new tag (or unknown)
+    if update_type == "digest":
+        notes.append("same tag, new build")
+    elif update_type == "tag":
+        notes.append("new tag")
+    if moving:
+        notes.append("moving tag")
+        if (tag or "").lower() in PRERELEASE_TAGS or _MOVING_PREFIX.match((tag or "").lower()):
+            level = max(level, 1)
+            notes.append("pre-release build")
+    out: Item = {}
+    jump = major_change(image, current, latest)
+    if db:
+        notes.append("database")
+        if moving:  # a database on :latest can be any version next, including a new major
+            level = 2
+            notes.append("database on a moving tag can jump major versions")
+        elif update_type != "digest":
+            level = 2
+    if jump:
+        level = 2
+        notes.append(f"major version {jump[0]} -> {jump[1]}")
+        if _POSTGRES.search(base):
+            out["migration"] = (f"Postgres {jump[0]} -> {jump[1]} won't start on the old data directory: it needs "
+                                "a dump and restore (or pg_upgrade), not an image update. See "
+                                "https://www.postgresql.org/docs/current/upgrading.html")
+    if infra:
+        level = max(level + 1, 1)
+        notes.append("core infra")
+    return {"level": LEVELS[min(level, 2)], "notes": notes, **out}
+
+
+def backup_hint(name: str, image: str | None) -> str | None:
+    """A dump command for a database container, to run on the Docker host before updating it.
+
+    arcane-cli has no exec command, so this is never a hand-off: the user runs it themselves."""
+    base = split_image(image or "")[0]
+    stamp = "$(date +%Y%m%d-%H%M)"
+    if _POSTGRES.search(base):
+        cmd = f"docker exec {name} sh -c 'pg_dumpall -U \"${{POSTGRES_USER:-postgres}}\"' > {name}-{stamp}.sql"
+    elif "mariadb" in base or "mysql" in base:
+        tool = "mariadb-dump" if "mariadb" in base else "mysqldump"
+        cmd = (f"docker exec {name} sh -c '{tool} --all-databases -uroot "
+               f"-p\"${{MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}}\"' > {name}-{stamp}.sql")
+    elif "mongo" in base:
+        cmd = f"docker exec {name} mongodump --archive > {name}-{stamp}.archive"
+    elif "redis" in base:
+        cmd = f"docker exec {name} redis-cli SAVE  # then copy dump.rdb out of its data volume"
+    else:
+        return None
+    return cmd
+
+
 def _rank(item: Item) -> int:
-    risk = item["risk"]
-    return 2 if "core infra" in risk else 1 if "database" in risk else 0
+    notes = item["risk"]
+    return 2 if "core infra" in notes else 1 if "database" in notes else 0
 
 
 def _auto_update(result: Item) -> Item | None:
@@ -62,6 +155,33 @@ def _auto_update(result: Item) -> Item | None:
         if isinstance(job, dict) and job.get("id") == "auto-update":
             return {"enabled": bool(job.get("enabled")), "unmet": list(job.get("unmetPrerequisites") or [])}
     return None
+
+
+def _age_minutes(stamp: Any, now: datetime) -> int | None:
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return max(int((now - then).total_seconds() // 60), 0)
+
+
+def _failures(result: Item) -> dict[str, Item]:
+    """The newest failed update-type activity per resource name (``activities list`` compact rows)."""
+    out: dict[str, Item] = {}
+    for a in _items(result):
+        if str(a.get("type")) not in _UPDATE_ACTIVITY_TYPES:
+            continue
+        name = str(a.get("resourceName") or "")
+        when = a.get("lastAt") or a.get("startedAt")
+        entry = {k: v for k, v in (("type", a.get("type")), ("at", when), ("message", a.get("error") or a.get("message")),
+                                   ("repeated", a.get("repeated")), ("id", a.get("id"))) if v}
+        if name and name not in out:
+            out[name] = entry
+    return out
 
 
 def collect(runner: CliRunner, env_id: str | None = None, project: str | None = None,
@@ -79,11 +199,16 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
     containers_r = common.run_ro(runner, ["containers", "list", "--all"], env)
     projects_r = common.run_ro(runner, ["projects", "list", "--all"], env)
     jobs_r = common.run_ro(runner, ["jobs", "list"], env)
+    failed_r = common.run_ro(runner, ["activities", "list", "--status", "failed", "--limit",
+                                      str(FAILED_ACTIVITY_LIMIT)], env)
 
     errors = [common.error_of(r) for r in (containers_r, projects_r) if not r.get("ok")]
-    containers, projects = common.filter_lists(names, _items(containers_r), _items(projects_r))
+    all_containers = _items(containers_r)
+    containers, projects = common.filter_lists(names, all_containers, _items(projects_r))
     managed = {str(p.get("name")): p for p in projects}
     flagged_projects = {n for n, p in managed.items() if p.get("hasUpdate") or p.get("updateErrors")}
+    failures = _failures(failed_r) if failed_r.get("ok") else {}
+    ctx = _Context(settings, env, datetime.now(timezone.utc), all_containers, failures)
 
     items: list[Item] = []
     untagged: list[Item] = []
@@ -97,11 +222,12 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
         if project and str(project) in flagged_projects:
             by_project.setdefault(str(project), []).append(c)
             continue
-        items.append(_container_item(settings, c, env))
+        items.append(_container_item(ctx, c))
 
     for name in sorted(flagged_projects):
-        items.append(_project_item(settings, name, managed[name], by_project.get(name, []), env))
+        items.append(_project_item(ctx, name, managed[name], by_project.get(name, [])))
 
+    _link_shared_images(items)
     items.sort(key=lambda i: (_rank(i), i["name"].lower()))
     # One per thing to update: a project counts once (even with no containers, e.g. a stopped one),
     # and a container only when it isn't already covered by its project. Check errors aren't updates.
@@ -110,11 +236,15 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
               if managed[n].get("hasUpdate") or any(c.get("hasUpdate") for c in by_project.get(n, [])))
     counts = {"updates": to_update,
               "containers": sum(1 for c in containers if c.get("hasUpdate")),
-              "risky": sum(1 for i in items if i["risk"]),
+              "risky": sum(1 for i in items if i["level"] == "high"),
+              "by_level": {lvl: sum(1 for i in items if i["level"] == lvl) for lvl in LEVELS},
               "errors": sum(1 for i in items if i.get("updateError")),
+              "stale": sum(1 for i in items if i.get("stale")),
+              "blocked": sum(1 for i in items if i.get("blockers")),
               "untagged": len(untagged)}
     payload.update(items=items[:MAX_UPDATE_ROWS], untagged=untagged[:MAX_UPDATE_ROWS], counts=counts,
-                   auto_update=_auto_update(jobs_r) if jobs_r.get("ok") else None)
+                   auto_update=_auto_update(jobs_r) if jobs_r.get("ok") else None,
+                   stale_after_minutes=settings.update_stale_minutes)
     if len(items) > MAX_UPDATE_ROWS or any(r.get("truncated") for r in (containers_r, projects_r)):
         payload["truncated"] = True
     if errors:
@@ -122,47 +252,153 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
     return payload
 
 
-def _container_item(settings: Settings, c: Item, env: str) -> Item:
+class _Context:
+    def __init__(self, settings: Settings, env: str, now: datetime, containers: list[Item],
+                 failures: dict[str, Item]) -> None:
+        self.settings, self.env, self.now, self.failures = settings, env, now, failures
+        # Every container by name (unfiltered), to spot name conflicts with a project's services.
+        self.by_name = {str(c.get("name") or "").lstrip("/"): c for c in containers if c.get("name")}
+
+
+def _checked(ctx: _Context, item: Item, stamp: Any, images: list[str]) -> None:
+    """``checkedAt`` / ``stale`` and, for a stale flag, a re-check hand-off (``images updates check``)."""
+    age = _age_minutes(stamp, ctx.now)
+    if age is None:
+        return
+    item["checkedAt"] = stamp
+    item["checkedMinutesAgo"] = age
+    if age > ctx.settings.update_stale_minutes and images:
+        item["stale"] = True
+        item["recheck"] = common.handoff(f"Re-check {item['name']}", ["images", "updates", "check", *images[:3]],
+                                         ctx.env)
+
+
+def _container_item(ctx: _Context, c: Item) -> Item:
     name, project = str(c.get("name") or "?"), c.get("project")
-    is_self = common.is_self_container(settings, name, str(project) if project else None)
-    item: Item = {"kind": "container", "name": name, "image": c.get("image") or "",
-                  "risk": risk_tags(c.get("image")), "self": is_self,
-                  "handoff": common.handoff(f"Update {name}", ["containers", "update", name], env,
+    image = c.get("image") or ""
+    is_self = common.is_self_container(ctx.settings, name, str(project) if project else None)
+    risk = assess(image, c.get("updateType"), c.get("currentVersion"), c.get("latestVersion"))
+    item: Item = {"kind": "container", "name": name, "image": image, "level": risk["level"],
+                  "risk": risk["notes"], "self": is_self,
+                  "handoff": common.handoff(f"Update {name}", ["containers", "update", name], ctx.env,
                                             self_target=is_self)}
-    for key in ("project", "latestVersion", "updateError", "autoUpdate"):
+    for key in ("project", "updateType", "currentVersion", "latestVersion", "updateError", "autoUpdate"):
         if c.get(key) not in (None, "", [], {}):
             item[key] = c[key]
+    _finish(ctx, item, risk, [(name, image)], c.get("checkedAt"), [image] if image else [])
     return item
 
 
-def _project_item(settings: Settings, name: str, p: Item, updating: list[Item], env: str) -> Item:
-    images = [str(c["image"]) for c in updating if c.get("image")]
-    risk: list[str] = []
-    for image in images:
-        risk += [t for t in risk_tags(image) if t not in risk]
+def _project_item(ctx: _Context, name: str, p: Item, updating: list[Item]) -> Item:
+    # Per-service details from the project when it has them (a stopped project has no containers).
+    service_updates = [s for s in p.get("serviceUpdates") or [] if isinstance(s, dict)]
+    images = [str(c["image"]) for c in updating if c.get("image")] or \
+        [str(s["image"]) for s in service_updates if s.get("image")]
+    sources = updating or service_updates
+    level, notes, migration = 0, [], None
+    for src in sources:
+        risk = assess(src.get("image"), src.get("updateType"), src.get("currentVersion"), src.get("latestVersion"))
+        level = max(level, LEVELS.index(risk["level"]))
+        notes += [t for t in risk["notes"] if t not in notes]
+        migration = migration or risk.get("migration")
+    if not sources:
+        level = 1  # nothing known about what changes
     errors = [str(c["updateError"]) for c in updating if c.get("updateError")]
-    is_self = common.is_self_project(settings, name) or any(
-        common.is_self_container(settings, str(c.get("name") or ""), name) for c in updating)
+    is_self = common.is_self_project(ctx.settings, name) or any(
+        common.is_self_container(ctx.settings, str(c.get("name") or ""), name) for c in updating)
     item: Item = {"kind": "project", "name": name, "project": name, "image": ", ".join(images[:3]),
-                  "risk": risk, "self": is_self, "containers": [str(c.get("name")) for c in updating],
-                  "handoff": common.handoff(f"Upgrade {name}", ["projects", "upgrade", name], env,
+                  "level": LEVELS[level], "risk": notes, "self": is_self,
+                  "containers": [str(c.get("name")) for c in updating],
+                  "handoff": common.handoff(f"Upgrade {name}", ["projects", "upgrade", name], ctx.env,
                                             self_target=is_self)}
-    latest = next((c["latestVersion"] for c in updating if c.get("latestVersion")), None)
-    if latest:
-        item["latestVersion"] = latest
+    first = next((s for s in sources if s.get("latestVersion")), None)
+    if first:
+        item["latestVersion"] = first["latestVersion"]
+        if first.get("currentVersion"):
+            item["currentVersion"] = first["currentVersion"]
     if errors:
         item["updateError"] = errors[0]
     elif p.get("updateErrors"):
         item["updateError"] = f"{p['updateErrors']} image update check(s) failed"
+    if str(p.get("status") or "").lower() not in ("running", "") and str(p.get("running", "")).startswith("0/"):
+        item["stopped"] = True
+        item["risk"] = [*item["risk"], "stopped: upgrade will start it"]
+    conflicts = _name_conflicts(ctx, name, p)
+    if conflicts:
+        item["conflicts"] = conflicts
+    members = [(str(c.get("name")), str(c.get("image") or "")) for c in updating] or \
+        [(str(s.get("service")), str(s.get("image") or "")) for s in service_updates]
+    _finish(ctx, item, {"migration": migration}, members, p.get("checkedAt"), images)
     return item
+
+
+def _name_conflicts(ctx: _Context, project: str, p: Item) -> list[str]:
+    """Explicit container names in the project's services that another container already uses."""
+    found = []
+    for s in p.get("services") or []:
+        cname = s.get("container") if isinstance(s, dict) else None
+        other = ctx.by_name.get(str(cname)) if cname else None
+        if other is not None and str(other.get("project") or "") != project:
+            found.append(str(cname))
+    return found
+
+
+def _finish(ctx: _Context, item: Item, risk: Item, members: list[tuple[str, str]], checked: Any,
+            images: list[str]) -> None:
+    """Shared by both item kinds: check age, last failure, blockers, database backup."""
+    _checked(ctx, item, checked, images)
+    failure = ctx.failures.get(item["name"])
+    if failure:
+        item["lastFailure"] = failure
+        m = _NAME_CONFLICT.search(str(failure.get("message") or ""))
+        if m and m.group(1) not in item.get("conflicts", []):
+            item["conflicts"] = [*item.get("conflicts", []), m.group(1)]
+    blockers = []
+    if risk.get("migration"):
+        blockers.append(risk["migration"])
+        item["migration"] = True
+    for cname in item.get("conflicts", []):
+        blockers.append(f"Container name '{cname}' is already used by another container, so this upgrade fails "
+                        "until one of them is renamed or removed.")
+    if blockers:
+        item["blockers"] = blockers
+        item["level"] = "high"
+        item.pop("handoff", None)  # nothing to run until it's resolved
+    dumps = [h for h in (backup_hint(n, img) for n, img in members if is_database(img)) if h]
+    if dumps:
+        item["backup"] = dumps[:3]
+
+
+def _link_shared_images(items: list[Item]) -> None:
+    """``sameImage``: the other items that use one of this item's images (one pull serves them all)."""
+    users: dict[str, list[str]] = {}
+    for i in items:
+        for image in {s.strip() for s in str(i.get("image") or "").split(",") if s.strip()}:
+            users.setdefault(image, []).append(i["name"])
+    for i in items:
+        others = sorted({n for image in str(i.get("image") or "").split(",")
+                         for n in users.get(image.strip(), []) if n != i["name"]}, key=str.lower)
+        if others:
+            i["sameImage"] = others
+
+
+def _versions(i: Item) -> str:
+    if i.get("currentVersion") and i.get("latestVersion"):
+        return f"{i['currentVersion']} -> {i['latestVersion']}"
+    return f"-> {i['latestVersion']}" if i.get("latestVersion") else "-> newer image"
 
 
 def render_text(p: Item) -> str:
     if "counts" not in p:
         return f"Update review unavailable: {p.get('error')}"
     n = p["counts"]
+    lv = n.get("by_level") or {}
     lines = [f"Updates in {p.get('env_name')}: {n['updates']} to update ({n.get('containers', 0)} containers), "
-             f"{n['risky']} risky, {n['errors']} check errors"]
+             f"{n['risky']} high risk ({lv.get('medium', 0)} medium, {lv.get('low', 0)} low), "
+             f"{n['errors']} check errors"]
+    if n.get("stale") or n.get("blocked"):
+        lines.append(f"{n.get('stale', 0)} with an update flag older than {p.get('stale_after_minutes')} min "
+                     f"(unverified), {n.get('blocked', 0)} blocked")
     if common.filter_line(p):
         lines.append(common.filter_line(p))
     if p.get("error"):
@@ -170,12 +406,27 @@ def render_text(p: Item) -> str:
     for i in p.get("items") or []:
         where = f" ({i['project']})" if i.get("project") and i["kind"] == "container" else \
             " (project)" if i["kind"] == "project" else ""
-        latest = i.get("latestVersion") or "newer image"
-        risk = f" [{', '.join(i['risk'])}]" if i["risk"] else ""
+        notes = f" [{i['level']}: {', '.join(i['risk'])}]" if i["risk"] else f" [{i['level']}]"
         err = f" (check failed: {i['updateError']})" if i.get("updateError") else ""
         image = i["image"] or ("its images" if i["kind"] == "project" else "?")
-        lines.append(f"- {i['name']}{where}: {image} -> {latest}{risk}{err} | run: "
-                     f"{common.handoff_text(i['handoff'])}")
+        line = f"- {i['name']}{where}: {image} {_versions(i)}{notes}{err}"
+        if i.get("stale"):
+            line += f" (unverified: checked {i['checkedMinutesAgo']} min ago)"
+        if i.get("sameImage"):
+            line += f" (same image as {', '.join(i['sameImage'])})"
+        if i.get("blockers"):
+            lines.append(line + " | BLOCKED")
+            lines += [f"    {b}" for b in i["blockers"]]
+        else:
+            lines.append(f"{line} | run: {common.handoff_text(i['handoff'])}")
+        if i.get("lastFailure"):
+            f = i["lastFailure"]
+            times = f" x{f['repeated']}" if f.get("repeated") else ""
+            lines.append(f"    last failed {f.get('type', 'update')}{times} at {f.get('at', '?')}: {f.get('message', '')}")
+        if i.get("recheck"):
+            lines.append(f"    re-check first: {common.handoff_text(i['recheck'])}")
+        for b in i.get("backup") or []:
+            lines.append(f"    back up first (on the Docker host): {b}")
     if not p.get("items"):
         lines.append("Everything that matches is up to date." if p.get("filter") else "Everything is up to date.")
     if p.get("truncated"):
@@ -187,6 +438,6 @@ def render_text(p: Item) -> str:
     if auto:
         unmet = f" (needs: {', '.join(auto['unmet'])})" if auto["unmet"] else ""
         lines.append(f"Auto-update job: {'on' if auto['enabled'] else 'off'}{unmet}")
-    lines.append("Risk tags are heuristics (moving tag, database, core infra); follow the arcane-safe-updates "
-                 "playbook before running anything.")
+    lines.append("Risk levels are heuristics (update type, database, core infra, moving tag); follow the "
+                 "arcane-safe-updates playbook before running anything.")
     return "\n".join(lines)

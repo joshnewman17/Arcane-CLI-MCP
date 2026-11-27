@@ -49,7 +49,7 @@ def test_container_projection():
         "id": "000000000000", "name": "svc-1", "image": "ghcr.io/example/app:latest", "state": "running",
         "status": "Up 2 days (healthy)", "health": "healthy", "project": "media", "service": "web",
         "ports": ["8088->8080/tcp", "9000/udp"], "networks": ["bridge", "media_default"],
-        "hasUpdate": True, "autoUpdate": True,
+        "hasUpdate": True, "checkedAt": "2026-10-21T23:00:46Z", "autoUpdate": True,
     }
 
 
@@ -159,3 +159,43 @@ def test_runner_compact_false_returns_full(runner, canned):
 def test_environments_unaffected_by_compact(runner, canned):
     canned(wrap([{"id": "0", "name": "local", "status": "online", "apiUrl": "x"}]))
     assert runner.environments()["environments"] == [{"id": "0", "name": "local", "status": "online"}]
+
+
+def test_update_details_only_for_items_with_an_update():
+    info = {"checkTime": "2026-11-26T03:00:00Z", "updateType": "tag", "currentVersion": "2026.11.23-a7163d091",
+            "latestVersion": "2026.11.26-b5605b8f2", "hasUpdate": True}
+    out = c.container(container_item(updateInfo=info))
+    assert out["currentVersion"] == "2026.11.23-a7163d091" and out["latestVersion"] == "2026.11.26-b5605b8f2"
+    assert out["updateType"] == "tag" and out["checkedAt"] == "2026-11-26T03:00:00Z"
+    quiet = c.container(container_item(updateInfo={**info, "hasUpdate": False, "latestVersion": ""}))
+    assert not {"updateType", "checkedAt", "currentVersion", "latestVersion"} & set(quiet)
+
+
+def test_project_service_container_names_and_service_updates():
+    p = {"name": "mealie-app", "status": "stopped", "runningCount": 0, "serviceCount": 1,
+         "runtimeServices": [{"name": "mealie", "status": "stopped", "image": "ghcr.io/mealie-recipes/mealie:nightly",
+                              "serviceConfig": {"container_name": "mealiev1"}},
+                             {"name": "db", "status": "running", "containerName": "db"}],
+         "updateInfo": {"hasUpdate": True, "lastCheckedAt": "2026-11-26T03:00:00Z", "serviceUpdates": {
+             "mealie": {"imageRef": "ghcr.io/mealie-recipes/mealie:nightly",
+                        "updateInfo": {"hasUpdate": True, "updateType": "digest"}},
+             "db": {"imageRef": "postgres:18", "updateInfo": {"hasUpdate": False}}}}}
+    out = c.project(p)
+    assert out["services"][0]["container"] == "mealiev1" and "container" not in out["services"][1]
+    assert out["checkedAt"] == "2026-11-26T03:00:00Z"
+    assert out["serviceUpdates"] == [{"service": "mealie", "image": "ghcr.io/mealie-recipes/mealie:nightly",
+                                      "hasUpdate": True, "updateType": "digest"}]
+
+
+def test_updater_result_explains_stale_skips_and_rollback():
+    data = {"success": True, "data": {"updated": 1, "skipped": 1, "items": [
+        {"resourceName": "postgresql18-fitness", "status": "skipped", "error": "image digest unchanged after pull",
+         "updateAvailable": False},
+        {"resourceName": "searxng", "status": "updated", "oldImages": {"main": "searxng/searxng@sha256:abc"},
+         "newImages": {"main": "searxng/searxng:latest"}}]}}
+    out, changed = c.compact(("containers", "update"), data)
+    skipped, updated = out["data"]["items"]
+    assert changed and skipped["note"].startswith("already up to date") and skipped["error"]
+    assert updated["previousImage"] == "searxng/searxng@sha256:abc" and "roll back" in updated["rollback"]
+    assert data["data"]["items"][0].get("note") is None  # the input isn't modified
+    assert c.compact(("containers", "update"), {"data": "Container x updated"}) == ({"data": "Container x updated"}, False)

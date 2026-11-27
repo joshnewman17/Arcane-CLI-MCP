@@ -11,7 +11,7 @@ SKILLS = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
 TOOLS = {"arcane_run", "arcane_cli_help", "arcane_api_get", "arcane_environments", "arcane_project_compose", "arcane_project_create", "arcane_playbook", "arcane_logs", "arcane_docs",
          "arcane_status_board", "arcane_updates_board", "arcane_disk_board", "arcane_vuln_board", "arcane_project_view",
          "arcane_template_read", "arcane_template_deploy", "arcane_template_save",
-         "arcane_container_edit", "arcane_container_create", "arcane_project_file", "arcane_image_build",
+         "arcane_container_edit", "arcane_container_create", "arcane_project_file", "arcane_image_build", "arcane_update_sequence",
          "arcane_env_copy", "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill"}
 
 
@@ -95,3 +95,13 @@ def test_server_serves_the_same_files_as_the_plugin():
     from arcane_mcp.playbooks import Playbooks, default_root
     assert default_root() == ROOT / "skills"
     assert {p.name for p in Playbooks()} == {s.name for s in SKILLS}
+
+
+def test_playbook_names_resolve_without_the_prefix():
+    from arcane_mcp.playbooks import Playbooks
+    books = Playbooks()
+    for name in ("arcane-safe-updates", "safe-updates", "Safe updates", "safe_updates", "arcane-safe-update"):
+        got = books.get(name)
+        assert got["ok"] and got["name"] == "arcane-safe-updates", name
+    assert books.get("nope")["ok"] is False
+    assert books.get("arcane")["ok"] is False  # ambiguous: never guesses between playbooks

@@ -162,6 +162,12 @@ const APP = "arcane-vuln-board";
     }
     if (board.error) main.append(el("div", "error", board.error));
     for (const w of board.warnings || []) main.append(el("div", "note", w));
+    if (board.scan_job) {
+      const j = board.scan_job;
+      main.append(el("div", "error", "Scan job " + (j.name || "") + " last run " + j.status
+        + (j.message ? ": " + j.message : "")));
+    }
+    if (board.scan_hint) main.append(el("div", "note", board.scan_hint));
     if (board.image) main.append(detailPanel());
     main.append(el("h2", null, "Images, running first"));
     const rows = visibleImages();
@@ -171,6 +177,21 @@ const APP = "arcane-vuln-board";
       main.append(imageTable.node);
     }
     if (board.truncated) main.append(el("div", "note", "Showing the top images only; some were cut."));
+    const unscanned = board.not_scanned || [];
+    if (unscanned.length) {
+      const list = el("div");
+      list.append(el("div", "sub", "Findings for these images are unknown, not zero."));
+      for (const r of unscanned) {
+        const row = el("div", "row");
+        row.append(el("span", "name", r.image));
+        row.append(r.running ? chip("running", "warn") : chip("not running", "muted"));
+        row.append(r.scanStatus === "failed" ? chip("scan failed", "bad")
+          : chip(r.scanStatus ? "scan " + r.scanStatus : "never scanned", "muted"));
+        list.append(row);
+        if (r.scanError) list.append(el("div", "sub", r.scanError));
+      }
+      main.append(expandable("Not scanned (" + unscanned.length + ")", list, unscanned.some((r) => r.scanStatus === "failed")));
+    }
     bridge.reportSize();
   }
 

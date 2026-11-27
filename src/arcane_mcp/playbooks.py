@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,8 +48,21 @@ class Playbooks:
     def listing(self) -> dict[str, Any]:
         return {"playbooks": [{"name": p.name, "use_when": p.description} for p in self]}
 
+    def resolve(self, name: str) -> str | None:
+        """The bundled playbook ``name`` means: exact, then case/space-insensitive with or without the
+        ``arcane-`` prefix ("safe-updates", "Safe updates"), then one unambiguous close match."""
+        if name in self._items:
+            return name
+        key = re.sub(r"[\s_]+", "-", name.strip().lower())
+        key = key if key.startswith("arcane-") else f"arcane-{key}"
+        if key in self._items:
+            return key
+        close = difflib.get_close_matches(key, list(self._items), n=2, cutoff=0.8)
+        return close[0] if len(close) == 1 else None
+
     def text(self, name: str) -> str | None:
-        playbook = self._items.get(name)
+        resolved = self.resolve(name)
+        playbook = self._items.get(resolved) if resolved else None
         if playbook is None:
             return None
         body = _FRONTMATTER.sub("", playbook.path.read_text(), count=1).strip()
@@ -61,7 +75,7 @@ class Playbooks:
     def get(self, name: str | None) -> dict[str, Any]:
         if not name:
             return {"ok": True, **self.listing()}
-        text = self.text(name)
-        if text is None:
+        resolved = self.resolve(name) if isinstance(name, str) else None
+        if resolved is None:
             return {"ok": False, "error": f"unknown playbook {name!r}", **self.listing()}
-        return {"ok": True, "name": name, "playbook": text}
+        return {"ok": True, "name": resolved, "playbook": self.text(resolved)}

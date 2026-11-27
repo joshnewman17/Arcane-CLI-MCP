@@ -362,6 +362,12 @@ def describe_tool(tool: str, **known: Any) -> Describe:
             q = f"Build image {_names(p.get('tags'))}?"
             lines += [f"Base images: {_names(p.get('base_images'))}" if p.get("base_images") else None,
                       f"Context: {p.get('context')}" if p.get("context") else None]
+        elif tool == "arcane_update_sequence":
+            plan = [i for i in p.get("plan") or [] if isinstance(i, dict)]
+            q = f"Update {len(plan)} item(s) one at a time, stopping at the first failure?"
+            lines += [f"Order: {_names([i.get('name') for i in plan])}",
+                      f"Databases / core infrastructure: {_names(p.get('risky'))}" if p.get("risky") else None,
+                      "Back up databases before approving." if any(i.get("backup_first") for i in plan) else None]
         elif tool == "arcane_env_copy":
             q = "Copy these variables? Values are never shown."
             lines += [f"From: {p.get('source') or _endpoint(known.get('source'))}",

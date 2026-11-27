@@ -111,6 +111,10 @@ class Settings:
     docs_repo: str = "getarcaneapp/website"
     docs_ref: str = "main"
     github_token: str | None = field(default=None, repr=False)
+    # Updates board: an "update available" flag checked longer ago than this is marked unverified.
+    update_stale_minutes: int = 60
+    # arcane_update_sequence: how long to wait for each item to be running (and healthy) after its update.
+    update_health_timeout_s: int = 120
 
     @property
     def access_enabled(self) -> bool:
@@ -238,6 +242,8 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         docs_repo=docs_repo,
         docs_ref=docs_ref,
         github_token=env.get("GITHUB_TOKEN", "").strip() or None,
+        update_stale_minutes=_int("UPDATE_STALE_MINUTES", env.get("UPDATE_STALE_MINUTES"), 60),
+        update_health_timeout_s=_int("UPDATE_HEALTH_TIMEOUT_S", env.get("UPDATE_HEALTH_TIMEOUT_S"), 120),
     )
 
 

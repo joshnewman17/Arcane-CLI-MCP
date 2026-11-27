@@ -1,6 +1,7 @@
 """The interactive screens: payloads, text fallbacks and the hand-offs they display."""
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -150,16 +151,20 @@ def test_updates_items_risk_and_order(runner, update_cli):
     by_name = {i["name"]: i for i in p["items"]}
     # Leaf items first; databases, then core infrastructure last.
     assert [i["name"] for i in p["items"]] == ["arcane-cli-mcp", "flaky", "mealie", "paperless", "traefik"]
-    assert by_name["mealie"]["risk"] == []
-    assert by_name["traefik"]["risk"] == ["core infra"]
-    assert by_name["paperless"]["risk"] == ["moving tag", "database"]  # postgres:latest in the project
+    assert by_name["mealie"]["risk"] == ["major version 1 -> 2"] and by_name["mealie"]["level"] == "high"
+    assert by_name["traefik"]["risk"] == ["core infra"] and by_name["traefik"]["level"] == "high"
+    # postgres:latest in the project: a database on a moving tag can jump major versions.
+    assert by_name["paperless"]["risk"][:2] == ["moving tag", "database"] and by_name["paperless"]["level"] == "high"
+    assert by_name["arcane-cli-mcp"]["level"] == "medium"  # a moving tag alone is a note, not high risk
+    assert "pg_dumpall" in by_name["paperless"]["backup"][0]
     assert by_name["paperless"]["kind"] == "project" and by_name["paperless"]["containers"] == ["db", "paperless-web"]
     assert by_name["paperless"]["handoff"]["args"] == ["projects", "upgrade", "paperless"]
     assert {i["name"] for i in p["items"]} == set(by_name)
     # Containers that are just in a flagged project aren't listed twice.
     assert "db" not in by_name and "paperless-web" not in by_name
     # 4 things to update: arcane-cli-mcp and paperless (projects), mealie and traefik; flaky only failed.
-    assert p["counts"] == {"updates": 4, "containers": 5, "risky": 3, "errors": 1, "untagged": 1}
+    assert p["counts"] == {"updates": 4, "containers": 5, "risky": 3, "errors": 1, "untagged": 1, "stale": 0,
+                           "blocked": 0, "by_level": {"low": 0, "medium": 2, "high": 3}}
     assert p["untagged"] == [{"name": "tunnel", "image": "b" * 12}]
 
 
@@ -174,6 +179,106 @@ def test_updates_counts_a_stopped_project_once(runner, cli):  # noqa: F811
     assert [i["name"] for i in p["items"]] == ["app", "solo"]
     assert p["counts"]["updates"] == 2 and p["counts"]["containers"] == 1
     assert "- app (project): its images -> newer image" in updates.render_text(p)
+    app = p["items"][0]
+    assert app["stopped"] is True and "stopped: upgrade will start it" in app["risk"]
+
+
+def one_board(cli, containers, projects=(), failed=()):  # noqa: F811
+    cli(responses={("containers", "list"): (0, {"data": list(containers)}, ""),
+                   ("projects", "list"): (0, {"data": list(projects)}, ""), ("jobs", "list"): (0, {"data": {}}, ""),
+                   ("activities", "list"): (0, {"data": list(failed)}, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+
+
+def with_info(c, **info):
+    c["updateInfo"].update(info)
+    return c
+
+
+def test_updates_stale_flags_are_marked_with_a_recheck(runner, cli):  # noqa: F811 - issue #28
+    old, fresh = "2026-01-01T00:00:00Z", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    one_board(cli, [with_info(ctr("postgresql18-fitness", "postgres:18", update=True), checkTime=old, updateType="digest"),
+                    with_info(ctr("app", "example/app:1.0", update=True), checkTime=fresh)])
+    p = updates.collect(runner)
+    pg, app = sorted(p["items"], key=lambda i: i["name"] != "postgresql18-fitness")
+    assert pg["stale"] is True and pg["checkedAt"] == old and pg["checkedMinutesAgo"] > 60
+    assert pg["recheck"]["args"] == ["images", "updates", "check", "postgres:18"] and pg["recheck"]["approval"] == "routine"
+    assert "stale" not in app and app["checkedMinutesAgo"] <= 1 and "recheck" not in app
+    assert p["counts"]["stale"] == 1 and p["stale_after_minutes"] == 60
+    text = updates.render_text(p)
+    assert "(unverified: checked" in text and 're-check first: arcane_run {"args":["images","updates","check","postgres:18"]' in text
+
+
+def test_updates_stopped_project_name_conflict_and_failed_auto_update(runner, cli):  # noqa: F811 - issue #29
+    mealie_app = {**proj("mealie-app", update=True, running=0), "status": "stopped",
+                  "runtimeServices": [{"name": "mealie", "status": "stopped", "image": "ghcr.io/mealie-recipes/mealie:nightly",
+                                       "serviceConfig": {"container_name": "mealiev1"}}]}
+    failure = {"id": "act-1", "type": "auto_update", "status": "failed", "resourceName": "mealie-app",
+               "latestMessage": "auto_update failed: failed to up services: Error response from daemon: Conflict. "
+                                'The container name "/mealiev1" is already in use by container "b9f238"',
+               "startedAt": "2026-11-26T03:00:00Z"}
+    one_board(cli, [ctr("mealiev1", "ghcr.io/mealie-recipes/mealie:nightly")], [mealie_app], [failure])
+    item = updates.collect(runner)["items"][0]
+    assert item["name"] == "mealie-app" and item["stopped"] is True
+    assert item["conflicts"] == ["mealiev1"] and item["level"] == "high" and "handoff" not in item
+    assert "already used by another container" in item["blockers"][0]
+    assert item["lastFailure"]["type"] == "auto_update" and item["lastFailure"]["id"] == "act-1"
+    text = updates.render_text(updates.collect(runner))
+    assert "| BLOCKED" in text and "last failed auto_update" in text and "projects\",\"upgrade" not in text
+
+
+def test_updates_conflict_from_the_failure_message_alone(runner, cli):  # noqa: F811
+    failure = {"type": "auto_update", "status": "failed", "resourceName": "app",
+               "error": 'Conflict. The container name \\"/other\\" is already in use', "startedAt": "2026-11-26T03:00:00Z"}
+    one_board(cli, [ctr("app", "example/app:1.0", update=True)], [], [failure])
+    assert updates.collect(runner)["items"][0]["conflicts"] == ["other"]
+
+
+@pytest.mark.parametrize("image,kind,current,latest,level", [
+    ("postgres:18", "digest", "18", "18", "low"),            # a rebuild of a pinned database tag
+    ("example/app:1.4", "digest", None, None, "low"),
+    ("example/app:latest", "digest", None, None, "low"),     # a moving tag alone is a note
+    ("example/app:nightly", "digest", None, None, "medium"),  # unreleased builds
+    ("example/app:1.4", "tag", "1.4", "1.5", "medium"),
+    ("example/app:1.4", "tag", "1.4", "2.0", "high"),        # major bump
+    ("mariadb:11.4", "tag", "11.4", "11.5", "high"),         # a database tag change
+    ("postgres:latest", "digest", None, None, "high"),       # can jump majors
+    ("traefik:v3.1", "digest", None, None, "medium"),        # core infra, rebuild
+    ("traefik:v3.1", "tag", "v3.1", "v3.2", "high"),
+])
+def test_assess_tiers_by_update_type(image, kind, current, latest, level):  # issue #30
+    assert updates.assess(image, kind, current, latest)["level"] == level
+
+
+def test_updates_postgres_major_is_blocked_as_needs_migration(runner, cli):  # noqa: F811 - issue #32
+    one_board(cli, [with_info(ctr("pg", "postgres:17", update=True, latest="18"), updateType="tag")])
+    item = updates.collect(runner)["items"][0]
+    assert item["migration"] is True and "handoff" not in item and "pg_upgrade" in item["blockers"][0]
+    assert "major version 17 -> 18" in item["risk"] and item["backup"]
+    assert updates.assess("postgres:17", "tag", "17", "17.2").get("migration") is None
+
+
+def test_updates_versions_and_shared_images(runner, cli):  # noqa: F811 - issue #30
+    runner_img = "myoung34/github-runner:latest"
+    one_board(cli, [with_info(ctr("searxng", "searxng/searxng:latest", update=True, latest="2026.11.26-b5605b8f2"),
+                              currentVersion="2026.11.23-a7163d091", updateType="digest"),
+                    ctr("Docker-Github-Actions-Runner", runner_img, update=True),
+                    ctr("runner", runner_img, project="lantern-runner", update=True)],
+              [proj("lantern-runner", update=True)])
+    p = updates.collect(runner)
+    by = {i["name"]: i for i in p["items"]}
+    assert by["searxng"]["currentVersion"] == "2026.11.23-a7163d091" and by["searxng"]["level"] == "low"
+    assert by["Docker-Github-Actions-Runner"]["sameImage"] == ["lantern-runner"]
+    assert by["lantern-runner"]["sameImage"] == ["Docker-Github-Actions-Runner"]
+    text = updates.render_text(p)
+    assert "searxng/searxng:latest 2026.11.23-a7163d091 -> 2026.11.26-b5605b8f2 [low:" in text
+    assert "(same image as lantern-runner)" in text
+
+
+def test_backup_hints_only_for_databases():
+    assert "mariadb-dump" in updates.backup_hint("db", "mariadb:11")
+    assert "mongodump" in updates.backup_hint("m", "mongo:7") and "redis-cli SAVE" in updates.backup_hint("r", "redis:7")
+    assert updates.backup_hint("app", "example/app:1") is None
 
 
 def test_updates_filter_by_project_and_container(runner, update_cli):
@@ -234,11 +339,13 @@ def test_updates_auto_update_from_jobs(runner, update_cli):
 
 def test_updates_text(runner, update_cli):
     text = updates.render_text(updates.collect(runner))
-    assert text.splitlines()[0] == "Updates in homelab: 4 to update (5 containers), 3 risky, 1 check errors"
-    assert ('- mealie: ghcr.io/mealie-recipes/mealie:v1.0.0 -> v2.0.0 | run: '
+    assert text.splitlines()[0] == ("Updates in homelab: 4 to update (5 containers), 3 high risk (2 medium, 0 low), "
+                                    "1 check errors")
+    assert ('- mealie: ghcr.io/mealie-recipes/mealie:v1.0.0 current -> v2.0.0 [high: major version 1 -> 2] | run: '
             'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}') in text
-    assert "- paperless (project): postgres:latest, ghcr.io/paperless-ngx/paperless-ngx:2.1 -> 2.2 " \
-           "[moving tag, database]" in text
+    assert "- paperless (project): postgres:latest, ghcr.io/paperless-ngx/paperless-ngx:2.1 current -> 2.2 " \
+           "[high: moving tag, database," in text
+    assert "back up first (on the Docker host): docker exec db sh -c 'pg_dumpall" in text
     assert "Untagged images" in text and "heuristics" in text
 
 
@@ -253,7 +360,7 @@ def test_updates_only_runs_read_only_commands(runner, update_cli):
     updates.collect(runner)
     assert_only_read_only(update_cli)
     assert {tuple(a[:2]) for a in update_cli.command_calls()} == {("containers", "list"), ("projects", "list"),
-                                                                  ("jobs", "list")}
+                                                                  ("jobs", "list"), ("activities", "list")}
 
 
 def test_updates_cli_failure(runner, cli):  # noqa: F811
@@ -530,7 +637,9 @@ def test_vulns_ranks_running_first_then_critical(runner, vuln_cli):
     assert [r["running"] for r in p["images"]] == [True, True, False]
     assert p["images"][0] == {"image": "nginx:1", "tags": ["nginx:1"], "critical": 1, "high": 5, "running": True,
                               "usedBy": ["web"], "hasUpdate": True}
-    assert p["counts"] == {"images": 5, "affected": 3, "running_affected": 2, "not_scanned": 1, "clean": 1}
+    assert p["counts"] == {"images": 5, "affected": 3, "running_affected": 2, "not_scanned": 1, "clean": 1,
+                           "scan_failed": 0}
+    assert p["not_scanned"] == [{"image": "unscanned:1", "running": True, "usedBy": ["u"]}]
     assert p["summary"] == {"critical": 4, "high": 31, "medium": 120, "low": 9, "total": 164, "scanned": 5,
                             "notScanned": 2}
     assert p["totals"] == {"critical": 4, "high": 14}
@@ -544,6 +653,42 @@ def test_vulns_text_without_image(runner, vuln_cli):
                                     "(2 images); all images: 4 critical, 31 high, 3 of 5 affected, 1 not scanned")
     assert "- nginx:1 1C/5H running-by web update available" in text
     assert "- redis:7 3C/0H unused" in text
+
+
+TRIVY_ERR = ("trivy scan failed: FATAL init error: DB error: failed to download vulnerability DB: "
+             "OCI artifact error: GET https://ghcr.io/v2/aquasecurity/trivy-db: TOOMANYREQUESTS")
+
+
+def test_vulns_failed_scans_are_listed_not_left_out(runner, cli):  # noqa: F811
+    failed = vimg("mealie:nightly", ["mealie"], scan=(0, 0), ident="9")
+    failed["vulnerabilityScan"].update(status="failed", error=TRIVY_ERR)
+    jobs = {"jobs": [{"id": "vulnerability-scan", "name": "Vulnerability Scan", "enabled": True,
+                      "lastRun": {"status": "partial", "outcome": {
+                          "message": "Vulnerability scan completed: 3 scanned, 4 failed",
+                          "targets": [{"id": "mealie:nightly", "status": "failed", "message": TRIVY_ERR}]}}}]}
+    cli(responses={("images", "list"): (0, {"data": [*VULN_IMAGES["data"], failed]}, ""),
+                   ("containers", "list"): (0, {"data": [*VULN_CONTAINERS["data"], ctr("mealie", "mealie:nightly")]}, ""),
+                   ("jobs", "list"): (0, jobs, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    p = vulns.collect(runner)
+    # A failed scan with a stale summary counts as not scanned, never as clean.
+    assert p["counts"]["clean"] == 1 and p["counts"]["not_scanned"] == 2 and p["counts"]["scan_failed"] == 1
+    first = p["not_scanned"][0]
+    assert first["image"] == "mealie:nightly" and first["scanStatus"] == "failed"
+    assert first["scanCause"] == "trivy_db_download"
+    assert p["scan_job"]["status"] == "partial" and p["scan_job"]["cause"] == "trivy_db_download"
+    assert "Trivy DB Registry" in p["scan_hint"]
+    text = vulns.render_text(p)
+    assert "2 not scanned (1 failed)" in text.splitlines()[0]
+    assert "Scan job 'Vulnerability Scan' last run partial: Vulnerability scan completed: 3 scanned, 4 failed" in text
+    assert "- mealie:nightly running (scan failed: trivy scan failed" in text and "Cause: Trivy could not" in text
+
+
+def test_vulns_scan_job_ok_is_not_reported(runner, vuln_cli):
+    assert vulns.scan_job({"data": {"jobs": [{"id": "vulnerability-scan", "lastRun": {"status": "success"}}]}}) is None
+    assert vulns.scan_failure_cause("manifest unknown") is None
+    p = vulns.collect(runner)
+    assert "scan_job" not in p and "scan_hint" not in p
 
 
 def test_vulns_filter_by_project(runner, cli):  # noqa: F811
