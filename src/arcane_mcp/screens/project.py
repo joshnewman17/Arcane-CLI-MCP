@@ -51,29 +51,42 @@ def collect(runner: CliRunner, collector: LogCollector, project: str, env_id: st
             return common.failure(payload, f"tail must be an integer between 1 and {MAX_TAIL}")
 
     project_r = common.run_ro(runner, ["projects", "get", project], env)
+    target = project  # what hand-offs name: the ID when the name alone is ambiguous to arcane-cli
+    if not project_r.get("ok") and "multiple" in common.error_of(project_r).lower():
+        try:
+            target = str(runner.resolve_project(project, env)["id"])
+        except LookupError as exc:
+            return common.failure(payload, str(exc))
+        project_r = common.run_ro(runner, ["projects", "get", target], env)
     containers_r = common.run_ro(runner, ["containers", "list", "--all"], env)
     if not project_r.get("ok"):
         return common.failure(payload, common.error_of(project_r))
     raw = _project_data(project_r)
+    name = str((raw or {}).get("name") or project)
+    if raw and str(raw.get("id")) != project and name.lower() != project.lower():
+        # arcane-cli matched part of another project's name.
+        return common.failure(payload, f"no project is named {project!r} (arcane-cli's closest match is "
+                                       f"{name!r}); use the exact project name or its ID")
     info = _pick(compact.project(raw), PROJECT_FIELDS) if raw else {"name": project}
-    info.setdefault("name", project)
+    info.setdefault("name", name)
 
-    mine = [c for c in _items(containers_r) if str(c.get("project")) == project]
+    # Containers carry the project's name (com.docker.compose.project), even when it was looked up by ID.
+    mine = [c for c in _items(containers_r) if str(c.get("project") or "").lower() == name.lower()]
     rows = []
     for c in sorted(mine, key=lambda c: str(c.get("name", "")).lower()):
         row = _pick(c, CONTAINER_FIELDS)
         row["issues"] = container_issues(row)
         rows.append(row)
 
-    is_self = common.is_self_project(settings, project) or any(
-        common.is_self_container(settings, str(r.get("name")), project) for r in rows)
+    is_self = common.is_self_project(settings, name) or any(
+        common.is_self_container(settings, str(r.get("name")), name) for r in rows)
     handoffs: list[Item] = []
     if not is_self:
         handoffs = [
-            common.handoff("Restart project", ["projects", "restart", project], env),
-            common.handoff("Redeploy project", ["projects", "redeploy", project], env),
-            common.handoff("Upgrade project (pull newer images)", ["projects", "upgrade", project], env),
-            common.handoff("Stop project", ["projects", "down", project], env),
+            common.handoff("Restart project", ["projects", "restart", target], env),
+            common.handoff("Redeploy project", ["projects", "redeploy", target], env),
+            common.handoff("Upgrade project (pull newer images)", ["projects", "upgrade", target], env),
+            common.handoff("Stop project", ["projects", "down", target], env),
         ]
     payload.update(project=info, containers=rows, handoffs=handoffs, self=is_self,
                    counts={"containers": len(rows), "running": sum(1 for r in rows if r.get("state") == "running"),
@@ -85,7 +98,7 @@ def collect(runner: CliRunner, collector: LogCollector, project: str, env_id: st
 
     if container is not None:
         if container not in {str(r.get("name")) for r in rows}:
-            return common.failure(payload, f"container {container!r} is not part of project {project!r}")
+            return common.failure(payload, f"container {container!r} is not part of project {name!r}")
         res = collector.collect(container=container, env_id=env, tail=want_tail)
         if not res.get("ok"):
             return common.failure(payload, str(res.get("error") or "could not read logs"))

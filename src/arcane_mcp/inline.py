@@ -469,10 +469,7 @@ class InlineTools:
     # -- projects workspace -------------------------------------------------------------------
 
     def _project(self, project: str, env: str) -> dict[str, Any]:
-        data = self._cli_json(["projects", "get", project], env)
-        if not isinstance(data, dict) or not data.get("id"):
-            raise LookupError(f"project {project!r} not found")
-        return data
+        return self.runner.resolve_project(project, env)
 
     def _workspace(self, env: str, project_id: str) -> list[dict[str, Any]]:
         r = self.api.get(f"/api/environments/{env}/projects/{project_id}/workspace", compact=False)
@@ -528,7 +525,7 @@ class InlineTools:
                 self.audit.record(**audit, outcome="error", reason="not found")
                 return {"ok": False, "error": f"{file} is not in the top folder of project {project!r}."}
             try:
-                text = self._file_content(project, file, env)
+                text = self._file_content(str(info["id"]), file, env)
             except LookupError as exc:
                 self.audit.record(**audit, outcome="error", reason=str(exc))
                 return {"ok": False, "error": str(exc)}
@@ -546,7 +543,7 @@ class InlineTools:
                                  "(Arcane UI) and reference them as ${VAR} instead.")
             if entry is not None and (entry.get("editable") is False or entry.get("readOnlyReason")):
                 raise ValueError(f"Arcane doesn't allow editing {file} ({entry.get('readOnlyReason') or 'read-only'})")
-            current = self._file_content(project, file, env) if entry is not None else ""
+            current = self._file_content(str(info["id"]), file, env) if entry is not None else ""
         except (ValueError, LookupError) as exc:
             self.audit.record(**audit, outcome="rejected", reason=str(exc))
             return {"ok": False, "error": str(exc)}
@@ -581,7 +578,7 @@ class InlineTools:
                                "arcane_project_file again with the same content and confirm=true. The project is "
                                "not redeployed."}
         code, stdout, stderr, timed_out = self._with_file(
-            "workspace-", file, content, ["projects", "workspace", "update", project, "--file", "{file}"], env)
+            "workspace-", file, content, ["projects", "workspace", "update", str(info["id"]), "--file", "{file}"], env)
         result = self._finish(audit, started, code, stdout, stderr, timed_out, result)
         if result["ok"]:
             result["message"] = (f"{file} saved. Running containers are unchanged until the project is redeployed: "

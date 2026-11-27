@@ -116,7 +116,7 @@ def test_confirmed_write_uploads_exact_content_from_private_temp_file(setup):
     r = editor.write("app", NEW, "0", confirm=True)
     assert r["ok"] is True and "redeploy" in r["message"]
     update = next(c for c in fake.calls if c[:2] == ["projects", "update"])
-    assert update[2] == "app" and update[-3:] == ["0", "--json", "--yes"]
+    assert update[2] == PROJECT_ID and update[-3:] == ["0", "--json", "--yes"]  # the ID, never a name to match
     assert fake.uploaded == NEW
     # The temp file lived under the server's private state dir and is gone afterwards.
     assert fake.uploaded_path.startswith(str(settings.state_dir))

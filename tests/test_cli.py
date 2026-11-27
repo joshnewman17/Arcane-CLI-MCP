@@ -275,3 +275,65 @@ def test_json_with_secret_named_object_keys_parses(runner, fake_run):
     r = runner.run(["registries", "list"])
     assert "raw_stdout" not in r
     assert r["data"]["data"][0] == {"name": "r", "apiKey": {"type": "string"}, "token": "[REDACTED]"}
+
+
+# -- exact project lookup ------------------------------------------------------------------------------
+
+def _scripted(monkeypatch, responses):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fake(argv, **kw):
+        args = argv[4:]
+        calls.append(args)
+        for key, (code, out, err) in responses.items():
+            if tuple(args[:len(key)]) == key:
+                return SimpleNamespace(returncode=code, stderr=err, stdout=json.dumps(out))
+        return SimpleNamespace(returncode=1, stderr="Error\nproject not found", stdout="")
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake)
+    return calls
+
+
+AMBIGUOUS = (1, "", 'Error\nmultiple projects match "mealie"; use the project ID or run `arcane projects list`')
+MEALIES = {"data": [{"id": "p-1", "name": "Mealie"}, {"id": "p-2", "name": "mealie-mcp"},
+                    {"id": "p-3", "name": "mealie-app"}]}
+
+
+def test_resolve_project_prefers_the_exact_name(runner, monkeypatch):
+    calls = _scripted(monkeypatch, {("projects", "get", "mealie"): AMBIGUOUS,
+                                    ("projects", "get", "p-1"): (0, {"data": {"id": "p-1", "name": "Mealie"}}, ""),
+                                    ("projects", "list"): (0, MEALIES, "")})
+    assert runner.resolve_project("mealie", "0")["id"] == "p-1"
+    assert ["projects", "list", "--all"] == calls[1][:3]
+
+
+def test_resolve_project_by_id_and_exact_get(runner, monkeypatch):
+    found = (0, {"data": {"id": "p-2", "name": "mealie-mcp"}}, "")
+    _scripted(monkeypatch, {("projects", "get", "p-2"): found, ("projects", "get", "MEALIE-MCP"): found})
+    assert runner.resolve_project("p-2", "0")["name"] == "mealie-mcp"
+    assert runner.resolve_project("MEALIE-MCP", "0")["id"] == "p-2"  # names ignore case
+
+
+def test_resolve_project_refuses_substring_matches(runner, monkeypatch):
+    # The CLI hands back mealie-mcp for "mcp": not the project the caller named.
+    _scripted(monkeypatch, {("projects", "get", "mcp"): (0, {"data": {"id": "p-2", "name": "mealie-mcp"}}, "")})
+    with pytest.raises(LookupError, match="no project is named 'mcp'.*mealie-mcp"):
+        runner.resolve_project("mcp", "0")
+
+
+def test_resolve_project_ambiguous_without_an_exact_name(runner, monkeypatch):
+    listed = {"data": MEALIES["data"][1:]}
+    _scripted(monkeypatch, {("projects", "get"): AMBIGUOUS, ("projects", "list"): (0, listed, "")})
+    with pytest.raises(LookupError, match="no project is named 'mealie' \\(similar: mealie-app, mealie-mcp\\)"):
+        runner.resolve_project("mealie", "0")
+    twins = {"data": [{"id": "a", "name": "mealie"}, {"id": "b", "name": "Mealie"}]}
+    _scripted(monkeypatch, {("projects", "get"): AMBIGUOUS, ("projects", "list"): (0, twins, "")})
+    with pytest.raises(LookupError, match="2 projects are named 'mealie'.*a, b"):
+        runner.resolve_project("mealie", "0")
+
+
+def test_resolve_project_not_found(runner, monkeypatch):
+    _scripted(monkeypatch, {})
+    with pytest.raises(LookupError, match="project not found"):
+        runner.resolve_project("ghost", "0")

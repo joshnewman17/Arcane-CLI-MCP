@@ -403,22 +403,32 @@ variable names). Read arcane_playbook name="arcane-env-copy" first.
 - Builds a compose file from the container: image, ports, volumes and binds (named and anonymous volumes are
   reused, so data carries over), networks with static IPs and aliases, restart policy (Unraid's "no" becomes
   unless-stopped), labels, user, command, caps and limits. Every env variable becomes `KEY: ${KEY}`.
-- `project`: a NEW project name (lowercase). `service` defaults to the container name.
+- `project`: a NEW project name (lowercase). `service` defaults to the project name. A static IP keeps its
+  MAC address too. On Unraid containers, the variables Unraid adds itself (HOST_OS, HOST_HOSTNAME,
+  HOST_CONTAINERNAME, TCP_PORT_<n>, UDP_PORT_<n>) are left out and listed in `notes`.
 - Without confirm=true nothing is created: the result has needs_confirmation=true, the compose file, the
-  env variable names and `notes` on what couldn't be carried (devices, GPUs, Unraid Extra Parameters, MAC
-  address, entrypoint, healthcheck). Show them to the user; after they approve call again with confirm=true.
+  env variable names and `notes` on what couldn't be carried (devices, GPUs, Unraid Extra Parameters,
+  entrypoint, healthcheck). Show them to the user; after they approve call again with confirm=true.
 - On confirm the project is created but NOT deployed and the container is left running: switching over is
-  arcane_container_cutover. Host-level settings (privileged, Docker socket or system path mounts) are refused.
+  arcane_container_cutover. The result has `project_id`: pass it as `project` to later calls. Host-level
+  settings (privileged, Docker socket or system path mounts) are refused.
 
 Examples:
 - {"container": "dozzle", "project": "dozzle"}   (preview)
-- {"container": "binhex-plex", "project": "plex", "service": "plex", "confirm": true}   (after approval)
+- {"container": "binhex-plex", "project": "plex", "confirm": true}   (after approval)
 """
 
 CONTAINER_CUTOVER_DESCRIPTION = """\
 Switch from a standalone container to the project arcane_container_convert made from it: stop the container,
-bring the project up, check it is running, and if it isn't, take the project down and start the container
+bring the project up, wait until it is healthy, and if it isn't, take the project down and start the container
 again. The old container is stopped, never removed. rollback=true goes back (project down, container started).
+
+- `project`: the exact project name or its ID (convert's `project_id`); a name that only partly matches is
+  refused.
+- Health: containers with a healthcheck must turn healthy within `health_timeout` seconds (default 120, at
+  most 600); those without one must keep running, without restarting, for 15 s. Unhealthy, exited,
+  restarted or timed out rolls back. health_timeout=0 only checks that the project is running. The result
+  has `health`, `health_wait_seconds` and `health_containers`.
 
 - Without confirm=true nothing changes: the result has needs_confirmation=true, the steps and `warnings`
   (for Unraid: turn the old container's autostart off and keep auto-update away from it, or it comes back
@@ -429,6 +439,7 @@ again. The old container is stopped, never removed. rollback=true goes back (pro
 Examples:
 - {"container": "dozzle", "project": "dozzle"}   (preview)
 - {"container": "dozzle", "project": "dozzle", "confirm": true}   (after approval)
+- {"container": "mealiev1", "project": "mealie", "health_timeout": 300, "confirm": true}   (slow-starting app)
 - {"container": "dozzle", "project": "dozzle", "rollback": true, "confirm": true}
 """
 
@@ -633,7 +644,8 @@ Examples:
 PROJECT_DESCRIPTION = """\
 Read-only view of one compose project in one environment: its status, how many services run, whether an
 update is available, and each container's state, health, image, ports and what needs a look. It needs the
-exact project name; for a container that isn't part of a project (or when unsure of the name), use
+exact project name (any case) or the project ID; for a container that isn't part of a project (or when unsure
+of the name), use
 arcane_status_board with `container` instead. With
 `container` (a container of that project) it also returns that container's recent log lines (default
 100, at most 500), through the same collector as arcane_logs: secrets are redacted, LOGS_EXCLUDE applies,
@@ -1048,9 +1060,11 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         )
         async def arcane_container_cutover(container: str, project: str, env_id: str | None = None,
                                            rollback: bool = False, confirm: bool = False,
+                                           health_timeout: int | None = None,
                                            ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
             return await gated(ctx, "arcane_container_cutover", confirm,
-                               lambda c: env_tools.cutover(container, project, env_id, rollback, c),
+                               lambda c: env_tools.cutover(container, project, env_id, rollback, c,
+                                                           health_timeout),
                                describe_tool("arcane_container_cutover", container=container, project=project,
                                              rollback=rollback))
 
