@@ -10,7 +10,9 @@ Tools: `arcane_env_fill`, `arcane_project_compose`, `arcane_template_deploy`, `a
 
 ## Approval forms
 Some clients show MCP forms (elicitation). There, the user approves a change in a form the client shows, not
-by saying yes in chat.
+by saying yes in chat. Approval forms are off by default for now (`APPROVAL_FORMS=off`), so usually you get
+`needs_confirmation` and ask in chat. The `.env` forms and the secrets page below are a separate setting
+(`ENV_FILL_FORMS`, on by default) and keep working.
 
 - Preview as always: call without `confirm`. A result with `approval: "form"` means this client shows forms.
 - When the user wants the change, call again with the same arguments and `confirm=true`. The form opens; the
@@ -20,7 +22,8 @@ by saying yes in chat.
   type the target's name. A wrong name counts as a no.
 - `declined: true`: they said no (or typed the wrong name, or closed the form). Nothing changed. Don't retry
   or ask again unless they bring it up.
-- `approval: "unavailable"`: the server requires forms (`APPROVAL_FORMS=required`) and this client has none.
+- `approval: "unavailable"`: the server requires forms (`APPROVAL_FORMS=required`, or `ENV_FILL_FORMS=required`
+  for `arcane_env_fill`) and this client has none.
   Point the user to the Arcane web UI for that change.
 - Blocked commands, read-only mode and `self_target` are decided before any form; a form never unblocks them.
 - Clients without forms keep the usual flow: `needs_confirmation: true` -> ask in chat -> `confirm=true`.

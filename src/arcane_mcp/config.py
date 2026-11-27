@@ -98,7 +98,12 @@ class Settings:
     env_copy_enabled: bool = True
     # Approval forms (MCP elicitation) for writes the policy marks for confirmation: auto (a form where the
     # client supports one, the confirm=true flow elsewhere), required (a form or nothing) or off.
-    approval_forms: str = "auto"
+    # Default off for now: forms stack on top of the client's own tool-permission prompt and get lost when
+    # several are pending (see "Approval forms" in the README).
+    approval_forms: str = "off"
+    # arcane_env_fill: non-secret settings in a form and secrets on the one-time /env-entry/ page. Separate from
+    # approval_forms so these keep working while approval forms are off: auto, required (forms or nothing) or off.
+    env_fill_forms: str = "auto"
     # The MCP's own public base URL (the tunnel hostname, e.g. https://arcane-mcp.example.com). Needed for the
     # one-time secret-entry links of arcane_env_fill; without it secrets are filled in the Arcane UI.
     public_url: str | None = None
@@ -183,9 +188,12 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     if cli_generation not in ("auto", "2", "3"):
         raise ConfigError("ARCANE_CLI_GENERATION must be auto, 2 or 3")
 
-    approval_forms = env.get("APPROVAL_FORMS", "auto").strip().lower() or "auto"
+    approval_forms = env.get("APPROVAL_FORMS", "off").strip().lower() or "off"
     if approval_forms not in ("auto", "required", "off"):
         raise ConfigError("APPROVAL_FORMS must be auto, required or off")
+    env_fill_forms = env.get("ENV_FILL_FORMS", "auto").strip().lower() or "auto"
+    if env_fill_forms not in ("auto", "required", "off"):
+        raise ConfigError("ENV_FILL_FORMS must be auto, required or off")
     public_url = env.get("PUBLIC_URL", "").strip().rstrip("/") or None
     if public_url and not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?", public_url):
         raise ConfigError("PUBLIC_URL must be a plain http(s) URL such as https://arcane-mcp.example.com")
@@ -234,6 +242,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         tasks_ttl_s=_int("TASKS_TTL_S", env.get("TASKS_TTL_S"), 7200),
         env_copy_enabled=_bool(env.get("ENV_COPY_ENABLED"), default=True),
         approval_forms=approval_forms,
+        env_fill_forms=env_fill_forms,
         public_url=public_url,
         arcane_ui_url=ui_url,
         secret_link_ttl_s=_int("SECRET_LINK_TTL_S", env.get("SECRET_LINK_TTL_S"), 600),

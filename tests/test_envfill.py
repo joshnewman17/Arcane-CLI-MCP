@@ -116,6 +116,23 @@ async def test_settings_without_forms_use_the_confirm_flow(setup):
     assert r["ok"] and env_of(fake)["APP_PORT"] == "80"
 
 
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_env_fill_forms_off_skips_the_form_and_the_secret_page(setup, mode):
+    server, fake, stream, settings = setup(env_fill_forms="off", approval_forms="auto", public_url=PUBLIC)
+    cb = Answers(("accept", {"TZ": "Europe/Berlin"}))
+    r = await call(server, {"project": "app", "values": {"TZ": "UTC", "APP_PORT": "80"}}, cb, mode)
+    assert r["needs_confirmation"] and cb.seen == []  # approval forms on doesn't bring the settings form back
+    r = await call(server, {"project": "app", "kind": "secrets"}, cb, mode)
+    assert r["needs_user"] and cb.seen == []  # no one-time link offered either
+
+
+async def test_env_fill_forms_required_refuses_clients_without_forms(setup):
+    server, fake, stream, settings = setup(env_fill_forms="required")
+    r = await call(server, {"project": "app", "values": {"TZ": "UTC", "APP_PORT": "80"}})
+    assert r["approval"] == "unavailable" and "ENV_FILL_FORMS=required" in r["message"]
+    assert env_of(fake)["TZ"] == "CHANGE_ME"
+
+
 async def test_settings_refuse_credentials_and_bad_values(setup):
     server, fake, stream, settings = setup()
     r = await call(server, {"project": "app", "values": {"DB_PASSWORD": "x"}})
