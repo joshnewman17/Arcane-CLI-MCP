@@ -263,6 +263,17 @@ def test_create_with_env_values(setup):
 
 def test_unfilled_names_only():
     assert unfilled(f"# c\nA={PLACEHOLDER}\nB=real\nexport C=\"{PLACEHOLDER}\"\nD=\n") == ["A", "C"]
+    assert unfilled(f"A={PLACEHOLDER}  # note\nA2='{PLACEHOLDER}'\nB={PLACEHOLDER}\nB=filled\n") == ["A", "A2"]
+
+
+def test_unfilled_counts_required_compose_vars_the_env_lacks():
+    """#40: `${VAR:?msg}` with no value in the .env is unfilled, even when the .env read comes back empty."""
+    compose = ("services:\n  t:\n    environment:\n      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}\n"
+               "      OPT: ${OPT?set OPT}\n      TZ: ${TZ:-UTC}\n")
+    assert unfilled("", compose) == ["TUNNEL_TOKEN", "OPT"]
+    assert unfilled("# header\n# hint\nTUNNEL_TOKEN=CHANGE_ME\n", compose) == ["TUNNEL_TOKEN", "OPT"]
+    assert unfilled("TUNNEL_TOKEN=\nOPT=\n", compose) == ["TUNNEL_TOKEN"]  # `?` allows empty, `:?` doesn't
+    assert unfilled("TUNNEL_TOKEN=eyJreal\nOPT=x\n", compose) == []
 
 
 def test_create_without_confirm_previews_and_runs_nothing(setup):

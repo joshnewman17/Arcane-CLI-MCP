@@ -30,7 +30,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .audit import AuditLog, Redactor, current_user
-from .compose_edit import PLACEHOLDER, is_secret_name
+from .compose_edit import PLACEHOLDER, is_secret_name, unfilled
 from .envcopy import _VAR_KEY, EnvTools, env_line, merge_env, read_env
 
 log = logging.getLogger(__name__)
@@ -44,9 +44,9 @@ ENTRY_PATH = "/env-entry/"
 HEADER = "Filled in by arcane-cli-mcp"
 
 
-def _unfilled(text: str) -> list[str]:
-    values, _ = read_env(text)
-    return [k for k, v in values.items() if v == PLACEHOLDER]
+def _unfilled(text: str, compose: str | None = None) -> list[str]:
+    """CHANGE_ME values, plus variables the compose file requires that the .env doesn't set (#40)."""
+    return unfilled(text, compose)
 
 
 def check_value(key: str, value: Any, limit: int) -> str | None:
@@ -170,16 +170,23 @@ class EnvFill:
         self.audit = audit
         self.links = LinkStore(self.settings.secret_link_ttl_s)
 
-    def _target(self, project: str, env_id: str | None) -> tuple[str, str, str]:
-        """(env, project id, raw .env). Raises ValueError/LookupError with a message fit to show."""
+    def _target(self, project: str, env_id: str | None) -> tuple[str, str, str, str]:
+        """(env, project id, raw .env, raw compose). Raises ValueError/LookupError with a message fit to show."""
         if self.settings.readonly:
             raise PermissionError("Filling .env values is not permitted: the server is in read-only mode.")
         project, env = self.tools.editor._resolve(project, env_id)
         if self.tools._is_self("project", project, env):
             raise PermissionError("That is this MCP server's own project: its .env holds the server's credentials, "
                                   "so it is only edited in the Arcane UI.")
-        project_id, text = self.tools._project_env(project, env)
-        return env, project_id, text
+        return (env, *self._read(project, env))
+
+    def _read(self, project: str, env: str) -> tuple[str, str, str]:
+        """(project id, raw .env, raw compose), server-side only. Raises LookupError."""
+        project_id = self.tools.editor._project_id(project, env)
+        text, compose = self.tools.editor._env_state(env, project_id)
+        if text is None:
+            raise LookupError(f"Arcane didn't return the .env of project {project!r}")
+        return project_id, text, compose
 
     @staticmethod
     def _keys(keys: Any) -> list[str]:
@@ -201,7 +208,7 @@ class EnvFill:
             if values is not None and (not isinstance(values, dict) or kind != "settings"):
                 raise ValueError("values is a map of setting names to values, only for kind=settings (secrets are "
                                  "never passed through the chat)")
-            env, project_id, text = self._target(project, env_id)
+            env, project_id, text, compose = self._target(project, env_id)
         except PermissionError as exc:
             self.audit.record(**audit, outcome="blocked", reason=str(exc))
             return {"ok": False, "blocked": True, "error": str(exc)}
@@ -209,7 +216,7 @@ class EnvFill:
             self.audit.record(**audit, outcome="rejected", reason=str(exc))
             return {"ok": False, "error": str(exc)}
         current, _ = read_env(text)
-        open_names = _unfilled(text)
+        open_names = _unfilled(text, compose)
         secret_open = [k for k in open_names if is_secret_name(k)]
         setting_open = [k for k in open_names if not is_secret_name(k)]
         out: dict[str, Any] = {"ok": True, "project": project, "env_id": env, "project_id": project_id}
@@ -259,10 +266,10 @@ class EnvFill:
                 stderr, scrub, "Timed out; check the project in the Arcane UI." if timed_out
                 else f"arcane-cli exited with code {code}")}
         try:
-            _, after = self.tools._project_env(project, env)
+            _, after, compose = self._read(project, env)
             values = read_env(after)[0]
             mismatched = sorted(k for k, v in updates.items() if values.get(k) != v)
-            still = _unfilled(after)
+            still = _unfilled(after, compose)
         except (ValueError, LookupError):
             mismatched, still = [], None
         result: dict[str, Any] = {"ok": True, "project": project, "env_id": env, "written": sorted(updates),

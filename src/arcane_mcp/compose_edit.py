@@ -50,6 +50,8 @@ _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:?msg}, ${VAR?msg}; `$${...}` is an escaped literal.
 _VAR_REF = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^}]*)|:?\?[^}]*)?\}")
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
+# `${VAR:?message}` (set and non-empty) and `${VAR?message}` (set): compose refuses to start without them.
+_REQUIRED_REF = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(:?)\?[^}]*\}")
 
 
 # Variable names that hold credentials. These are always left as CHANGE_ME for the user to fill in,
@@ -147,13 +149,43 @@ def env_template(compose: str, hints: dict[str, str] | None = None, values: dict
     return "\n".join(lines) + "\n", placeholders
 
 
-def unfilled(env: str) -> list[str]:
-    """Names of variables in a .env whose value is still the placeholder."""
-    out = []
-    for line in env.splitlines():
+def required_vars(compose: str | None) -> dict[str, bool]:
+    """Variables ``compose`` marks required (``${VAR:?msg}`` / ``${VAR?msg}``): name -> must be non-empty."""
+    out: dict[str, bool] = {}
+    for m in _REQUIRED_REF.finditer(compose or ""):
+        out[m.group(1)] = out.get(m.group(1), False) or m.group(2) == ":"
+    return out
+
+
+def _env_values(env: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in (env or "").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
         m = _ENV_LINE.match(line)
-        if m and m.group(2).strip("'\"") == PLACEHOLDER:
-            out.append(m.group(1))
+        if not m:
+            continue
+        raw = m.group(2).strip()
+        if raw[:1] in ("'", '"') and raw.count(raw[0]) >= 2:
+            value = raw[1:raw.index(raw[0], 1)]
+        else:
+            value = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+        values[m.group(1)] = value
+    return values
+
+
+def unfilled(env: str, compose: str | None = None) -> list[str]:
+    """Names of .env variables that still need a value: names only, never values.
+
+    A variable whose (last) value is the ``CHANGE_ME`` placeholder, plus, when ``compose`` is given, every
+    variable it marks required (``${VAR:?...}``) that the .env doesn't set (or sets empty, for ``:?``). The
+    second check keeps a wrong or empty .env read from looking "all filled" (#40).
+    """
+    values = _env_values(env)
+    out = [k for k, v in values.items() if v == PLACEHOLDER]
+    for name, non_empty in required_vars(compose).items():
+        if name not in out and (name not in values or (non_empty and values[name] == "")):
+            out.append(name)
     return out
 
 
@@ -201,23 +233,28 @@ class ComposeEditor:
         """Redact a generated .env for display, leaving placeholder lines readable."""
         return "\n".join(line if unfilled(line) else self.redactor.text(line) for line in env.split("\n"))
 
-    def _env_content(self, env: str, project_id: str) -> str | None:
-        """The project's raw .env, server-side only. None if it can't be read."""
+    def _env_state(self, env: str, project_id: str) -> tuple[str | None, str]:
+        """(raw .env or None if it can't be read, raw compose), server-side only."""
         try:
             data = self.api.get_private(f"/api/environments/{env}/projects/{project_id}/compose")
             data = data.get("data", data) if isinstance(data, dict) else {}
             content = data.get("envContent") if isinstance(data, dict) else None
+            compose = data.get("composeContent") if isinstance(data, dict) else None
         except Exception:  # noqa: BLE001 - best effort; never surface raw content in errors
-            return None
-        return content if isinstance(content, str) else ""
+            return None, ""
+        return (content if isinstance(content, str) else ""), (compose if isinstance(compose, str) else "")
+
+    def _env_content(self, env: str, project_id: str) -> str | None:
+        """The project's raw .env, server-side only. None if it can't be read."""
+        return self._env_state(env, project_id)[0]
 
     def _env_unfilled(self, env: str, project_id: str) -> list[str] | None:
-        """Placeholder names still in the project's .env, or None if it can't be checked.
+        """Unfilled .env names (placeholders and missing required variables), or None if it can't be checked.
 
         Only variable names leave this method, never values.
         """
-        content = self._env_content(env, project_id)
-        return None if content is None else unfilled(content)
+        content, compose = self._env_state(env, project_id)
+        return None if content is None else unfilled(content, compose)
 
     @staticmethod
     def validate(compose: Any) -> None:
@@ -301,8 +338,9 @@ class ComposeEditor:
         if env_unfilled is not None:
             result["env_unfilled"] = env_unfilled
             if env_unfilled:
-                result["note"] += (f" These .env variables still hold the {PLACEHOLDER} placeholder: ask the user "
-                                   "to fill them in the Arcane UI before deploying.")
+                result["note"] += (f" These .env variables still hold the {PLACEHOLDER} placeholder or are required "
+                                   "by the compose file but not set: ask the user to fill them (arcane_env_fill or "
+                                   "the Arcane UI) before deploying.")
         return result
 
     def write(self, project: str, compose: str, env_id: str | None = None,
@@ -455,6 +493,17 @@ class ComposeEditor:
         if stderr.strip():
             result["stderr_tail"] = tail(self.redactor.text(stderr))
         if ok:
+            # Read the stored .env back (names only), so the result reflects what Arcane holds, not what was sent.
+            project_id = (result.get("project_state") or {}).get("id")
+            if not project_id:
+                try:
+                    project_id = self._project_id(project, env)
+                except LookupError:
+                    project_id = None
+            stored = self._env_unfilled(env, str(project_id)) if project_id else None
+            if stored is not None:
+                result["env_unfilled"] = stored
+                placeholders = list(dict.fromkeys([*placeholders, *stored]))
             if placeholders:
                 result["message"] = (
                     f"Project created but NOT deployed. Ask the user to open Arcane -> Projects -> {project} -> "

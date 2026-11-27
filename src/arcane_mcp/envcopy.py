@@ -47,9 +47,9 @@ from typing import Any
 import yaml
 
 from . import hostsafety
-from .audit import AuditLog, Redactor
+from .audit import REDACTED, AuditLog, Redactor
 from .cli import CliRunner, clean_error, parse_json
-from .compose_edit import ComposeEditor
+from .compose_edit import ComposeEditor, is_secret_name
 from .inline import InlineTools
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -600,10 +600,10 @@ class EnvTools:
             return {"ok": False, "error": str(exc)}
 
         values = env_list_to_map(config.get("environment"))
-        scrub, secrets = self._sealer(values.values(), public_tokens(container, project, service, list(values),
-                                                                      config, details, list(image_env.values())))
         doc, env_values, env_rows, skipped, notes = build_compose(
             config, details, image_env, image_config, service, set(self.settings.secrets()))
+        scrub, secrets = self._sealer([*values.values(), *env_values.values()], public_tokens(
+            container, project, service, list(values), list(env_values), config, details, list(image_env.values())))
         compose = yaml.safe_dump(doc, sort_keys=False, default_flow_style=False, width=1000)
         risks = hostsafety.compose_risks(doc, env_values)
         if risks:
@@ -901,6 +901,69 @@ def cutover_warnings(unraid: bool, restart: str) -> list[str]:
     return out
 
 
+# -- secrets on a container's command line (#39) --------------------------------------------------------------
+
+# An opaque token on its own: long, one "word", letters and digits mixed (cloudflared's base64 tunnel token,
+# API keys). Paths, URLs and dotted names don't match.
+_OPAQUE = re.compile(r"^(?=.*[0-9])(?=.*[A-Za-z])[A-Za-z0-9+/=_-]{32,}$")
+_SHAPE_CHECK = Redactor([])
+
+
+def _looks_secret_value(value: str) -> bool:
+    if not value or value.startswith(("/", "-", "$")):
+        return False
+    return bool(_OPAQUE.match(value)) or _SHAPE_CHECK.text(value) != value
+
+
+def _flag_var(flag: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9_]", "_", flag.lstrip("-")).upper().strip("_")
+    return name if _VAR_KEY.match(name or "-") else "CMD_SECRET"
+
+
+def command_secrets(command: list[str], taken: dict[str, str]) -> tuple[list[tuple[int, str, str, str]], list[str]]:
+    """Credential-looking arguments of ``command``: [(index, prefix, VAR, value)] and the VAR names.
+
+    Caught: ``--token X`` / ``--token=X`` (any flag whose name looks like a credential), ``KEY=value`` whose
+    key does, and values that look like a token by shape. The argument becomes ``prefix + ${VAR}`` in the compose
+    file and the value goes to the .env, so it never sits in the compose file or a preview. ``taken`` is the
+    .env so far (a VAR already holding the same value is reused; a different value gets a suffix).
+    """
+    found: list[tuple[int, str, str, str]] = []
+    used = dict(taken)
+
+    def var_for(base: str, value: str) -> str:
+        name, n = base, 2
+        while name in used and used[name] != value:
+            name, n = f"{base}_{n}", n + 1
+        used[name] = value
+        return name
+
+    i = 0
+    while i < len(command):
+        arg = command[i]
+        if not isinstance(arg, str):
+            i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            flag, eq, value = arg.partition("=")
+            secret_flag = is_secret_name(flag.lstrip("-").replace("-", "_"))
+            if eq and value and (secret_flag or _looks_secret_value(value)):
+                found.append((i, flag + "=", var_for(_flag_var(flag), value), value))
+            elif not eq and secret_flag and i + 1 < len(command) and isinstance(command[i + 1], str) \
+                    and command[i + 1] and not command[i + 1].startswith("-"):
+                found.append((i + 1, "", var_for(_flag_var(flag), command[i + 1]), command[i + 1]))
+                i += 1
+            i += 1
+            continue
+        key, eq, value = arg.partition("=")
+        if eq and value and _VAR_KEY.match(key) and (is_secret_name(key) or _looks_secret_value(value)):
+            found.append((i, key + "=", var_for(key.upper(), value), value))
+        elif _looks_secret_value(arg):
+            found.append((i, "", var_for("CMD_SECRET", arg), arg))
+        i += 1
+    return found, [f[2] for f in found]
+
+
 # -- compose from a container -------------------------------------------------------------------------
 
 
@@ -934,8 +997,12 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
     if config.get("workingDir") and config["workingDir"] != image_config.get("workingDir"):
         svc["working_dir"] = config["workingDir"]
     command = config.get("command") or []
+    cmd_secrets: list[tuple[int, str, str, str]] = []
     if command and command != (image_config.get("cmd") or []):
         svc["command"] = list(command)
+        cmd_secrets, _ = command_secrets(svc["command"], env_list_to_map(config.get("environment")))
+        for idx, _prefix, _var, _value in cmd_secrets:
+            svc["command"][idx] = REDACTED  # replaced by the ${VAR} reference after `$` escaping below
     if config.get("entrypoint"):
         notes.append("Entrypoint left to the image's default (Arcane can't tell whether it was overridden). If the "
                      f"container overrode it, add `entrypoint:` ({len(config['entrypoint'])} part(s) today).")
@@ -965,6 +1032,21 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
         environment[key] = "${" + key + "}"
         env_values[key] = value
         rows.append({"key": key, "value": "set" if value else "empty"})
+    moved: list[str] = []
+    for _idx, _prefix, var, value in cmd_secrets:
+        if var in env_values:
+            continue  # the same value is already in the .env under that name
+        if env_line(var, value) is None:
+            skipped.append({"key": var, "reason": "a command-line credential the .env can't hold (newline or mixed "
+                                                  "quotes, $ and \\); set it by hand in the Arcane UI"})
+            continue
+        env_values[var] = value
+        rows.append({"key": var, "value": "set"})
+        moved.append(var)
+    if moved:
+        notes.append(f"Moved {len(moved)} credential-looking command-line argument(s) into the .env: the compose "
+                     "file's command references them as " + ", ".join("${" + v + "}" for v in moved)
+                     + ". Rotate the credential if it was ever shown in plain text.")
     if environment:
         svc["environment"] = environment
     left_out = [k for k, v in env_list_to_map(config.get("environment")).items()
@@ -1121,6 +1203,8 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
     for key, value in list(svc.items()):
         if key != "environment":
             svc[key] = _escape_dollars(value)
+    for idx, prefix, var, _value in cmd_secrets:
+        svc["command"][idx] = _escape_dollars(prefix) + "${" + var + "}"
 
     doc: dict[str, Any] = {"services": {service: svc}}
     if top_networks:

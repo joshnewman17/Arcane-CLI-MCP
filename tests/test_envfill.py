@@ -126,6 +126,16 @@ async def test_env_fill_forms_off_skips_the_form_and_the_secret_page(setup, mode
     assert r["needs_user"] and cb.seen == []  # no one-time link offered either
 
 
+async def test_secrets_include_required_vars_missing_from_the_env(setup):
+    """#40: a secret the compose requires (`${X:?msg}`) is unfilled even when the .env read lacks it."""
+    server, fake, stream, settings = setup(env_fill_forms="off")
+    fake.projects["tunnel"] = {"id": "p42", "env": "", "status": "stopped", "serviceCount": 1, "runningCount": 0,
+                               "compose": "services:\n  t:\n    environment:\n"
+                                          "      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}\n"}
+    r = await call(server, {"project": "tunnel", "kind": "secrets"})
+    assert "No unfilled" not in json.dumps(r) and "TUNNEL_TOKEN" in json.dumps(r)
+
+
 async def test_env_fill_forms_required_refuses_clients_without_forms(setup):
     server, fake, stream, settings = setup(env_fill_forms="required")
     r = await call(server, {"project": "app", "values": {"TZ": "UTC", "APP_PORT": "80"}})

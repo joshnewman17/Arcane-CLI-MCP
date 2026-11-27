@@ -27,6 +27,8 @@ MAX_LINE_CHARS = 2000
 MAX_SCAN_BYTES = 64 * 1024 * 1024
 MAX_PROJECT_CONTAINERS = 12
 MAX_GREP_CHARS = 200
+LIST_PAGE_SIZE = 200
+MAX_LIST_PAGES = 25
 _ID = re.compile(r"^[0-9a-f]{12,64}$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _REL = re.compile(r"^(\d+)\s*([smhdw])$")
@@ -91,13 +93,35 @@ class LogCollector:
     # -- container lookup ----------------------------------------------------------------------
 
     def _containers(self, env: str) -> list[dict[str, Any]]:
-        res = self.api.get(f"/api/environments/{env}/containers", {"limit": 500}, compact=False,
-                           fields=["id", "names", "name", "state", "labels"])
-        if not res.get("ok"):
-            raise LogError(f"could not list containers: {res.get('error') or res.get('status')}")
-        data = res.get("data")
-        items = data.get("data") if isinstance(data, dict) else data
-        return [c for c in items or [] if isinstance(c, dict) and c.get("id")]
+        """Every container in ``env``: id, names, state and labels only.
+
+        Fetched without the output cap (a public ``get`` trims long lists to MAX_OUTPUT_CHARS, which
+        dropped the newest containers, #41) and page by page until ``pagination.totalItems`` is reached.
+        """
+        out: list[dict[str, Any]] = []
+        start = 0
+        for _ in range(MAX_LIST_PAGES):
+            try:
+                data = self.api.get_private(f"/api/environments/{env}/containers",
+                                            {"start": start, "limit": LIST_PAGE_SIZE})
+            except httpx.HTTPStatusError as exc:
+                raise LogError(f"could not list containers: HTTP {exc.response.status_code}") from None
+            except ValueError:
+                raise LogError("could not list containers: Arcane returned invalid JSON") from None
+            items = data.get("data") if isinstance(data, dict) else data
+            page = [c for c in items or [] if isinstance(c, dict)]
+            out.extend({k: c.get(k) for k in ("id", "names", "name", "state", "labels")}
+                       for c in page if isinstance(c.get("id"), str) and c.get("id"))
+            total = ((data.get("pagination") or {}).get("totalItems") if isinstance(data, dict) else None)
+            start += len(page)
+            if not page or not isinstance(data, dict):
+                break
+            if isinstance(total, int) and not isinstance(total, bool):
+                if start >= total:
+                    break
+            elif len(page) < LIST_PAGE_SIZE:
+                break
+        return out
 
     @staticmethod
     def _names(c: dict[str, Any]) -> list[str]:

@@ -162,3 +162,27 @@ def test_logs_exclude(tmp_path, runner, audit_stream):
     assert r["ok"] is False and "LOGS_EXCLUDE" in r["error"]
     r = c.collect(project="shop", tail=1)
     assert [s["container"] for s in r["logs"]] == ["web"] and "skipped" in r["note"]
+
+
+def test_finds_containers_past_the_output_cap(tmp_path, runner, audit_stream):
+    """#41: a long container list (big labels) must not be trimmed before name lookup."""
+    labels = {f"org.example.label{i}": "x" * 80 for i in range(20)}
+    many = [{"id": f"{i:012x}" + "0" * 52, "names": [f"/app{i}"], "state": "running", "labels": labels}
+            for i in range(150)]
+    fresh = {"id": "f" * 64, "names": ["/tailscale-mcp-tunnel"], "state": "running",
+             "labels": {"com.docker.compose.project": "tailscale-mcp"}}
+    items = many + [fresh]
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/logs/download"):
+            return httpx.Response(200, text=LOG)
+        start, limit = int(request.url.params["start"]), int(request.url.params["limit"])
+        seen.append({"start": start, "limit": limit})
+        return httpx.Response(200, json={"data": items[start:start + 100], "pagination": {"totalItems": len(items)}})
+
+    c = make(tmp_path, runner, audit_stream, handler=handler, max_output_chars=4000)
+    assert c.collect(container="tailscale-mcp-tunnel")["logs"][0]["id"] == "f" * 12
+    assert c.collect(container="f" * 12)["ok"] is True
+    assert [s["container"] for s in c.collect(project="tailscale-mcp")["logs"]] == ["tailscale-mcp-tunnel"]
+    assert [s["start"] for s in seen[:2]] == [0, 100]  # pages until totalItems, even on a short page

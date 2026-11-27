@@ -159,13 +159,13 @@ class ApiClient:
             result["truncation_note"] = note
         return result
 
-    def get_private(self, path: str) -> Any:
-        """GET a validated path and return the parsed JSON WITHOUT redaction.
+    def get_private(self, path: str, query: dict[str, Any] | None = None) -> Any:
+        """GET a validated path and return the parsed JSON WITHOUT redaction or output truncation.
 
-        For server-side checks only (e.g. which .env placeholders are still unfilled). Never return
-        the result, or anything derived from its values, to a caller.
+        For server-side checks only (e.g. which .env placeholders are still unfilled, or resolving a
+        container name). Never return the result, or anything derived from its values, to a caller.
         """
-        resp = self._client.get(self._route(validate_path(path)))
+        resp = self._client.get(self._route(validate_path(path)), params=validate_query(query))
         resp.raise_for_status()
         return resp.json()
 

@@ -631,3 +631,43 @@ def test_tools_can_be_switched_off(tmp_path):
 
     assert {"arcane_env_copy", "arcane_container_convert", "arcane_container_cutover"} <= names()
     assert not {"arcane_env_copy", "arcane_container_convert"} & names(env_copy_enabled=False)
+
+
+CF_TOKEN = "eyJhIjoiNGQ3ZTFiMmMzYTRmNTZiNyIsInQiOiI5YjFhLTRjMmQiLCJzIjoiTWpBMk5qRXhNVGd0In0="
+CLOUDFLARED = {**APP, "id": "c-cf", "name": "CloudflaredTunnel", "image": "cloudflare/cloudflared:latest",
+               "command": ["tunnel", "--no-autoupdate", "run", "--token", CF_TOKEN], "environment": ["TZ=UTC"]}
+
+
+def test_convert_moves_command_line_secrets_into_the_env(setup):
+    """#39: `--token <secret>` on the command line must not reach the preview or the written compose file."""
+    t, fake, stream, settings = setup()
+    fake.containers["CloudflaredTunnel"] = copy.deepcopy(CLOUDFLARED)
+    r = t.convert("CloudflaredTunnel", "unraid-tunnel")
+    assert r["needs_confirmation"] and CF_TOKEN not in json.dumps(r)
+    svc = yaml.safe_load(r["compose"])["services"]["unraid-tunnel"]
+    assert svc["command"] == ["tunnel", "--no-autoupdate", "run", "--token", "${TOKEN}"]
+    assert {"key": "TOKEN", "value": "set"} in r["env"] and any("command-line" in n for n in r["notes"])
+    assert leaks(r, stream, settings, [CF_TOKEN]) == []
+
+    r = t.convert("CloudflaredTunnel", "unraid-tunnel", confirm=True)
+    assert r["ok"] and r["verified"] is True
+    created = fake.files["projects create"]
+    assert CF_TOKEN not in created["compose.yaml"]["content"]
+    assert read_env(created[".env"]["content"])[0]["TOKEN"] == CF_TOKEN
+    assert leaks(r, stream, settings, [CF_TOKEN]) == []
+
+
+@pytest.mark.parametrize("command,expected,moved", [
+    (["--password=hunter2-long", "--port", "80"], ["--password=${PASSWORD}", "--port", "80"], {"PASSWORD"}),
+    (["--api-key", "abc123", "serve"], ["--api-key", "${API_KEY}", "serve"], {"API_KEY"}),
+    (["APP_SECRET=s3cr3t-value"], ["APP_SECRET=${APP_SECRET}"], {"APP_SECRET"}),
+    (["run", "ghp_" + "A" * 30], ["run", "${CMD_SECRET}"], {"CMD_SECRET"}),
+    (["--config", "/config/app.yml", "--no-color"], ["--config", "/config/app.yml", "--no-color"], set()),
+    (["--token", "a$b"], ["--token", "${TOKEN}"], {"TOKEN"}),
+])
+def test_build_compose_command_secrets(command, expected, moved):
+    config = {**APP, "command": command, "environment": []}
+    doc, env_values, rows, skipped, notes = build_compose(config, {}, {}, {"cmd": []}, "app", set())
+    assert doc["services"]["app"]["command"] == expected
+    assert set(env_values) == moved and not skipped
+    assert all(v in command or any(v in c for c in command) for v in env_values.values())
