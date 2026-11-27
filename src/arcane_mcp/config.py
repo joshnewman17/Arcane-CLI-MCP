@@ -98,7 +98,9 @@ class Settings:
     env_copy_enabled: bool = True
     # Approval forms (MCP elicitation) for writes the policy marks for confirmation: auto (a form where the
     # client supports one, the confirm=true flow elsewhere), required (a form or nothing) or off.
-    approval_forms: str = "auto"
+    # Default off for now: forms stack on top of the client's own tool-permission prompt and get lost when
+    # several are pending (see "Approval forms" in the README).
+    approval_forms: str = "off"
     # The MCP's own public base URL (the tunnel hostname, e.g. https://arcane-mcp.example.com). Needed for the
     # one-time secret-entry links of arcane_env_fill; without it secrets are filled in the Arcane UI.
     public_url: str | None = None
@@ -183,7 +185,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
     if cli_generation not in ("auto", "2", "3"):
         raise ConfigError("ARCANE_CLI_GENERATION must be auto, 2 or 3")
 
-    approval_forms = env.get("APPROVAL_FORMS", "auto").strip().lower() or "auto"
+    approval_forms = env.get("APPROVAL_FORMS", "off").strip().lower() or "off"
     if approval_forms not in ("auto", "required", "off"):
         raise ConfigError("APPROVAL_FORMS must be auto, required or off")
     public_url = env.get("PUBLIC_URL", "").strip().rstrip("/") or None

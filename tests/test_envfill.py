@@ -36,6 +36,7 @@ def anyio_backend():
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     def build(**overrides):
+        overrides.setdefault("approval_forms", "auto")  # forms are off by default; these tests exercise them
         settings = make_settings(tmp_path, self_containers=("arcane-cli-mcp",), **overrides)
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         stream = io.StringIO()

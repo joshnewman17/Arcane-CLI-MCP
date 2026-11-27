@@ -174,6 +174,16 @@ Because it's always stripped, Claude has to stop a container before deleting it.
 
 ### Approval forms
 
+> [!WARNING]
+> **Known issue: approval forms are off by default for now.** With a client that also shows its own
+> tool-permission prompt (Claude Code), every confirmed write asks twice: the client's prompt, then the form.
+> The client's per-call timeout (about 60s) includes the time the user takes on both. When several writes
+> are pending at once, the prompts queue up, the calls time out, and their forms disappear unanswered or never
+> appear. A form can also be shown a second time without explanation when the retry's answer doesn't match the
+> recorded question, and the audit log doesn't yet record when a form was shown or an answer was rejected. Until
+> that's fixed, the default is `APPROVAL_FORMS=off` (ask in chat, then `confirm=true`). Set `auto` or
+> `required` to opt in.
+
 MCP clients that support [elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation)
 let a server ask the user directly. This server uses it so that the **user**, not the model, approves changes:
 
@@ -185,7 +195,7 @@ let a server ask the user directly. This server uses it so that the **user**, no
   wrong name or a closed form returns `declined: true` and changes nothing. Both transports work: the
   2026-07-28 input-required retry (the question's digest rides the SDK-sealed `request_state`, so an answer
   only counts for the exact question shown) and the older mid-call `elicitation/create`.
-- **Fallback** (`APPROVAL_FORMS=auto`, the default): clients that don't declare form elicitation keep the
+- **Fallback** (`APPROVAL_FORMS=auto`): clients that don't declare form elicitation keep the
   `needs_confirmation` -> ask in chat -> `confirm=true` flow, because many MCP clients have no forms yet and
   `required` would make every change UI-only for them. Set `required` if your clients all have forms.
 - **Filling `.env` values** (`arcane_env_fill`): non-secret settings in a form; secrets never in a form (the
@@ -236,7 +246,7 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `TASKS_ENABLED` | Run long commands (redeploys, builds, pulls, scans, syncs) and `arcane_image_build` as background [MCP tasks](#background-tasks-mcp-tasks) for clients that support them. `false` keeps every call synchronous | `true` |
 | `TASKS_TTL_S` | How long a background task and its result can be polled, counted from when it started (keep it above `LONG_TIMEOUT_S`) | `7200` |
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert` and `arcane_container_cutover`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
-| `APPROVAL_FORMS` | `auto`: confirm-marked writes are approved in a form where the client supports MCP form elicitation, with `confirm=true` elsewhere. `required`: a form or nothing (clients without forms can preview but not apply). `off`: `confirm=true` everywhere | `auto` |
+| `APPROVAL_FORMS` | `auto`: confirm-marked writes are approved in a form where the client supports MCP form elicitation, with `confirm=true` elsewhere. `required`: a form or nothing (clients without forms can preview but not apply). `off`: `confirm=true` everywhere. Defaults to `off` for now because of a known issue (see [Approval forms](#approval-forms)) | `off` |
 | `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`; not Arcane's own URL, which is `ARCANE_UI_URL`). Turns on the one-time secret-entry pages of `arcane_env_fill` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
 | `SECRET_LINK_TTL_S` | How long a one-time secret-entry link stays valid | `600` |
 | `ARCANE_UI_URL` | Where people open Arcane in a browser, for `fill_in_ui` links | `ARCANE_URL` |

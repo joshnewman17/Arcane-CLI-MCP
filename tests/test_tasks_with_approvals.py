@@ -26,6 +26,7 @@ def anyio_backend():
 
 
 def server_for(tmp_path, audit_stream, **overrides):
+    overrides.setdefault("approval_forms", "auto")  # forms are off by default; these tests exercise them
     wrapper = tmp_path / "arcane-cli"
     wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{FAKE_CLI}' \"$@\"\n")
     wrapper.chmod(0o755)

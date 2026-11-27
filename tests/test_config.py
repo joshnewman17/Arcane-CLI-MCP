@@ -46,3 +46,10 @@ def test_logs_settings():
     assert s.logs_enabled is True and s.logs_exclude == ()
     s = load_settings({**base, "LOGS_ENABLED": "false", "LOGS_EXCLUDE": " Vaultwarden, oauth2-proxy ,"})
     assert s.logs_enabled is False and s.logs_exclude == ("vaultwarden", "oauth2-proxy")
+
+
+def test_approval_forms_default_off_until_the_known_issue_is_fixed():
+    base = {"ARCANE_URL": "http://a", "ARCANE_API_KEY": "k"}
+    assert load_settings(base).approval_forms == "off"
+    assert load_settings({**base, "APPROVAL_FORMS": ""}).approval_forms == "off"
+    assert load_settings({**base, "APPROVAL_FORMS": "Auto"}).approval_forms == "auto"
