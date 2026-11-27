@@ -132,8 +132,17 @@ def project(p: Item) -> Item:
     })
 
 
+def _scan_state(scan: Any) -> Item:
+    """A vulnerability scan that didn't complete (failed, pending, scanning), with its error."""
+    if not isinstance(scan, dict) or scan.get("status") in (None, "", "completed"):
+        return {}
+    return {"scanStatus": scan.get("status"), "scanError": _clip(scan.get("error"), 300) or None,
+            "scanTime": scan.get("scanTime")}
+
+
 def image(i: Item) -> Item:
-    scan = (i.get("vulnerabilityScan") or {}).get("summary") or {}
+    raw_scan = i.get("vulnerabilityScan")
+    scan = (raw_scan or {}).get("summary") or {}
     size = i.get("size")
     return _drop_empty({
         "id": _short(i.get("id")),
@@ -143,6 +152,7 @@ def image(i: Item) -> Item:
         "usedBy": [u.get("name") for u in i.get("usedBy") or [] if isinstance(u, dict)],
         **_update(i.get("updateInfo")),
         "vulns": {k: scan[k] for k in ("critical", "high") if k in scan} or None,
+        **_scan_state(raw_scan),
     })
 
 

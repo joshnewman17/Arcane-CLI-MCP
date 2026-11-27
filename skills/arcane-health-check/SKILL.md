@@ -22,6 +22,12 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp se
    consecutive duplicates into `repeated`).
 3. **Jobs.** `["jobs", "list"]`. Report any job whose `lastRun.status` is `failed` or `partial`, with its message and
    `failures` (e.g. an image-update check that's `partial` because one registry denied access: name the image).
+   **Vulnerability Scan** (`vulnerability-scan`) counts too: a `partial` or `failed` run means some images went
+   unscanned, so the vuln board under-reports. If the message or `failures` say `failed to download vulnerability
+   DB` / `DB error` / `OCI artifact error`, report it as its own cause: Trivy couldn't fetch its database (usually
+   rate limiting on the DB registry). The fix is in the Arcane UI (Settings > Security): switch **Trivy DB Registry**
+   between ghcr.io and docker.io, or set a **Trivy Server URL**. `arcane_vuln_board` shows the same job status and
+   lists the images whose scan failed.
    Also list jobs that are disabled by `unmetPrerequisites` **only** where it matters for this report, chiefly
    **Auto Update** (when it's off, nothing updates automatically even though containers show `autoUpdate: true`).
 4. **Containers.**
@@ -45,6 +51,7 @@ Homelab health — <date>
 - <env>: <container> unhealthy for 3h (project <p>) → arcane-project-triage
 - <env>: job "Image Update Watcher" partial: registry denied for <image>
 - <env>: 2 failed deploys since 06:10 (<project>)
+- <env>: Vulnerability Scan partial, 4 of 7 images unscanned: Trivy DB download failed → switch Trivy DB Registry
 ℹ FYI
 - 14 containers have updates (2 databases, 3 on :latest); Auto Update job is disabled
 - Arcane v2.17.0, no newer release

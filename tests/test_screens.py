@@ -530,7 +530,9 @@ def test_vulns_ranks_running_first_then_critical(runner, vuln_cli):
     assert [r["running"] for r in p["images"]] == [True, True, False]
     assert p["images"][0] == {"image": "nginx:1", "tags": ["nginx:1"], "critical": 1, "high": 5, "running": True,
                               "usedBy": ["web"], "hasUpdate": True}
-    assert p["counts"] == {"images": 5, "affected": 3, "running_affected": 2, "not_scanned": 1, "clean": 1}
+    assert p["counts"] == {"images": 5, "affected": 3, "running_affected": 2, "not_scanned": 1, "clean": 1,
+                           "scan_failed": 0}
+    assert p["not_scanned"] == [{"image": "unscanned:1", "running": True, "usedBy": ["u"]}]
     assert p["summary"] == {"critical": 4, "high": 31, "medium": 120, "low": 9, "total": 164, "scanned": 5,
                             "notScanned": 2}
     assert p["totals"] == {"critical": 4, "high": 14}
@@ -544,6 +546,42 @@ def test_vulns_text_without_image(runner, vuln_cli):
                                     "(2 images); all images: 4 critical, 31 high, 3 of 5 affected, 1 not scanned")
     assert "- nginx:1 1C/5H running-by web update available" in text
     assert "- redis:7 3C/0H unused" in text
+
+
+TRIVY_ERR = ("trivy scan failed: FATAL init error: DB error: failed to download vulnerability DB: "
+             "OCI artifact error: GET https://ghcr.io/v2/aquasecurity/trivy-db: TOOMANYREQUESTS")
+
+
+def test_vulns_failed_scans_are_listed_not_left_out(runner, cli):  # noqa: F811
+    failed = vimg("mealie:nightly", ["mealie"], scan=(0, 0), ident="9")
+    failed["vulnerabilityScan"].update(status="failed", error=TRIVY_ERR)
+    jobs = {"jobs": [{"id": "vulnerability-scan", "name": "Vulnerability Scan", "enabled": True,
+                      "lastRun": {"status": "partial", "outcome": {
+                          "message": "Vulnerability scan completed: 3 scanned, 4 failed",
+                          "targets": [{"id": "mealie:nightly", "status": "failed", "message": TRIVY_ERR}]}}}]}
+    cli(responses={("images", "list"): (0, {"data": [*VULN_IMAGES["data"], failed]}, ""),
+                   ("containers", "list"): (0, {"data": [*VULN_CONTAINERS["data"], ctr("mealie", "mealie:nightly")]}, ""),
+                   ("jobs", "list"): (0, jobs, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    p = vulns.collect(runner)
+    # A failed scan with a stale summary counts as not scanned, never as clean.
+    assert p["counts"]["clean"] == 1 and p["counts"]["not_scanned"] == 2 and p["counts"]["scan_failed"] == 1
+    first = p["not_scanned"][0]
+    assert first["image"] == "mealie:nightly" and first["scanStatus"] == "failed"
+    assert first["scanCause"] == "trivy_db_download"
+    assert p["scan_job"]["status"] == "partial" and p["scan_job"]["cause"] == "trivy_db_download"
+    assert "Trivy DB Registry" in p["scan_hint"]
+    text = vulns.render_text(p)
+    assert "2 not scanned (1 failed)" in text.splitlines()[0]
+    assert "Scan job 'Vulnerability Scan' last run partial: Vulnerability scan completed: 3 scanned, 4 failed" in text
+    assert "- mealie:nightly running (scan failed: trivy scan failed" in text and "Cause: Trivy could not" in text
+
+
+def test_vulns_scan_job_ok_is_not_reported(runner, vuln_cli):
+    assert vulns.scan_job({"data": {"jobs": [{"id": "vulnerability-scan", "lastRun": {"status": "success"}}]}}) is None
+    assert vulns.scan_failure_cause("manifest unknown") is None
+    p = vulns.collect(runner)
+    assert "scan_job" not in p and "scan_hint" not in p
 
 
 def test_vulns_filter_by_project(runner, cli):  # noqa: F811

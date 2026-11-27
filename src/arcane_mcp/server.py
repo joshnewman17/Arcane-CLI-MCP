@@ -609,7 +609,9 @@ Examples:
 VULN_DESCRIPTION = """\
 Read-only vulnerability review for one environment: the scan summary and the images with critical or
 high CVEs, ranked running first and then by critical and high count (top 50), with what uses each image,
-whether an update exists and how many images were never scanned. With `image` it also lists that image's
+whether an update exists, and the images with no completed scan (failed scans listed with their error, so
+an unscanned image is never mistaken for a clean one; a partial or failed Vulnerability Scan job is shown
+with its cause). With `image` it also lists that image's
 critical and high CVEs (package, installed and fixed version, CVSS) and suggests commands to scan it,
 update its containers or (as a template that needs the user's reason) ignore a CVE; they are only shown,
 never run. Prefer this over arcane_run when the user asks about CVEs or whether anything is vulnerable,

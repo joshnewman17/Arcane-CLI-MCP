@@ -95,3 +95,13 @@ def test_server_serves_the_same_files_as_the_plugin():
     from arcane_mcp.playbooks import Playbooks, default_root
     assert default_root() == ROOT / "skills"
     assert {p.name for p in Playbooks()} == {s.name for s in SKILLS}
+
+
+def test_playbook_names_resolve_without_the_prefix():
+    from arcane_mcp.playbooks import Playbooks
+    books = Playbooks()
+    for name in ("arcane-safe-updates", "safe-updates", "Safe updates", "safe_updates", "arcane-safe-update"):
+        got = books.get(name)
+        assert got["ok"] and got["name"] == "arcane-safe-updates", name
+    assert books.get("nope")["ok"] is False
+    assert books.get("arcane")["ok"] is False  # ambiguous: never guesses between playbooks

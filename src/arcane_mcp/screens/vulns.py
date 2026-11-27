@@ -1,6 +1,7 @@
 """Vulnerability review: which images carry critical/high CVEs, running ones first, and per-image CVEs.
 
-Fed by ``images vulnerabilities summary``, ``images list --all`` and ``containers list --all``; with
+Fed by ``images vulnerabilities summary``, ``images list --all``, ``containers list --all`` and ``jobs list``
+(for the scan job's last run); with
 ``image=<ref>`` also ``images vulnerabilities image <ref> --severity critical,high --all``. The summary
 payload has no captured sample, so it is read defensively. Scan, update and ignore commands are
 display-only hand-offs.
@@ -21,6 +22,38 @@ _IMAGE = re.compile(r"^[\w./:@-]+$")
 MAX_IMAGE_CHARS = 256
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 MAX_UPDATE_HANDOFFS = 3
+SCAN_JOB_ID = "vulnerability-scan"
+# Trivy can't fetch its vulnerability database (usually registry rate limiting on the DB artifact).
+_TRIVY_DB = re.compile(r"failed to download vulnerability DB|DB error|OCI artifact error|toomanyrequests|"
+                       r"rate limit", re.I)
+TRIVY_DB_HINT = ("Trivy could not download its vulnerability database, usually because the registry that serves "
+                 "it is rate limiting. In the Arcane UI (Settings > Security) switch 'Trivy DB Registry' between "
+                 "ghcr.io and docker.io, or point 'Trivy Server URL' at a Trivy server, then rescan.")
+
+
+def scan_failure_cause(text: Any) -> str | None:
+    """``"trivy_db_download"`` when a scan error says Trivy couldn't fetch its DB; otherwise None."""
+    return "trivy_db_download" if isinstance(text, str) and _TRIVY_DB.search(text) else None
+
+
+def scan_job(result: Item) -> Item | None:
+    """The vulnerability-scan job's last run, when it didn't succeed (``jobs list`` compact shape)."""
+    data = result.get("data")
+    for job in (data.get("jobs") if isinstance(data, dict) else None) or []:
+        if not (isinstance(job, dict) and job.get("id") == SCAN_JOB_ID):
+            continue
+        last = job.get("lastRun") if isinstance(job.get("lastRun"), dict) else {}
+        if str(last.get("status") or "").lower() not in ("partial", "failed"):
+            return None
+        failures = [f for f in last.get("failures") or [] if isinstance(f, dict)]
+        texts = [last.get("message"), *(f.get("message") for f in failures)]
+        out: Item = {"name": job.get("name") or SCAN_JOB_ID, "status": last["status"],
+                     "message": last.get("message"), "finishedAt": last.get("finishedAt"),
+                     "failures": failures}
+        if any(scan_failure_cause(t) for t in texts):
+            out["cause"] = "trivy_db_download"
+        return {k: v for k, v in out.items() if v not in (None, "", [])}
+    return None
 
 
 def check_image(image: str) -> str | None:
@@ -55,10 +88,22 @@ def _row(image: Item, running_names: set[str], running_images: set[str]) -> Item
     tags = [t for t in image.get("tags") or [] if isinstance(t, str)]
     used_by = _names(image.get("usedBy"))
     vulns = image.get("vulns") or {}
-    return {"image": tags[0] if tags else str(image.get("id") or "?"), "tags": tags,
-            "critical": int(vulns.get("critical") or 0), "high": int(vulns.get("high") or 0),
-            "running": bool(set(used_by) & running_names or set(tags) & running_images),
-            "usedBy": used_by, "hasUpdate": bool(image.get("hasUpdate"))}
+    row: Item = {"image": tags[0] if tags else str(image.get("id") or "?"), "tags": tags,
+                 "critical": int(vulns.get("critical") or 0), "high": int(vulns.get("high") or 0),
+                 "running": bool(set(used_by) & running_names or set(tags) & running_images),
+                 "usedBy": used_by, "hasUpdate": bool(image.get("hasUpdate"))}
+    if image.get("scanStatus"):
+        row["scanStatus"] = image["scanStatus"]
+        if image.get("scanError"):
+            row["scanError"] = image["scanError"]
+            if scan_failure_cause(image["scanError"]):
+                row["scanCause"] = "trivy_db_download"
+    return row
+
+
+def _scanned(image: Item) -> bool:
+    """A completed scan: the image has findings counts and its latest scan didn't fail."""
+    return "vulns" in image and image.get("scanStatus") != "failed"
 
 
 def _find(images: list[Item], ref: str) -> Item | None:
@@ -87,6 +132,7 @@ def collect(runner: CliRunner, env_id: str | None = None, image: str | None = No
     summary_r = common.run_ro(runner, ["images", "vulnerabilities", "summary"], env)
     images_r = common.run_ro(runner, ["images", "list", "--all"], env)
     containers_r = common.run_ro(runner, ["containers", "list", "--all"], env)
+    jobs_r = common.run_ro(runner, ["jobs", "list"], env)
     errors = [common.error_of(r) for r in (images_r, containers_r) if not r.get("ok")]
     warnings = [] if summary_r.get("ok") else [f"vulnerability summary unavailable: {common.error_of(summary_r)}"]
 
@@ -116,8 +162,11 @@ def collect(runner: CliRunner, env_id: str | None = None, image: str | None = No
             found |= image_projects.get(t, set())
         if found:
             r["projects"] = sorted(found, key=str.lower)
-    scanned = [(i, r) for i, r in zip(images, rows) if "vulns" in i]
+    scanned = [(i, r) for i, r in zip(images, rows) if _scanned(i)]
     affected = [r for _, r in scanned if r["critical"] or r["high"]]
+    # Images without a completed scan are listed, not left out: failed scans first, then running ones.
+    unscanned = [r for i, r in zip(images, rows) if not _scanned(i)]
+    unscanned.sort(key=lambda r: (r.get("scanStatus") != "failed", not r["running"], r["image"].lower()))
     affected.sort(key=lambda r: (not r["running"], -r["critical"], -r["high"], r["image"].lower()))
     # Arcane's scan summary covers the whole environment, so a filtered board leaves it out.
     summary = _summary(summary_r) if summary_r.get("ok") and not names else {}
@@ -128,9 +177,17 @@ def collect(runner: CliRunner, env_id: str | None = None, image: str | None = No
         running_totals={"critical": sum(r["critical"] for r in rows if r["running"]),
                         "high": sum(r["high"] for r in rows if r["running"])},
         images=affected[:MAX_ROWS],
+        not_scanned=[{k: r[k] for k in ("image", "running", "usedBy", "scanStatus", "scanError", "scanCause") if k in r}
+                     for r in unscanned[:MAX_ROWS]],
         counts={"images": len(images), "affected": len(affected), "running_affected": sum(1 for r in affected if r["running"]),
-                "not_scanned": len(images) - len(scanned), "clean": len(scanned) - len(affected)},
+                "not_scanned": len(images) - len(scanned), "clean": len(scanned) - len(affected),
+                "scan_failed": sum(1 for r in rows if r.get("scanStatus") == "failed")},
     )
+    job = scan_job(jobs_r) if jobs_r.get("ok") else None
+    if job:
+        payload["scan_job"] = job
+    if (job and job.get("cause")) or any(r.get("scanCause") for r in rows):
+        payload["scan_hint"] = TRIVY_DB_HINT
     if warnings:
         payload["warnings"] = warnings
     if len(affected) > MAX_ROWS or any(r.get("truncated") for r in (images_r, containers_r)):
@@ -183,13 +240,19 @@ def render_text(p: Item) -> str:
     rt = p.get("running_totals") or {}
     lines = [f"Vulnerabilities in {p.get('env_name')}: running images have {rt.get('critical', '?')} critical, "
              f"{rt.get('high', '?')} high ({c['running_affected']} images); all images: {crit} critical, {high} high, "
-             f"{c['affected']} of {c['images']} affected, {c['not_scanned']} not scanned"]
+             f"{c['affected']} of {c['images']} affected, {c['not_scanned']} not scanned"
+             + (f" ({c['scan_failed']} failed)" if c.get("scan_failed") else "")]
     if common.filter_line(p):
         lines.append(common.filter_line(p))
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for w in p.get("warnings") or []:
         lines.append(f"Note: {w}")
+    job = p.get("scan_job")
+    if job:
+        lines.append(f"Scan job '{job['name']}' last run {job['status']}: {job.get('message') or 'no message'}")
+    if p.get("scan_hint"):
+        lines.append(f"Cause: {p['scan_hint']}")
     if "image" in p:
         lines.append("")
         if p.get("image_error"):
@@ -208,6 +271,12 @@ def render_text(p: Item) -> str:
             lines.append(f"- {r['image']} {r['critical']}C/{r['high']}H{who}{' update available' if r['hasUpdate'] else ''}")
         if not p["images"]:
             lines.append("- none")
+        if p.get("not_scanned"):
+            lines.append("Not scanned (these findings are unknown, not zero):")
+            for r in p["not_scanned"][:10]:
+                why = f"scan {r['scanStatus']}" + (f": {r['scanError']}" if r.get("scanError") else "") \
+                    if r.get("scanStatus") else "never scanned"
+                lines.append(f"- {r['image']} {'running' if r['running'] else 'unused'} ({why})")
         lines.append("Drill into one with the image parameter.")
     if p.get("truncated"):
         lines.append("Some items were cut to fit the output limit.")
