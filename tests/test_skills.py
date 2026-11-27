@@ -11,7 +11,7 @@ SKILLS = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
 TOOLS = {"arcane_run", "arcane_cli_help", "arcane_api_get", "arcane_environments", "arcane_project_compose", "arcane_project_create", "arcane_playbook", "arcane_logs", "arcane_docs",
          "arcane_status_board", "arcane_updates_board", "arcane_disk_board", "arcane_vuln_board", "arcane_project_view",
          "arcane_template_read", "arcane_template_deploy", "arcane_template_save",
-         "arcane_container_edit", "arcane_container_create", "arcane_project_file", "arcane_image_build",
+         "arcane_container_edit", "arcane_container_create", "arcane_project_file", "arcane_image_build", "arcane_update_sequence",
          "arcane_env_copy", "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill"}
 
 

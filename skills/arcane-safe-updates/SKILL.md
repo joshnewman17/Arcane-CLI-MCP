@@ -5,11 +5,16 @@ description: Check Docker containers managed by Arcane for newer images and upda
 
 # Safe container updates with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp server).
+Tools: `arcane_environments`, `arcane_updates_board`, `arcane_update_sequence`, `arcane_run`, `arcane_cli_help`
+(arcane-cli-mcp server).
 
 ## Ground rules
 - If more than one environment might exist, call `arcane_environments` first, confirm which one with the user, and pass `env_id` on every call.
-- Never bulk-update. One container per approval, one at a time.
+- Update one item at a time, in an order the user agreed to, and stop at the first failure.
+- **Approval.** Ask before updating. A blanket answer ("do all the updates", "yes to all") is fine for routine
+  items, as long as you first echo back the exact list and order you will run. Databases and core infrastructure
+  (reverse proxy, DNS, auth, tunnels) always get their own explicit warning, even inside a blanket approval; for a
+  database, offer the backup first (step 2).
 - A result with `needs_confirmation: true` means stop and ask the user. Never retry with `confirm=true` on your own.
 - If a flag is unclear, check `arcane_cli_help` instead of guessing.
 - **Never update the MCP server's own deployment** (project `arcane-cli-mcp` and its tunnel container): it would drop
@@ -20,7 +25,8 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp se
   `unmetPrerequisites`, nothing is updated automatically; say so.
 
 ## Steps
-In apps that render MCP Apps, start with `arcane_updates_board` (read-only review table with risk tags and the command for each update); it shows the same data as step 1 and 2.
+Start with `arcane_updates_board` (read-only): every pending update with its current -> latest version, a risk
+level, blockers and the command for each. It covers steps 1 and 2. Note the time you start (for step 4).
 
 1. **Find updates.** `arcane_run {"args": ["containers", "updates", "--all"]}`
    (or `{"args": ["containers", "list", "--all"], "filter_has_update": true}`).
@@ -28,7 +34,22 @@ In apps that render MCP Apps, start with `arcane_updates_board` (read-only revie
    `["updater", "history", "-n", "10"]`.
    Containers with `image_untagged: true` run an image Arcane only knows by its sha256 id, so they have no update
    status at all. Mention them separately rather than reporting them as up to date.
-2. **Summarise** in a short table: container, current image/tag, project (if any), and a risk note. Flag as higher risk:
+2. **Summarise** in a short table: item, current -> latest version (or image/tag), project (if any), and the
+   board's risk level and notes. On the board:
+   - `level` comes from the update type: `same tag, new build` (a digest update, e.g. a `postgres:18` rebuild) is
+     low; a new tag is medium; a major version bump or a database tag change is high.
+   - **Unverified** (`stale`) items were last checked longer ago than UPDATE_STALE_MINUTES. Run their re-check
+     command (`images updates check`, routine) before updating, so a stale flag doesn't trigger a backup and update
+     for nothing. An update that finds the digest unchanged reports "already up to date".
+   - **Blocked** items have no update command: a Postgres major-version change (needs a dump/restore or
+     `pg_upgrade`, never a plain update) or a container-name conflict (another container already uses a name the
+     project's compose file sets; the upgrade fails until one is renamed or removed). Report them; don't work around.
+   - **Stopped** projects start when upgraded. Ask whether the user wants that, or skip them.
+   - `lastFailure` is the last failed automatic update. Repeated failures usually mean a blocker, not bad luck.
+   - Items with `sameImage` share an image: one pull serves them all; update them together.
+   - Databases come with a `backup` command. arcane-cli can't run commands inside a container, so the user runs it
+     on the Docker host. Ask them to do that (and confirm it worked) before approving a database update.
+   Background on the risk notes:
    - **Moving tags**: `:latest`, `:nightly`, `:dev`, `:edge`, `main-*`/`develop-*`. The update can be any amount of
      upstream change (e.g. a `mealie:nightly` update is an unreviewed snapshot). Prefer pinning a release tag.
    - **Databases** (postgres, mysql/mariadb, mongo, redis with persistence). For **postgres**, only digest or minor
@@ -37,13 +58,24 @@ In apps that render MCP Apps, start with `arcane_updates_board` (read-only revie
      update, warn explicitly, and suggest a backup and a separate migration plan.
    - Core infrastructure: reverse proxy, DNS, auth/SSO, tunnels, anything other services depend on.
 3. **Ask** which containers to update, and in what order. Suggest leaf services first and core infrastructure (proxy, DNS, databases) last.
-4. **For each approved container, one at a time:**
+4. **Update.** Prefer `arcane_update_sequence {"items": [...]}` with the approved list in order: it updates one
+   item at a time on the server, waits for each to be running (and healthy, if it has a healthcheck), and stops at
+   the first failure with that item's logs and failed activity, in one call. Databases and core infrastructure
+   need `confirm=true` there: only after the user approved them. Without it (or for a single item), per item:
    1. `["containers", "update", "<name>"]` (this can take minutes while the image pulls).
-   2. Verify: `["containers", "get", "<name>"]`. The state should be running, and the health should be healthy if a healthcheck exists.
-   3. Check for errors: `["activities", "list", "--status", "failed", "--limit", "10"]`, and `["activities", "list", "--limit", "5"]` to see the update's own activity. Use `["activities", "get", "<id>"]` for details.
-   4. Report the result. If anything failed or the container isn't healthy, **stop**, show the error, and ask how to proceed before touching the next container.
+   2. Verify: `["containers", "get", "<name>"]`. The state should be running, and the health healthy if a
+      healthcheck exists. `health: starting` is not done yet: check again before moving on.
+   3. Check for errors **from this run only**: use the `activityId` the update returned (`["activities", "get",
+      "<id>"]`), or `["activities", "list", "--status", "failed", "--limit", "10"]` and keep only entries whose
+      `resourceName` is this item and whose `startedAt` is after you started. Older failures (scans, image
+      checks, other days) are not this run's; mention them separately at most.
+   4. Report the result. If anything failed or the item isn't healthy, **stop**, show the error, and ask how to
+      proceed before touching the next one.
+   Each update result names the `previousImage` and how to roll back; keep it in the summary.
 5. For containers that belong to a compose project, it's often better to update the whole stack. Offer `["projects", "upgrade", "<project>"]` or `["projects", "redeploy", "<project>"]`, but only with explicit approval for that project.
 
 ## Finish
-- Summarise what was updated, what was skipped, and anything that failed.
-- Suggest recording significant changes (major version bumps, failures, rollbacks) in the user's homelab notes or documentation.
+- Summarise what was updated (old -> new version), what was skipped and why, and anything that failed.
+- Offer to write a short update log to the user's notes or documentation tool, if one is connected: date,
+  environment, each item with old -> new image/version and its previous image (for a rollback), skipped or
+  blocked items with the reason, and failures. Write it only if they say yes.

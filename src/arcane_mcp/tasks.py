@@ -56,7 +56,7 @@ log = logging.getLogger(__name__)
 
 EXTENSION_ID = "io.modelcontextprotocol/tasks"
 # Tools whose handlers can reach a background job. Every other tool keeps the plain path.
-TASK_TOOLS = frozenset({"arcane_run", "arcane_image_build"})
+TASK_TOOLS = frozenset({"arcane_run", "arcane_image_build", "arcane_update_sequence"})
 POLL_INTERVAL_MS = 5000
 MAX_RUNNING = 4
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
@@ -271,6 +271,12 @@ def current_job() -> Gate | None:
     """The gate of the background job the calling thread is running, if any (see ``CliRunner.exec``)."""
     gate = _GATE.get()
     return gate if gate is not None and gate.in_job else None
+
+
+def cancel_requested() -> bool:
+    """True when ``tasks/cancel`` was called for the background job the calling thread is running."""
+    gate = current_job()
+    return gate is not None and gate.cancel_requested.is_set()
 
 
 def run_cancellable(argv: list[str], timeout: int, env: dict[str, str],

@@ -31,6 +31,11 @@ const APP = "arcane-updates-board";
   let needle = "";
   const LEVEL_ORDER = { low: 0, medium: 1, high: 2 };
   const LEVEL_CHIP = { low: "ok", medium: "info", high: "warn" };
+  function ago(min) {
+    if (min < 90) return min + " min ago";
+    if (min < 48 * 60) return Math.round(min / 60) + " h ago";
+    return Math.round(min / 1440) + " days ago";
+  }
 
   const columns = [
     { key: "name", label: "Name", render: (r) => nameCell(r) },
@@ -53,7 +58,7 @@ const APP = "arcane-updates-board";
     if (r.currentVersion && r.latestVersion) box.append(el("div", "sub", r.currentVersion + " → " + r.latestVersion));
     else if (r.latestVersion) box.append(el("div", "sub", "latest: " + r.latestVersion));
     if ((r.sameImage || []).length) box.append(el("div", "sub", "same image as " + r.sameImage.join(", ")));
-    if (r.checkedAt) box.append(el("div", "sub", "checked " + r.checkedMinutesAgo + " min ago"));
+    if (r.checkedAt) box.append(el("div", "sub", "checked " + ago(r.checkedMinutesAgo)));
     return box;
   }
 
@@ -81,8 +86,8 @@ const APP = "arcane-updates-board";
     }
     if ((r.containers || []).length) box.append(el("div", "sub", "Containers: " + r.containers.join(", ")));
     if (r.stale) {
-      box.append(el("div", "note", "Arcane last checked this " + r.checkedMinutesAgo
-        + " minutes ago; the flag may be stale. Re-check before updating:"));
+      box.append(el("div", "note", "Arcane last checked this " + ago(r.checkedMinutesAgo)
+        + "; the flag may be stale. Re-check before updating:"));
       if (r.recheck) box.append(handoffBlock(r.recheck));
     }
     if ((r.backup || []).length) {
