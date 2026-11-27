@@ -53,3 +53,12 @@ def test_approval_forms_default_off_until_the_known_issue_is_fixed():
     assert load_settings(base).approval_forms == "off"
     assert load_settings({**base, "APPROVAL_FORMS": ""}).approval_forms == "off"
     assert load_settings({**base, "APPROVAL_FORMS": "Auto"}).approval_forms == "auto"
+
+
+def test_env_fill_forms_is_separate_from_approval_forms():
+    base = {"ARCANE_URL": "http://a", "ARCANE_API_KEY": "k"}
+    s = load_settings(base)
+    assert (s.approval_forms, s.env_fill_forms) == ("off", "auto")
+    assert load_settings({**base, "ENV_FILL_FORMS": "OFF"}).env_fill_forms == "off"
+    with pytest.raises(ConfigError, match="ENV_FILL_FORMS"):
+        load_settings({**base, "ENV_FILL_FORMS": "sometimes"})

@@ -27,8 +27,8 @@ from .access import HEADER as ACCESS_HEADER
 from .access import AccessDenied, AccessVerifier
 from .api import ApiClient
 from .approvals import (
-    Approvals, Ask, NoChannel, _modern, _state, describe_run, describe_tool, elicit, form_request, url_request,
-    url_supported,
+    Approvals, Ask, NoChannel, _modern, _state, describe_run, describe_tool, elicit, form_request, form_supported,
+    url_request, url_supported,
 )
 from .audit import AuditLog, Redactor, current_user
 from .cli import CliRunner
@@ -1149,7 +1149,8 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                     if plan.get("unfilled_secrets") else "")
             return _plan_out(plan, ok=True, unchanged=True,
                              message=f"No unfilled settings in project {project}'s .env.{more}")
-        if approvals.uses_forms(ctx):
+        fill_mode = settings.env_fill_forms  # ENV_FILL_FORMS, independent of APPROVAL_FORMS
+        if fill_mode != "off" and ctx is not None and form_supported(ctx):
             props: dict[str, Any] = {}
             for k in wanted:
                 field: dict[str, Any] = {"type": "string", "title": k, "maxLength": MAX_SETTING_CHARS}
@@ -1186,9 +1187,9 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                 updates = {k: v.strip() for k, v in updates.items()}
                 result = await off_loop(ctx, lambda: env_fill.write(project, env, updates, "settings", "form"))
                 return _filled(result, plan, approval="form")
-        if approvals.mode == "required" and ctx is not None:
+        if fill_mode == "required" and ctx is not None:
             return _plan_out(plan, ok=False, approval="unavailable", keys=wanted,
-                             message="APPROVAL_FORMS=required and this client can't show forms: fill these in the "
+                             message="ENV_FILL_FORMS=required and this client can't show forms: fill these in the "
                                      "Arcane UI.")
         missing = [k for k in wanted if k not in plan["values"]]
         if missing:
@@ -1244,7 +1245,8 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                     if plan.get("unfilled_settings") else "")
             return _plan_out(plan, ok=True, unchanged=True,
                              message=f"No unfilled secrets in project {project}'s .env.{more}")
-        usable = (approvals.mode != "off" and ctx is not None and bool(settings.public_url) and url_supported(ctx))
+        usable = (settings.env_fill_forms != "off" and ctx is not None and bool(settings.public_url)
+                  and url_supported(ctx))
         if usable:
             modern = _modern(ctx)
             if modern:
