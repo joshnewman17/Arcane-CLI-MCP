@@ -36,6 +36,10 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp se
    - Stopped unexpectedly: `{"args": ["containers", "list", "--all"], "filter_state": "exited"}`. Note which belong to a
      project whose other services are running (likely a real failure) versus whole stopped projects (likely intentional).
    - Restarting: `"filter_state": "restarting"`.
+   **Repeated update failures.** In the failed activity from step 2, look for `auto_update` (and redeploy) entries
+   for the same `resourceName` on more than one run. A project that fails every auto-update run is stuck, not
+   unlucky: often a container-name conflict (`The container name "/x" is already in use`) or a stopped project.
+   Report it once with the cause; `arcane_updates_board` shows the same item as blocked.
 5. **Pending updates.** `{"args": ["containers", "list", "--all"], "filter_has_update": true}`. Count them and name the
    notable ones (databases, moving tags like `:latest`/`:nightly`, the reverse proxy). Mention containers with
    `image_untagged: true`: Arcane can't tell whether they're current.
@@ -51,6 +55,7 @@ Homelab health — <date>
 - <env>: <container> unhealthy for 3h (project <p>) → arcane-project-triage
 - <env>: job "Image Update Watcher" partial: registry denied for <image>
 - <env>: 2 failed deploys since 06:10 (<project>)
+- <env>: mealie-app fails every auto-update: container name "mealiev1" already in use
 - <env>: Vulnerability Scan partial, 4 of 7 images unscanned: Trivy DB download failed → switch Trivy DB Registry
 ℹ FYI
 - 14 containers have updates (2 databases, 3 on :latest); Auto Update job is disabled
