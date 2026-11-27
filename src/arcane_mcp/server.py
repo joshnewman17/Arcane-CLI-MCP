@@ -570,10 +570,15 @@ Examples:
 """
 
 UPDATES_DESCRIPTION = """\
-Read-only update review for one environment: every container or project with a newer image, the latest
-version, a risk tag where the update deserves a closer look (moving tag, database, core infra; these are
-heuristics, not a compatibility check), images Arcane can't check (untagged), and whether the auto-update
-job is on. Each item carries the `arcane_run` command that would update it; it is only shown, never run.
+Read-only update review for one environment: every container or project with a newer image, its current
+and latest version, a risk level (low / medium / high) from the kind of update (a new build of the same tag
+vs. a new tag or major version), the image (database, core infra) and its tag (moving or pre-release); these
+are heuristics, not a compatibility check. It also says when Arcane last checked each item (older than
+UPDATE_STALE_MINUTES is "unverified", with a re-check command), which items share an image, stopped projects
+(an upgrade starts them), container-name conflicts and the last failed automatic update, a backup command
+for databases, images Arcane can't check (untagged), and whether the auto-update job is on. A Postgres
+major-version change or a name conflict is shown as blocked, with no update command. Every other item
+carries the `arcane_run` command that would update it; it is only shown, never run.
 Prefer this over arcane_run when the user asks what needs updating or wants to review updates before
 applying them, then follow the arcane-safe-updates playbook. In Claude apps that render interactive
 connectors it is a sortable review table; elsewhere the text answer lists every item. When the user asks
