@@ -244,13 +244,13 @@ class EnvFill:
                  "via": via, "keys": sorted(updates)}
         scrub = Redactor(self.settings.secrets() + [v for v in (seal or []) if len(v) >= 4])
         try:
-            _, text = self.tools._project_env(project, env)
+            project_id, text = self.tools._project_env(project, env)
         except (ValueError, LookupError) as exc:
             self.audit.record(**audit, outcome="error", reason=scrub.text(str(exc)))
             return {"ok": False, "error": scrub.text(str(exc))}
         content = merge_env(text, updates, HEADER)
         code, _, stderr, timed_out = self.tools._with_files(
-            "envfill-", {".env": content}, ["projects", "update", project, "--env-file", "{.env}"], env)
+            "envfill-", {".env": content}, ["projects", "update", project_id, "--env-file", "{.env}"], env)
         ok = code == 0 and not timed_out
         self.audit.record(**audit, outcome="ok" if ok else "error", exit_code=code,
                           duration_ms=int((time.monotonic() - started) * 1000))

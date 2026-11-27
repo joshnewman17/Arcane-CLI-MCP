@@ -64,7 +64,7 @@ IMMICH_COMPOSE = "services:\n  server:\n    image: immich\n    environment:\n   
 class Fake:
     """arcane-cli and the Arcane API over one shared state."""
 
-    def __init__(self, fail=(), stderr_leak=None, up_status="running"):
+    def __init__(self, fail=(), stderr_leak=None, up_status="running", states=None):
         self.containers = {c["name"]: copy.deepcopy(c)
                            for c in (POSTGRES, APP, IMMICH_SERVER, SELF, OWN_KEY, DOZZLE)}
         self.projects = {
@@ -79,6 +79,9 @@ class Fake:
         self.fail = set(fail)
         self.stderr_leak = stderr_leak
         self.up_status = up_status
+        # What `containers get` reports for a project's container after `projects up`, one entry per call
+        # (the last one repeats). Default: running, no healthcheck.
+        self.states = list(states or [{"status": "running", "running": True, "startedAt": "t0"}])
         self.calls = []
         self.files = {}
 
@@ -119,22 +122,39 @@ class Fake:
                 return self.ok({**c, "id": "new-id"})  # Arcane echoes the whole config, env included
             return self.ok(c)
         if verb == "containers get":
+            if args[2].endswith("-1"):  # a project's container
+                state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+                return self.ok({"id": "c-" + args[2], "name": args[2], "state": state})
             c = self.containers.get(args[2])
             if c is None:
                 return self.err("container not found")
             return self.ok({"id": c["id"], "names": ["/" + c["name"]], "mounts": [
-                {"type": "volume", "name": "a" * 64, "destination": "/cache", "rw": True}]})
+                {"type": "volume", "name": "a" * 64, "destination": "/cache", "rw": True}],
+                "networkSettings": {"networks": {
+                    net: {"macAddress": "02:42:C0:A8:32:28", "ipAddress": ep.get("ipv4Address", "")}
+                    for net, ep in (c.get("networks") or {}).items()}}})
         if verb in ("containers stop", "containers start"):
             self.containers[args[2]]["running"] = args[1] == "start"
             return self.ok({"ok": True})
         if verb == "images get":
             return self.ok(IMAGES[args[2]]) if args[2] in IMAGES else self.err("no such image")
-        if verb == "projects get":
-            p = self.projects.get(args[2])
-            if p is None:
+        if verb == "projects list":
+            return self.ok([{"id": p["id"], "name": n, "status": p["status"]} for n, p in self.projects.items()])
+        if verb in ("projects get", "projects update", "projects up", "projects down"):
+            # arcane-cli's lookup: an ID, else any project whose name contains the text, if only one does.
+            hits = ([n for n, p in self.projects.items() if p["id"] == args[2]]
+                    or [n for n in self.projects if args[2].lower() in n.lower()])
+            if len(hits) > 1:
+                return self.err(f'multiple projects match "{args[2]}"; use the project ID')
+            if not hits:
                 return self.err("project not found")
+            args = [*args[:2], hits[0], *args[3:]]
+        if verb == "projects get":
+            p = self.projects[args[2]]
+            running = p["status"] == "running"
             return self.ok({"id": p["id"], "name": args[2], **{k: p[k] for k in
-                                                               ("status", "serviceCount", "runningCount")}})
+                                                               ("status", "serviceCount", "runningCount")},
+                            "runtimeServices": [{"name": "s", "containerName": f"{args[2]}-s-1"}] if running else []})
         if verb == "projects update":
             self.projects[args[2]]["env"] = self._read(args, "--env-file")
             return self.ok({"id": self.projects[args[2]]["id"], "envContent": self.projects[args[2]]["env"]})
@@ -142,9 +162,9 @@ class Fake:
             name = args[args.index("--name") + 1]
             env = self._read(args, "--env-file")
             compose = self._read(args, "-f")
-            self.projects[name] = {"id": "p-new", "env": env, "compose": compose, "status": "stopped",
+            self.projects[name] = {"id": f"p-{name}", "env": env, "compose": compose, "status": "stopped",
                                    "serviceCount": 1, "runningCount": 0}
-            return self.ok({"id": "p-new", "name": name, "envContent": env})
+            return self.ok({"id": f"p-{name}", "name": name, "envContent": env})
         if verb == "projects up":
             p = self.projects[args[2]]
             p["status"] = self.up_status
@@ -177,6 +197,9 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.setattr(cli_mod.subprocess, "run", fake)
         editor = ComposeEditor(runner, api, red, audit)
         tools = EnvTools(runner, editor, InlineTools(runner, api, editor, red, audit), red, audit)
+        now = [0.0]  # a fake clock: the health wait sleeps on it, not for real
+        tools._clock = lambda: now[0]
+        tools._sleep = lambda s: now.__setitem__(0, now[0] + s)
         return tools, fake, stream, settings
     return build
 
@@ -372,14 +395,16 @@ def test_convert_preview_then_create(setup):
     assert svc["environment"]["POSTGRES_PASSWORD"] == "${POSTGRES_PASSWORD}"
     assert set(svc["environment"]) == {"POSTGRES_PASSWORD", "POSTGRES_USER", "API_TOKEN", "ODD", "QUOTED", "TZ"}
     assert svc["ports"] == ["5433:5432"] and svc["restart"] == "unless-stopped" and "command" not in svc
-    assert svc["networks"] == {"br0.50": {"ipv4_address": "192.168.50.40", "aliases": ["postgres"]}}
+    assert svc["networks"] == {"br0.50": {"ipv4_address": "192.168.50.40", "mac_address": "02:42:c0:a8:32:28",
+                                          "aliases": ["postgres"]}}
     assert doc["networks"] == {"br0.50": {"external": True}}
     assert svc["volumes"] == ["/mnt/user/appdata/postgres:/var/lib/postgresql/data", f"{'a' * 64}:/cache"]
     assert doc["volumes"] == {"a" * 64: {"external": True}}
     assert svc["labels"] == {"net.unraid.docker.webui": "http://[IP]:[PORT:5432]", "custom": "a$$b"}
     assert r["env_skipped"][0]["key"] == "MIXED"
     notes = " ".join(r["notes"])
-    assert "PGDATA" in notes and "MAC address" in notes and "Extra Parameters" in notes and "Entrypoint" in notes
+    assert "PGDATA" in notes and "static IP and MAC address" in notes and "NOT kept" not in notes
+    assert "Extra Parameters" in notes and "Entrypoint" in notes
     assert leaks(r, stream, settings) == []
 
     r = t.convert("postgres", "postgres", confirm=True)
@@ -397,7 +422,7 @@ def test_convert_preview_then_create(setup):
 def test_convert_bridge_container_and_restart_policy(setup):
     t, _, _, _ = setup()
     r = t.convert("app", "my-app")
-    svc = yaml.safe_load(r["compose"])["services"]["app"]
+    svc = yaml.safe_load(r["compose"])["services"]["my-app"]  # the service is named after the project
     assert svc["network_mode"] == "bridge" and svc["restart"] == "unless-stopped" and "networks" not in svc
 
 
@@ -425,6 +450,45 @@ def test_convert_readonly_and_failure(setup):
     t, fake, stream, settings = setup(fail={"projects create"}, stderr_leak=f"env {DB}")
     r = t.convert("postgres", "pg", confirm=True)
     assert not r["ok"] and leaks(r, stream, settings) == [] and no_leftovers(settings)
+
+
+def test_convert_returns_the_project_id_and_names_the_service_after_the_project(setup):
+    t, _, _, _ = setup()
+    r = t.convert("postgres", "pg", confirm=True)
+    assert r["ok"] and r["project_id"] == "p-pg" and r["service"] == "pg" and "project='p-pg'" in r["message"]
+
+
+def test_convert_isnt_fooled_by_a_project_whose_name_contains_the_new_one(setup):
+    # arcane-cli resolves "imm" to "immich"; that must not count as "already exists".
+    t, fake, _, _ = setup()
+    r = t.convert("postgres", "imm")
+    assert r["needs_confirmation"] and "already exists" not in json.dumps(r)
+
+
+def test_build_compose_drops_unraids_own_variables():
+    env = ["TZ=UTC", "HOST_OS=Unraid", "HOST_HOSTNAME=tower", "HOST_CONTAINERNAME=mealiev1", "TCP_PORT_9000=9000",
+           "UDP_PORT_53=53", "HOST_PORT=keep-me"]
+    unraid = {**APP, "environment": env, "labels": {"net.unraid.docker.managed": "dockerman"}}
+    doc, values, _, _, notes = build_compose(unraid, {}, {}, {}, "app", set())
+    assert set(values) == {"TZ", "HOST_PORT"}
+    assert any("Unraid adds" in n and "HOST_CONTAINERNAME" in n and "TCP_PORT_9000" in n for n in notes)
+    # Not Unraid's container: they may be the app's own settings.
+    doc, values, _, _, _ = build_compose({**APP, "environment": env}, {}, {}, {}, "app", set())
+    assert set(values) == {"TZ", "HOST_OS", "HOST_HOSTNAME", "HOST_CONTAINERNAME", "TCP_PORT_9000", "UDP_PORT_53",
+                           "HOST_PORT"}
+
+
+def test_build_compose_keeps_the_mac_only_with_a_static_ip():
+    details = {"networkSettings": {"networks": {"proxy": {"macAddress": "02:42:ac:11:00:02"}}}}
+    config = {**APP, "hostConfig": {**APP["hostConfig"], "networkMode": "proxy"}, "networks": {"proxy": {}}}
+    doc, _, _, _, notes = build_compose(config, details, {}, {}, "app", set())
+    assert doc["services"]["app"]["networks"] == {"proxy": {"aliases": ["app"]}}
+    static = {**config, "networks": {"proxy": {"ipv4Address": "172.20.0.9"}}}
+    doc, _, _, _, notes = build_compose(static, details, {}, {}, "app", set())
+    assert doc["services"]["app"]["networks"]["proxy"]["mac_address"] == "02:42:ac:11:00:02"
+    doc, _, _, _, notes = build_compose(static, {}, {}, {}, "app", set())  # Arcane didn't report one
+    assert "mac_address" not in doc["services"]["app"]["networks"]["proxy"]
+    assert any("MAC address is NOT kept" in n for n in notes)
 
 
 def test_build_compose_keeps_command_and_host_ip():
@@ -470,7 +534,7 @@ def test_cutover_rolls_back_when_project_doesnt_come_up(setup):
     t, fake, stream, settings = converted(setup, up_status="exited")
     r = t.cutover("postgres", "pg", confirm=True)
     assert not r["ok"] and r["rolled_back"] is True and fake.containers["postgres"]["running"]
-    assert ["projects", "down", "pg"] in fake.calls and "started again" in r["error"]
+    assert ["projects", "down", "p-pg"] in fake.calls and "started again" in r["error"]
     assert leaks(r, stream, settings) == []
 
 
@@ -491,6 +555,63 @@ def test_cutover_refusals(setup, container, project, msg):
     r = t.cutover(container, project, confirm=True)
     assert not r["ok"] and msg in r["error"]
     assert not [c for c in fake.calls if c[:2] in (["containers", "stop"], ["projects", "up"])]
+
+
+def test_cutover_uses_the_exact_project_when_other_names_contain_it(setup):
+    t, fake, _, _ = converted(setup)
+    fake.projects["pg-tools"] = {**fake.projects["immich"], "id": "p-tools", "status": "running"}
+    fake.projects["pgadmin"] = {**fake.projects["immich"], "id": "p-admin", "status": "running"}
+    r = t.cutover("postgres", "pg", confirm=True)
+    assert r["ok"] and r["project_id"] == "p-pg" and ["projects", "up", "p-pg"] in fake.calls
+    assert fake.projects["pg-tools"]["status"] == "running" and r["done"][-1] == "projects up pg"
+    r = t.cutover("postgres", "tools", confirm=True)  # only part of a name: never taken as pg-tools
+    assert not r["ok"] and "no project is named 'tools'" in r["error"] and "pg-tools" in r["error"]
+    assert ["projects", "up", "p-tools"] not in fake.calls
+
+
+STARTING = {"status": "running", "running": True, "startedAt": "t0", "health": {"status": "starting"}}
+HEALTHY = {**STARTING, "health": {"status": "healthy"}}
+UNHEALTHY = {**STARTING, "health": {"status": "unhealthy"}}
+
+
+def test_cutover_waits_for_the_healthcheck(setup):
+    t, fake, stream, settings = converted(setup, states=[STARTING, STARTING, HEALTHY])
+    r = t.cutover("postgres", "pg")
+    assert any("healthchecks" in s for s in r["steps"])
+    r = t.cutover("postgres", "pg", confirm=True)
+    assert r["ok"] and r["health"] == "healthy" and r["health_wait_seconds"] == 6
+    assert r["health_containers"] == [{"container": "pg-s-1", "status": "running", "health": "healthy"}]
+    assert not fake.containers["postgres"]["running"] and leaks(r, stream, settings) == []
+
+
+def test_cutover_without_a_healthcheck_waits_for_it_to_settle(setup):
+    t, _, _, _ = converted(setup)
+    r = t.cutover("postgres", "pg", confirm=True)
+    assert r["ok"] and r["health"] == "running" and r["health_wait_seconds"] >= 15
+
+
+@pytest.mark.parametrize("states,health,why", [
+    ([STARTING, UNHEALTHY], "unhealthy", "is unhealthy"),
+    ([{"status": "running", "running": True, "startedAt": "t0"},
+      {"status": "running", "running": True, "startedAt": "t1"}], "restarted", "restarted"),
+    ([{"status": "exited", "running": False, "exitCode": 1}], "exited", "exit code 1"),
+    ([STARTING], "timeout", "still starting after 30s"),
+])
+def test_cutover_rolls_back_when_the_project_isnt_healthy(setup, states, health, why):
+    t, fake, stream, settings = converted(setup, states=states)
+    r = t.cutover("postgres", "pg", confirm=True, health_timeout=30)
+    assert not r["ok"] and r["health"] == health and why in r["error"] and r["rolled_back"] is True
+    assert fake.containers["postgres"]["running"] and fake.projects["pg"]["status"] == "stopped"
+    assert leaks(r, stream, settings) == []
+
+
+def test_cutover_health_wait_can_be_skipped_or_bounded(setup):
+    t, fake, _, _ = converted(setup, states=[STARTING])
+    r = t.cutover("postgres", "pg", confirm=True, health_timeout=0)
+    assert r["ok"] and "health" not in r
+    for bad in (-1, 601, "60", True):
+        r = t.cutover("postgres", "pg", confirm=True, health_timeout=bad)
+        assert not r["ok"] and "health_timeout" in r["error"]
 
 
 def test_cutover_readonly(setup):

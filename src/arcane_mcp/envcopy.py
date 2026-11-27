@@ -29,7 +29,7 @@ How the guarantee is kept:
   target, and a value equal to one of this server's own secrets is never copied.
 
 Limits: Arcane's container API doesn't report devices, ulimits, shm_size, sysctls, extra_hosts, DNS settings,
-logging, MAC addresses or runtimes (Unraid's "Extra Parameters"), so ``convert`` can't carry them and says so.
+logging or runtimes (Unraid's "Extra Parameters"), so ``convert`` can't carry them and says so.
 """
 
 from __future__ import annotations
@@ -61,6 +61,7 @@ _PLAIN_VALUE = re.compile(r"^[A-Za-z0-9_./:@,+=%-]*$")
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=(.*)$")
 _VAR_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)")
 _HEX_VOLUME = re.compile(r"^[0-9a-f]{64}$")
+_MAC = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 MIN_SEAL_CHARS = 4
 # Values too common to be secrets; sealing them would withhold ordinary results ("ok": true).
 _COMMON_VALUES = frozenset(
@@ -80,6 +81,15 @@ _RUNTIME_KEYS = frozenset({"PATH", "HOSTNAME", "HOME"})
 _DROP_LABEL_PREFIXES = ("org.opencontainers.", "com.docker.compose.", "org.label-schema.")
 _DROP_LABELS = frozenset({"net.unraid.docker.managed", "maintainer", "build_version"})
 UNRAID_MANAGED = "net.unraid.docker.managed"
+# Env that Unraid's Docker manager adds to every container it creates: bookkeeping, not the app's settings.
+_UNRAID_KEYS = frozenset({"HOST_OS", "HOST_HOSTNAME", "HOST_CONTAINERNAME"})
+_UNRAID_PORT_KEY = re.compile(r"^(?:TCP|UDP)_PORT_\d+$")
+# After `projects up`: how long to wait for healthchecks by default and at most, how long a container without
+# one must keep running (not restart or exit) to count as up, and how often to look.
+HEALTH_TIMEOUT_S = 120
+MAX_HEALTH_TIMEOUT_S = 600
+SETTLE_S = 15
+HEALTH_POLL_S = 3
 
 WITHHELD = ("This result was withheld because it would have shown a copied value. Nothing about the values "
             "is shown through MCP; check the target in the Arcane UI.")
@@ -255,6 +265,8 @@ class EnvTools:
         self.redactor = redactor
         self.audit = audit
         self.settings = runner.settings
+        self._clock = time.monotonic  # replaced in tests
+        self._sleep = time.sleep
 
     # -- sealing ------------------------------------------------------------------------------------
 
@@ -435,7 +447,7 @@ class EnvTools:
         if dst_kind == "project":
             content = merge_env(dst["text"], writes, f"Copied from {src_kind} {src_name} by arcane-cli-mcp")
             code, _, stderr, timed_out = self._with_files(
-                "envcopy-", {".env": content}, ["projects", "update", dst_name, "--env-file", "{.env}"], dst_env)
+                "envcopy-", {".env": content}, ["projects", "update", dst["project_id"], "--env-file", "{.env}"], dst_env)
         else:
             current = list(dst["config"].get("environment") or [])
             kept = [e for e in current if str(e).partition("=")[0] not in writes]
@@ -564,7 +576,7 @@ class EnvTools:
                 raise ValueError("container must be a container name or id")
             if not isinstance(project, str) or not _PROJECT.match(project):
                 raise ValueError("project must be a new project name: lowercase letters, digits, '-' and '_'")
-            service = service or re.sub(r"[^a-z0-9_.-]", "-", container.lower()).strip("-.") or "app"
+            service = service or project
             if not _SERVICE.match(service):
                 raise ValueError("service must be lowercase letters, digits, '.', '-' and '_'")
             env = self.runner.resolve_env(env_id)
@@ -634,11 +646,17 @@ class EnvTools:
             verified = all(back.get(k) == v for k, v in env_values.items())
         except LookupError:
             pass
-        result = {"ok": True, **preview, "verified": verified, "message": (
+        project_id = None
+        try:
+            project_id = self.editor._project_id(project, env)
+        except LookupError:
+            pass
+        ref = project_id or project
+        result = {"ok": True, **preview, "project_id": project_id, "verified": verified, "message": (
             f"Project {project} created but NOT deployed; {container} is unchanged and still running. Next: "
             "have the user review the notes (anything Arcane couldn't see, like devices or extra parameters, "
             f"goes into the compose file with arcane_project_compose), then arcane_container_cutover "
-            f"(container={container!r}, project={project!r}) to switch over.")}
+            f"(container={container!r}, project={ref!r}) to switch over. Use project={ref!r} in later calls.")}
         return self._result(result, secrets)
 
     def _container_details(self, name: str, env: str) -> dict[str, Any]:
@@ -651,7 +669,7 @@ class EnvTools:
     # -- arcane_container_cutover -------------------------------------------------------------------
 
     def cutover(self, container: str, project: str, env_id: str | None = None, rollback: bool = False,
-                confirm: bool = False) -> dict[str, Any]:
+                confirm: bool = False, health_timeout: int | None = None) -> dict[str, Any]:
         started = time.monotonic()
         audit: dict[str, Any] = {"tool": "arcane_container_cutover", "action": "rollback" if rollback else "cutover",
                                  "container": container, "project": project, "env_id": env_id, "confirm": confirm}
@@ -665,6 +683,9 @@ class EnvTools:
                 raise ValueError("container must be a container name or id")
             if not isinstance(project, str) or not _NAME.match(project):
                 raise ValueError("project must be a project name")
+            wait = HEALTH_TIMEOUT_S if health_timeout is None else health_timeout
+            if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= MAX_HEALTH_TIMEOUT_S:
+                raise ValueError(f"health_timeout must be a number of seconds from 0 to {MAX_HEALTH_TIMEOUT_S}")
             env = self.runner.resolve_env(env_id)
             audit["env_id"] = env
             if self._is_self("container", container, env) or self._is_self("project", project, env):
@@ -672,8 +693,10 @@ class EnvTools:
             config = self._container_config(container, env)
             if config.get("isCompose") or config.get("composeProject"):
                 raise ValueError(f"{container!r} belongs to a compose project; cutover is for a standalone container")
+            # Exact name or ID only; every command below gets the ID, which arcane-cli can't mistake for another
+            # project whose name merely contains this one.
             project_id, env_text = self._project_env(project, env)
-            state = self._project_state(project, env)
+            state = self._project_state(project_id, env)
         except (ValueError, LookupError) as exc:
             self._record(secrets, **audit, outcome="rejected", reason=str(exc))
             return {"ok": False, "error": str(exc)}
@@ -686,15 +709,18 @@ class EnvTools:
         restart = str((config.get("hostConfig") or {}).get("restartPolicy", {}).get("name") or "no")
         unraid = (config.get("labels") or {}).get(UNRAID_MANAGED) == "dockerman"
         info: dict[str, Any] = {"container": container, "container_running": running, "project": project,
-                                "project_status": state.get("status"), "env_id": env, "unraid_managed": unraid}
+                                "project_id": project_id, "project_status": state.get("status"), "env_id": env,
+                                "unraid_managed": unraid}
         warnings = cutover_warnings(unraid, restart)
         if warnings:
             info["warnings"] = warnings
         if rollback:
             steps = [f"projects down {project}", f"containers start {container}"]
         else:
+            check = (f"wait up to {wait}s for its healthchecks to pass (containers without one must keep running "
+                     f"for {SETTLE_S}s)" if wait else "check that it is running (health_timeout=0: no health wait)")
             steps = ([f"containers stop {container}"] if running else []) + [
-                f"projects up {project}", f"check that {project} is running; if not: projects down {project}"
+                f"projects up {project}", f"{check}; if not: projects down {project}"
                 + (f" and containers start {container}" if running else "")]
         info["steps"] = steps
         if not confirm:
@@ -716,12 +742,12 @@ class EnvTools:
             return ok, "" if ok else self._error(stderr, scrub, f"`{' '.join(args)}` failed (exit code {code})")
 
         if rollback:
-            ok, err = run(["projects", "down", project])
+            ok, err = run(["projects", "down", project_id])
             if ok:
                 ok, err = run(["containers", "start", container])
             self._record(secrets, **audit, outcome="ok" if ok else "error", steps=done,
                          duration_ms=int((time.monotonic() - started) * 1000))
-            out = {"ok": ok, **info, "done": done}
+            out = {"ok": ok, **info, "done": [d.replace(project_id, project) for d in done]}
             out.update({"message": f"Rolled back: {project} is down and {container} is started."} if ok
                        else {"error": err})
             return self._result(out, secrets)
@@ -731,21 +757,33 @@ class EnvTools:
         if running:
             ok, err = run(["containers", "stop", container])
         if ok:
-            ok, err = run(["projects", "up", project], long=True)
+            ok, err = run(["projects", "up", project_id], long=True)
+        health: dict[str, Any] | None = None
         if ok:
-            state = self._project_state(project, env)
+            state = self._project_state(project_id, env)
             total, up = state.get("serviceCount"), state.get("runningCount")
             ok = str(state.get("status") or "").lower() == "running" and (total is None or up == total)
             if not ok:
                 err = (f"{project} didn't come up fully (status {state.get('status')!r}, "
                        f"{up}/{total} running): check arcane_project_view for its logs")
+        if ok and wait:
+            health = self._wait_healthy(project, project_id, env, wait)
+            ok = health["state"] in ("healthy", "running")
+            if not ok:
+                err = f"{project} came up but {health['problem']}: check arcane_project_view for its logs"
         rolled_back = False
         if not ok and any(s.startswith("containers stop") for s in done):
-            run(["projects", "down", project])
+            run(["projects", "down", project_id])
             rolled_back, _ = run(["containers", "start", container])
         self._record(secrets, **audit, outcome="ok" if ok else "error", steps=done, rolled_back=rolled_back,
+                     health=health and health["state"],
                      duration_ms=int((time.monotonic() - started) * 1000))
-        out = {"ok": ok, **info, "done": done}
+        out = {"ok": ok, **info, "done": [d.replace(project_id, project) for d in done]}
+        if health is not None:
+            out["health"] = health["state"]
+            out["health_wait_seconds"] = health["waited"]
+            if health.get("containers"):
+                out["health_containers"] = health["containers"]
         if ok:
             out["project_status"] = state.get("status")
             out["message"] = (f"Switched over: {container} is stopped (not removed) and {project} is running. "
@@ -755,6 +793,83 @@ class EnvTools:
             out["rolled_back"] = rolled_back
             out["error"] = err + (f". {container} was started again." if rolled_back else "")
         return self._result(out, secrets)
+
+    def _wait_healthy(self, project: str, project_id: str, env: str, timeout: int) -> dict[str, Any]:
+        """Watch the project's containers after ``projects up`` until they are healthy, or something is wrong.
+
+        A container with a healthcheck must report healthy; one without must keep running (same start time, not
+        exited or restarting) for SETTLE_S. Anything unhealthy, exited or restarted, or still starting after
+        ``timeout`` seconds, ends the wait. Returns {state, waited, problem?, containers?}; state is "healthy"
+        (every container has a healthcheck that passed), "running" (all fine, some have no healthcheck),
+        "unhealthy", "exited", "restarted" or "timeout".
+        """
+        started = self._clock()
+        seen: dict[str, str] = {}
+        while True:
+            elapsed = self._clock() - started
+            rows, problem, pending = [], None, False
+            members = self._project_members(project, project_id, env)
+            if not members:
+                pending = True
+            for ref in members:
+                st = self._container_state(ref, env)
+                status = str(st.get("status") or "").lower()
+                health = str((st.get("health") or {}).get("status") or "").lower() if isinstance(
+                    st.get("health"), dict) else ""
+                when = str(st.get("startedAt") or "")
+                row = {"container": ref, "status": status or "unknown", **({"health": health} if health else {})}
+                rows.append(row)
+                if status == "restarting" or (ref in seen and when and seen[ref] != when):
+                    problem = problem or ("restarted", f"{ref} restarted")
+                elif status in ("exited", "dead"):
+                    code = st.get("exitCode")
+                    problem = problem or ("exited", f"{ref} stopped ({status}"
+                                          + (f", exit code {code}" if code not in (None, "") else "") + ")")
+                elif health == "unhealthy":
+                    problem = problem or ("unhealthy", f"{ref} is unhealthy")
+                elif health == "starting" or status != "running":
+                    pending = True
+                if when:
+                    seen.setdefault(ref, when)
+            waited = int(round(elapsed))
+            if problem:
+                return {"state": problem[0], "waited": waited, "problem": problem[1], "containers": rows}
+            no_check = [r for r in rows if "health" not in r]
+            if not pending and (not no_check or elapsed >= SETTLE_S):
+                return {"state": "running" if no_check else "healthy", "waited": waited, "containers": rows}
+            if elapsed >= timeout:
+                still = [r["container"] for r in rows if r.get("health") == "starting"] or [project]
+                return {"state": "timeout", "waited": waited, "containers": rows,
+                        "problem": f"{', '.join(still)} was still starting after {timeout}s"}
+            self._sleep(HEALTH_POLL_S)
+
+    def _project_members(self, project: str, project_id: str, env: str) -> list[str]:
+        """Names (or IDs) of the project's containers: from the project's runtime services, else by label."""
+        try:
+            data = self.inline._cli_json(["projects", "get", project_id], env)
+        except LookupError:
+            data = {}
+        services = data.get("runtimeServices") if isinstance(data, dict) else None
+        refs = [str(s.get("containerName") or s.get("containerId") or "") for s in services or []
+                if isinstance(s, dict)]
+        if refs and all(refs):
+            return refs
+        name = str((data or {}).get("name") or project) if isinstance(data, dict) else project
+        try:
+            listed = self.inline._cli_json(["containers", "list", "--all"], env)
+        except LookupError:
+            return []
+        items = listed if isinstance(listed, list) else []
+        return [str((c.get("names") or [c.get("id")])[0]).lstrip("/") for c in items if isinstance(c, dict)
+                and str((c.get("labels") or {}).get("com.docker.compose.project") or "").lower() == name.lower()]
+
+    def _container_state(self, ref: str, env: str) -> dict[str, Any]:
+        try:
+            data = self.inline._cli_json(["containers", "get", ref], env)
+        except LookupError:
+            return {}
+        state = data.get("state") if isinstance(data, dict) else None
+        return state if isinstance(state, dict) else {}
 
     def _project_state(self, project: str, env: str) -> dict[str, Any]:
         try:
@@ -830,8 +945,13 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
     rows: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
     environment: dict[str, str] = {}
+    unraid = (config.get("labels") or {}).get(UNRAID_MANAGED) == "dockerman"
+    unraid_keys: list[str] = []
     for key, value in env_list_to_map(config.get("environment")).items():
         if key in _RUNTIME_KEYS or (key in image_env and image_env[key] == value):
+            continue
+        if unraid and (key in _UNRAID_KEYS or _UNRAID_PORT_KEY.match(key)):
+            unraid_keys.append(key)
             continue
         reason = None
         if value in own_secrets:
@@ -852,6 +972,10 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
     if left_out:
         notes.append(f"Left out {len(left_out)} variable(s) that only repeat the image's defaults: "
                      + ", ".join(left_out) + ".")
+    if unraid_keys:
+        notes.append(f"Left out {len(unraid_keys)} variable(s) Unraid adds to every container it manages: "
+                     + ", ".join(unraid_keys) + ". If the app really reads one, add it back with "
+                     "arcane_project_compose.")
 
     # Ports.
     ports = []
@@ -917,6 +1041,8 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
         notes.append("Kept on Docker's default bridge network (network_mode: bridge), as before.")
     else:
         svc_networks: dict[str, Any] = {}
+        live = (details.get("networkSettings") or {}).get("networks") or {}
+        macs: list[str] = []
         for net, ep in networks.items():
             if net == "bridge":
                 notes.append("The container was also on the default bridge network; compose can't mix that with "
@@ -928,6 +1054,11 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
                 entry["ipv4_address"] = ep["ipv4Address"]
             if ep.get("ipv6Address"):
                 entry["ipv6_address"] = ep["ipv6Address"]
+            mac = str(((live.get(net) or {}) if isinstance(live.get(net), dict) else {}).get("macAddress") or "")
+            if entry and _MAC.match(mac):
+                # Only with a static IP (macvlan/ipvlan style): DHCP reservations and firewall rules key on it.
+                entry["mac_address"] = mac.lower()
+                macs.append(net)
             aliases = [a for a in ep.get("aliases") or [] if a and a != name]
             entry["aliases"] = [name, *aliases]
             svc_networks[net] = entry
@@ -937,10 +1068,13 @@ def build_compose(config: dict[str, Any], details: dict[str, Any], image_env: di
             notes.append(f"Joins the existing network(s) {', '.join(top_networks)} as external, with the old name "
                          f"{name!r} as a DNS alias so other containers still find it.")
             if any("ipv4_address" in e or "ipv6_address" in e for e in svc_networks.values()):
-                notes.append("Keeps the same static IP: the project can only start once the old container is "
-                             "stopped (arcane_container_cutover does that). The MAC address is NOT kept (Arcane "
-                             "doesn't report it), so a DHCP reservation or firewall rule tied to the MAC needs "
-                             "updating.")
+                kept = (f" and MAC address (on {', '.join(macs)}; a per-network mac_address needs Docker 25 or "
+                        "newer)" if macs else "")
+                notes.append(f"Keeps the same static IP{kept}: the project can only start once the old "
+                             "container is stopped (arcane_container_cutover does that).")
+                if not macs:
+                    notes.append("The MAC address is NOT kept (Arcane didn't report it), so a DHCP reservation "
+                                 "or firewall rule tied to the MAC needs updating.")
 
     # Restart policy: Unraid starts its containers itself and usually leaves Docker's policy at "no".
     policy = host.get("restartPolicy") or {}

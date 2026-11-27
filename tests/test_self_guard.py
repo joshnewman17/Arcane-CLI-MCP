@@ -29,7 +29,9 @@ class FakeCli:
         if args[:2] == ["environments", "list"]:
             out = {"data": [{"id": "0", "name": "homelab"}, {"id": "3", "name": "AWS ARM Micro"}]}
         elif args[:2] == ["projects", "get"]:
-            out = {"data": {"id": args[2], "name": "arcane-cli-mcp" if args[2] == SELF_PROJECT_ID else "other"}}
+            # Like arcane-cli: an ID, or a unique part of a name ("cli-mcp" resolves to this server's project).
+            own = args[2] == SELF_PROJECT_ID or args[2] in "arcane-cli-mcp"
+            out = {"data": {"id": args[2], "name": "arcane-cli-mcp" if own else "other"}}
         elif args[:2] == ["containers", "get"]:
             if args[2] == SELF_CONTAINER_ID:
                 out = {"data": {"id": args[2], "name": "renamed-tunnel",
@@ -110,6 +112,13 @@ def test_other_targets_and_reads_unaffected(setup, args):
     runner, _ = setup()
     r = runner.run(args, confirm=True)
     assert r.get("self_target") is None
+
+
+def test_part_of_the_own_project_name_counts_as_self(setup):
+    # arcane-cli would resolve "cli-mcp" to the arcane-cli-mcp project.
+    runner, fake = setup()
+    r = runner.run(["projects", "down", "cli-mcp"], confirm=True)
+    assert r["self_target"] is True and executed(fake, ("projects", "down")) == []
 
 
 def test_other_environment_unaffected(setup):

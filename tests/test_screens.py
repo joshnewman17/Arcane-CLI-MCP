@@ -696,6 +696,30 @@ def test_project_view_basics(runner, pcollector, project_cli):
     assert_only_read_only(project_cli)
 
 
+def test_project_view_by_id_finds_its_containers(runner, pcollector, project_cli):
+    # Containers carry the project's name, not its ID.
+    p = project_screen.collect(runner, pcollector, "id-shop", container="web")
+    assert p["ok"] and [c["name"] for c in p["containers"]] == ["web", "web-db"] and p["logs"]["container"] == "web"
+
+
+def test_project_view_refuses_a_partial_name_match(runner, pcollector, project_cli):
+    p = project_screen.collect(runner, pcollector, "sho")
+    assert p["ok"] is False and "no project is named 'sho'" in p["error"] and "'shop'" in p["error"]
+
+
+def test_project_view_exact_name_wins_over_substring_matches(runner, pcollector, cli):  # noqa: F811
+    listed = {"data": [{"id": "p-1", "name": "mealie"}, {"id": "p-2", "name": "mealie-mcp"},
+                       {"id": "p-3", "name": "mealie-app"}]}
+    fake = cli(responses={
+        ("projects", "get", "mealie"): (1, "", "Error\nmultiple projects match \"mealie\"; use the project ID"),
+        ("projects", "get", "p-1"): (0, {"data": {"id": "p-1", "name": "mealie", "status": "running"}}, ""),
+        ("projects", "list"): (0, listed, ""), ("containers", "list"): (0, PROJECT_CONTAINERS, "")})
+    p = project_screen.collect(runner, pcollector, "mealie")
+    assert p["ok"] and [c["name"] for c in p["containers"]] == ["mealie"]
+    assert p["handoffs"][0]["args"] == ["projects", "restart", "p-1"]  # the ID: the name is ambiguous to the CLI
+    assert_only_read_only(fake)
+
+
 def test_project_view_text(runner, pcollector, project_cli):
     text = project_screen.render_text(project_screen.collect(runner, pcollector, "shop"))
     assert text.splitlines()[0] == "Project shop in homelab: running 1/2, update available (2 containers, 2 need a look)"

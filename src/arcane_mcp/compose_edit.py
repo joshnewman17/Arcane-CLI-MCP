@@ -173,17 +173,8 @@ class ComposeEditor:
         return project, self.runner.resolve_env(env_id)
 
     def _project_id(self, project: str, env: str) -> str:
-        code, stdout, stderr, _ = self.runner.exec(
-            self.runner.base_argv() + ["projects", "get", project, *self.runner.env_args(env), "--json"],
-            self.settings.default_timeout_s,
-        )
-        parsed, data = parse_json(stdout)
-        if code != 0 or not parsed or not isinstance(data, dict):
-            raise LookupError(tail(self.redactor.text(stderr), 300) or f"project {project!r} not found")
-        data = data.get("data", data)
-        if not isinstance(data, dict) or not data.get("id"):
-            raise LookupError(f"project {project!r} not found")
-        return str(data["id"])
+        """The ID of the project with exactly this name or ID (see ``CliRunner.resolve_project``)."""
+        return str(self.runner.resolve_project(project, env)["id"])
 
     def _current(self, project: str, env: str) -> dict[str, Any]:
         project_id = self._project_id(project, env)
@@ -370,7 +361,7 @@ class ComposeEditor:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(compose)
-            argv = self.runner.base_argv() + ["projects", "update", project, "-f", str(path),
+            argv = self.runner.base_argv() + ["projects", "update", current["project_id"], "-f", str(path),
                                               *self.runner.env_args(env), "--json", "--yes"]
             code, stdout, stderr, timed_out = self.runner.exec(argv, self.settings.default_timeout_s)
         finally:

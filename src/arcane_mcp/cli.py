@@ -241,16 +241,70 @@ class CliRunner:
         data = data.get("data", data)
         return data if isinstance(data, dict) else None
 
+    # -- project names ---------------------------------------------------------
+
+    def resolve_project(self, project: str, env: str) -> dict[str, Any]:
+        """The project whose ID is ``project`` or whose name is ``project`` (ignoring case). Raises LookupError.
+
+        arcane-cli matches project names by substring: ``projects get mealie`` fails as ambiguous when
+        ``mealie-mcp`` also exists, and silently returns ``mealie-mcp`` when no ``mealie`` exists. This only
+        ever accepts an exact ID or name, and returns the project as ``projects get <id>`` shows it.
+        """
+        data, stderr = self._get_project(project, env)
+        if data is not None:
+            if self._is_exact(data, project):
+                return data
+            raise LookupError(f"no project is named {project!r} (arcane-cli's closest match is "
+                              f"{data.get('name')!r}); use the exact project name or its ID")
+        if "multiple" not in stderr.lower():
+            raise LookupError(tail(stderr, 300) or f"project {project!r} not found")
+        code, stdout, err, _ = self.exec(
+            self.base_argv() + ["projects", "list", "--all", *self.env_args(env), "--json"],
+            self.settings.default_timeout_s)
+        parsed, listed = parse_json(stdout)
+        if code != 0 or not parsed:
+            raise LookupError(tail(self.redactor.text(err), 300) or "could not list projects")
+        items = listed.get("data", listed) if isinstance(listed, dict) else listed
+        items = [p for p in items or [] if isinstance(p, dict) and p.get("id")] if isinstance(items, list) else []
+        exact = [p for p in items if self._is_exact(p, project)]
+        if len(exact) > 1:
+            raise LookupError(f"{len(exact)} projects are named {project!r}: use the project ID ("
+                              + ", ".join(str(p["id"]) for p in exact) + ")")
+        if not exact:
+            similar = sorted(str(p.get("name")) for p in items if project.lower() in str(p.get("name", "")).lower())
+            raise LookupError(f"no project is named {project!r}"
+                              + (f" (similar: {', '.join(similar[:5])})" if similar else ""))
+        data, stderr = self._get_project(str(exact[0]["id"]), env)
+        if data is None:
+            raise LookupError(tail(stderr, 300) or f"project {project!r} not found")
+        return data
+
+    def _get_project(self, target: str, env: str) -> tuple[dict[str, Any] | None, str]:
+        code, stdout, stderr, _ = self.exec(
+            self.base_argv() + ["projects", "get", target, *self.env_args(env), "--json"],
+            self.settings.default_timeout_s)
+        parsed, data = parse_json(stdout)
+        if isinstance(data, dict):
+            data = data.get("data", data)
+        if code != 0 or not parsed or not isinstance(data, dict) or not data.get("id"):
+            return None, self.redactor.text(stderr or "")
+        return data, ""
+
+    @staticmethod
+    def _is_exact(project: dict[str, Any], wanted: str) -> bool:
+        return str(project.get("id")) == wanted or str(project.get("name") or "").lower() == wanted.lower()
+
     def _is_self_project(self, target: str, env: str) -> bool:
         own = self.settings.self_project
         if not own:
             return False
         if target.lower() == own.lower():
             return True
-        if _UUID.match(target) or _HEX_ID.match(target):
-            found = self._lookup(["projects", "get", target], env)
-            return bool(found) and str(found.get("name", "")).lower() == own.lower()
-        return False
+        # arcane-cli also accepts an ID, or any unique part of a name ("arcane" may mean this server).
+        if not (_UUID.match(target) or _HEX_ID.match(target) or target.lower() in own.lower()):
+            return False
+        found = self._lookup(["projects", "get", target], env)
+        return bool(found) and str(found.get("name", "")).lower() == own.lower()
 
     def _is_self_container(self, target: str, env: str) -> bool:
         s = self.settings
