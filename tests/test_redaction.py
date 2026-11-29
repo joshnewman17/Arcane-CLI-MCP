@@ -181,7 +181,7 @@ PASSPHRASE = "correct horse"
 
 @pytest.mark.parametrize("args", [
     ["repos", "create", "--name", "x", "--url", "https://git.example.com/a/b.git", "--auth-type", "http",
-     "--username", "josh", "--token", GIT_TOKEN],
+     "--username", "user", "--token", GIT_TOKEN],
     ["repos", "update", "r1", f"--token={GIT_TOKEN}", "--signing-key-passphrase", PASSPHRASE],
     ["registries", "update", "reg1", "--password", GIT_TOKEN],
     ["variables", "create", "--key", "K", "--value", GIT_TOKEN, "--secret"],
