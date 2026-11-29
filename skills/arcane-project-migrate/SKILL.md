@@ -6,7 +6,7 @@ description: Copy or move an Arcane compose project, with its volume data, to an
 # Copy or move a project to another agent
 
 Tools: `arcane_environments`, `arcane_status_board`, `arcane_project_view`, `arcane_run`, `arcane_env_copy`,
-`arcane_project_compose`, `arcane_env_fill`, `arcane_cli_help` (arcane-cli-mcp server).
+`arcane_project_compose`, `arcane_project_file`, `arcane_env_fill`, `arcane_cli_help` (arcane-cli-mcp server).
 
 ## Ground rules
 - **Secrets stay out of chat.** Arcane sends the project folder (compose files and `.env`) straight from one
@@ -48,34 +48,51 @@ Tools: `arcane_environments`, `arcane_status_board`, `arcane_project_view`, `arc
      not copied. Their data has to reach the same path on the target some other way (rsync, a NAS share).
      External volumes and networks must already exist on the target, or the preflight blocks the move.
    - Images the project **builds** are rebuilt on the target.
-   - Host-specific settings in `.env` (ports, host paths, `PUID`/`PGID`, domains) may need new values on the
-     target (step 6).
+   - Host-specific settings in `.env` (ports, host paths, `PUID`/`PGID`, domains) or in the compose file may
+     need new values on the target. Ask what has to change **before** the transfer: those edits are made on
+     the target while it is still stopped (step 6).
 3. **Show the plan and ask**: copy or move, target agent, new name (default: same name), `--volumes` or not,
-   whether to start it on the target (default: whether the source is running now), and the downtime while
-   volume data is copied. For a database or a large volume, suggest a quiet time.
-4. **Run it.** `arcane_run {"args": ["projects", "copy", "<name>", "--to", "<target agent id>", "--volumes"],
-   "env_id": "<source>"}` (or `"move"`; add `"--name", "<new name>"` or `"--start=false"` if agreed). The
-   first call returns `needs_confirmation`. Call again with `confirm=true` after the user's yes.
+   what changes on the target, and the downtime while volume data is copied. If anything changes on the
+   target, plan `--start=false`; otherwise it starts when the source is running now. For a database or a large
+   volume, suggest a quiet time. With **move** and `--start=false` the app is down from the end of the copy
+   until step 7, so have the edits agreed before you start.
+4. **Run it.** `arcane_run {"args": ["projects", "copy", "<name>", "--to", "<target agent id>", "--volumes",
+   "--start=false"], "env_id": "<source>"}` (or `"move"`; add `"--name", "<new name>"`; leave out
+   `--start=false` when nothing changes). The first call returns `needs_confirmation`. Call again with
+   `confirm=true` after the user's yes.
    - If the preflight blocks it, the result lists the checks (`code`, `message`). Report them, for example
      `name_conflict`, `volume_exists`, `external_network_missing`, `gitops_move`. Don't work around them.
    - Otherwise you get an `activityId`. Follow it with `["activities", "get", "<id>"]` on the source until it
      is done. The summary says how many volumes were copied and whether the target is running.
-5. **Check the .env without reading it.** Preview a copy from the source project to the target project, and
-   never confirm it:
+5. **Check the .env arrived, without reading it** (before any edit, so your own changes don't show as
+   differences). Preview a copy from the source project to the target project, and never confirm it:
    `arcane_env_copy {"source": {"project": "<name>"}, "target": {"project": "<new name>"}, "all_keys": true,
    "env_id": "<source>", "target_env_id": "<target>"}`.
    - Every name in `unchanged` arrived with the same value.
    - `added` means the target lacks it, and `skipped` with "the target already has it" means the value
-     differs. Report these names to the user. Change them only if they ask (step 6).
+     differs. Report these names to the user.
    - `withheld` means a value would have shown: stop and tell the user to compare in the Arcane UI.
+6. **Make the agreed changes on the stopped target** (`env_id` is the target in every call). Each one previews
+   first and needs the user's yes; none of them starts the project.
+   - **`.env` settings** (ports, paths, `PUID`/`PGID`, domains, tags): `arcane_env_fill {"project": "<new
+     name>", "env_id": "<target>", "values": {"APP_PORT": "8081"}}`. A name that already has a value is
+     replaced; the preview lists it under `present`.
+   - **`.env` secrets** (a new password or key for this host): `arcane_env_fill {"project": "<new name>",
+     "env_id": "<target>", "kind": "secrets", "keys": ["DB_PASSWORD"]}`. The user types it on the one-time page
+     (or in the Arcane UI); never ask for it in chat. To reuse a value another project on the target already
+     has, use `arcane_env_copy` with that project as the source.
+   - **Compose file**: read it with `arcane_project_compose {"project": "<new name>", "env_id": "<target>"}`,
+     then send the complete edited file; show the user the diff and confirm only after their yes. Values that
+     look like secrets read back as `[REDACTED]`, and a file containing `[REDACTED]` is refused. If an inline
+     secret is in the way, move it to the `.env` (`KEY: ${KEY}` in compose, the value via `kind: "secrets"`).
+     Host-level settings (privileged, the Docker socket, system paths) are refused here: Arcane UI.
+   - **Other files in the project folder** (a config file the compose mounts): `arcane_project_file`.
    Then `arcane_project_compose {"project": "<new name>", "env_id": "<target>"}` must show
    `env_unfilled: []`.
-6. **Adjust host-specific values** only where the user asks: settings with `arcane_env_fill {"project":
-   "<new name>", "env_id": "<target>", "values": {...}}`, secrets with `kind: "secrets"`. Then redeploy the
-   target project (`["projects", "redeploy", "<new name>"]`, with `env_id` set to the target).
-7. **Verify on the target.** `arcane_status_board {"project": "<new name>", "env_id": "<target>"}`: running,
-   and healthy where there is a healthcheck. If not, use `arcane_project_view` for the failing container's
-   logs.
+7. **Start it and verify.** `["projects", "up", "<new name>"]` with `env_id` set to the target (if it is
+   already running because nothing needed to change, but you changed something anyway, use `redeploy`).
+   Then `arcane_status_board {"project": "<new name>", "env_id": "<target>"}`: running, and healthy where
+   there is a healthcheck. If not, use `arcane_project_view` for the failing container's logs.
 
 ## Finish
 - Summarise: what moved where, volumes copied, `.env` check result (names only), the target's state.
