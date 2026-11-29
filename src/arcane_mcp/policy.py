@@ -122,6 +122,9 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("images upload"), _LOCAL_FS),
     Rule(_p("images export"), _LOCAL_FS),
     Rule(_p("projects workspace download"), _LOCAL_FS),
+    # arcane-cli v3.2: project archives (compose files plus volume data) are local tar.gz files.
+    Rule(_p("projects export"), _LOCAL_FS),
+    Rule(_p("projects import"), _LOCAL_FS),
     Rule(_p("volumes workspace download"), _LOCAL_FS),
     Rule(_p("volumes workspace put"), _LOCAL_FS),
     Rule(_p("volumes backups download"), _LOCAL_FS),
@@ -315,7 +318,7 @@ images vulnerabilities summary;images vulnerabilities unignore;jobs;jobs list;jo
 jobs schedules get;jobs schedules update;networks;networks connect;networks counts;networks create;
 networks delete;networks disconnect;networks get;networks list;networks prune;networks topology;projects;
 projects archive;projects build;projects counts;projects create;projects destroy;projects down;
-projects copy;projects get;projects list;projects move;projects pull;projects redeploy;projects restart;
+projects copy;projects export;projects get;projects import;projects list;projects move;projects pull;projects redeploy;projects restart;
 projects run-job;projects tag;projects tags;
 projects unarchive;projects up;projects update;projects updates;projects upgrade;projects workspace;
 projects workspace cat;projects workspace download;projects workspace update;registries;registries create;

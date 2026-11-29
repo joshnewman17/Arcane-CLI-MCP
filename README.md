@@ -69,7 +69,7 @@ Arcane instance (LAN)
   `admin users|roles|federated|oidc|api-keys`, `admin backups restore|recovery`, `admin backups s3 create|update`,
   `environments create|update|switch`, settings and notification-settings writes, `config set|show|init|backup`,
   and commands that read or write the MCP container's own filesystem (`images upload|export`,
-  `* workspace download|put`, `volumes backups download|upload`, `templates download`).
+  `projects export|import`, `* workspace download|put`, `volumes backups download|upload`, `templates download`).
 - **Host-level container settings are blocked too, even with `confirm=true`:** `containers create` with
   `--privileged`, or a `-v/--volume` of the Docker (or Podman/containerd) socket, `/`, or a system path such as
   `/etc`, `/root`, `/proc`, `/var/lib/docker` or `~/.ssh`. These give a container control of the Docker host,
@@ -685,6 +685,9 @@ downloads a bare binary name.
 
 - Podman commands that take a local file (`kube play|down`, `quadlets install`) and podman secret
   create/update are blocked. Use the Arcane UI for those.
+- Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
+  container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
+  `projects copy|move` (with `--volumes` for its data).
 - Swarm workflows, webhook creation, and REST writes are out of scope.
 - Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
 
