@@ -182,6 +182,12 @@ def test_delete_target_and_form_text():
     assert back.type_name is None
     diff = describe_tool("arcane_project_compose", project="p")({"diff": "--- a\n+++ b\n+x\n+y\n-z\n"})
     assert any("2 line(s) added, 1 removed" in line for line in diff.lines)
+    mig = describe_tool("arcane_project_migrate")({
+        "mode": "move", "target_env_id": "2", "volumes": True, "global_vars": [{"key": "APPDATA"}],
+        "plan": [{"project": "sonarr", "warnings": ["x"]}, {"project": "radarr"}]})
+    assert mig.question == "Move 2 project(s) to 2, one at a time?"
+    assert {"Order: sonarr, radarr", "Global variables: APPDATA", "Warnings: 1",
+            "Each source is stopped once its copy succeeds."} <= set(mig.lines)
 
 
 def test_capabilities_and_mode_checks():

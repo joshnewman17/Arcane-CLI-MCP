@@ -1,11 +1,12 @@
 ---
 name: arcane-project-migrate
-description: Copy or move an Arcane compose project, with its volume data, to another agent (Docker host), then check that its .env arrived intact without any value passing through chat. Use when the user wants to move an app to another server, duplicate a stack on a second host, retire a host, or asks about exporting or importing a project.
+description: Copy or move one or many Arcane compose projects, with their volume data, to another agent (Docker host), change host-specific values (appdata paths, ports) on the way, and check each .env arrived intact without any value passing through chat. Use when the user wants to move apps to another server, duplicate stacks on a second host, retire a host, change a path across many projects during a move, or asks about exporting or importing a project.
 ---
 
 # Copy or move a project to another agent
 
-Tools: `arcane_environments`, `arcane_status_board`, `arcane_project_view`, `arcane_run`, `arcane_env_copy`,
+Tools: `arcane_project_migrate`, `arcane_environments`, `arcane_status_board`, `arcane_project_view`, `arcane_run`,
+`arcane_env_copy`,
 `arcane_project_compose`, `arcane_project_file`, `arcane_env_fill`, `arcane_cli_help` (arcane-cli-mcp server).
 
 ## Ground rules
@@ -26,6 +27,38 @@ Tools: `arcane_environments`, `arcane_status_board`, `arcane_project_view`, `arc
   `self_target: true`. Tell the user to do it from the Arcane UI. Never set `allow_self=true` yourself.
 - The source agent runs the transfer, so `env_id` is the source; `--to` takes the target agent's id. An agent too
   old for transfers shows up as a `source_unsupported` / `target_unsupported` preflight check.
+
+## Several projects, or values that change on the way: `arcane_project_migrate`
+Prefer it over the manual steps below whenever more than one project moves, or anything has to change on the new
+host. It does steps 4 to 7 for each project on the server, one at a time, and stops at the first failure.
+
+1. **Decide how the new value is supplied.** Ask the user, and look at one project with `arcane_project_compose`:
+   - **Per-host global variable** (best for a shared path like appdata): compose files use `${APPDATA}`, and each
+     agent has its own `APPDATA`. Pass `global_vars: {"APPDATA": "/mnt/tank/appdata"}` (created for the target
+     agent only). A project's `.env` wins over a global, so add `env_unset: ["APPDATA"]` where a `.env` sets it.
+     Hard-coded paths become references with `compose_replace: {"/mnt/user/appdata": "${APPDATA}"}`.
+   - **Same value in every project's `.env`**: `env_set: {"APPDATA": "/mnt/tank/appdata"}`.
+   - **A different value per project**: list it as `{"project": "plex", "env_set": {"MEDIA": "/mnt/tank/media"}}`;
+     per-project values win over the common ones.
+   - A value can reference another variable: `"${APPDATA}/sonarr"` stays live.
+   - Passwords and keys never go in these arguments (refused): after the move, `arcane_env_fill` with
+     `kind: "secrets"` on the target.
+2. **Preview.** `arcane_project_migrate {"projects": [...], "to": "<target>", "env_id": "<source>", ...}` without
+   `confirm`. Show the user, per project: the `.env` changes (names, the new values they gave, added/changed/
+   removed), the compose diff (changed lines only), `warnings` (for example variables nothing sets on the
+   target), `refused` items and why, the global variables, and the downtime (each source stops while its volume
+   data copies and, for a move, until its target is up). Order leaf services first, databases and the services
+   others depend on last.
+3. **Run** the same call with `confirm=true` after the user's yes. It can take a while (volume data); where the
+   client supports tasks it runs in the background.
+4. **Report** each result: `status` (`done`, or where it stopped: `transfer refused` with its `checks`,
+   `transfer failed`, `env mismatch`, `edit failed`, `unhealthy after start`), `env_check`, `edits`, `health`,
+   and `not_run`. A moved source is stopped with its files and volumes kept; its result says how to start it
+   again. Don't retry a failed project on your own: show the failure and ask.
+5. Bind-mount data (appdata folders) still has to reach the new path on the target: the tool changes where the
+   project looks, not what is there. Say so, and finish as in **Finish** below.
+
+The rest of this skill is the manual way, for one project at a time or when the user wants to see each step.
 
 ## Copy or move?
 - **copy** deploys a second instance on the target; the source keeps running as before. It's good for a trial

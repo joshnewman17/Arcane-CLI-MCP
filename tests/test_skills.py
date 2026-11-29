@@ -12,7 +12,7 @@ TOOLS = {"arcane_run", "arcane_cli_help", "arcane_api_get", "arcane_environments
          "arcane_status_board", "arcane_updates_board", "arcane_disk_board", "arcane_vuln_board", "arcane_project_view",
          "arcane_template_read", "arcane_template_deploy", "arcane_template_save",
          "arcane_container_edit", "arcane_container_create", "arcane_project_file", "arcane_image_build", "arcane_update_sequence",
-         "arcane_env_copy", "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill"}
+         "arcane_env_copy", "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill", "arcane_project_migrate"}
 
 
 def frontmatter(path: Path) -> dict:

@@ -368,6 +368,17 @@ def describe_tool(tool: str, **known: Any) -> Describe:
             lines += [f"Order: {_names([i.get('name') for i in plan])}",
                       f"Databases / core infrastructure: {_names(p.get('risky'))}" if p.get("risky") else None,
                       "Back up databases before approving." if any(i.get("backup_first") for i in plan) else None]
+        elif tool == "arcane_project_migrate":
+            plan = [i for i in p.get("plan") or [] if isinstance(i, dict)]
+            verb = "Move" if p.get("mode") == "move" else "Copy"
+            q = f"{verb} {len(plan)} project(s) to {p.get('target_env_id')}, one at a time?"
+            lines += [f"Order: {_names([i.get('project') for i in plan])}",
+                      "Volume data is copied (each source is stopped while it is)." if p.get("volumes") else None,
+                      "Each source is stopped once its copy succeeds." if p.get("mode") == "move" else None,
+                      f"Global variables: {_names([g.get('key') for g in p.get('global_vars') or []])}"
+                      if p.get("global_vars") else None,
+                      f"Warnings: {sum(len(i.get('warnings') or []) for i in plan)}"
+                      if any(i.get("warnings") for i in plan) else None]
         elif tool == "arcane_env_copy":
             q = "Copy these variables? Values are never shown."
             lines += [f"From: {p.get('source') or _endpoint(known.get('source'))}",

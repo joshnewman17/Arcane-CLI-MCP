@@ -629,8 +629,10 @@ def test_tools_can_be_switched_off(tmp_path):
         import anyio
         return {t.name for t in anyio.run(server.list_tools)}
 
-    assert {"arcane_env_copy", "arcane_container_convert", "arcane_container_cutover"} <= names()
-    assert not {"arcane_env_copy", "arcane_container_convert"} & names(env_copy_enabled=False)
+    assert {"arcane_env_copy", "arcane_container_convert", "arcane_container_cutover",
+            "arcane_project_migrate"} <= names()
+    assert not {"arcane_env_copy", "arcane_container_convert", "arcane_project_migrate"} & names(
+        env_copy_enabled=False)
 
 
 CF_TOKEN = "eyJhIjoiNGQ3ZTFiMmMzYTRmNTZiNyIsInQiOiI5YjFhLTRjMmQiLCJzIjoiTWpBMk5qRXhNVGd0In0="
