@@ -318,8 +318,11 @@ def test_exclude_types_defaults_and_inline_limit(runner, cli):
     runner.run(["activities", "list", "--limit=200"], exclude_types=["job_run"])
     argv = fake.command_calls()[-1]
     assert argv[argv.index("--limit") + 1] == "500" and "--limit=200" not in argv
-    runner.run(["activities", "list", "--all"], exclude_types=["job_run"])
-    assert "--limit" not in fake.command_calls()[-1]
+    for all_flag in (["--all"], ["-a"], ["--all=true"]):
+        runner.run(["activities", "list", *all_flag], exclude_types=["job_run"])
+        assert "--limit" not in fake.command_calls()[-1], all_flag
+    runner.run(["activities", "list", "--all=false"], exclude_types=["job_run"])
+    assert "--limit" in fake.command_calls()[-1]
 
 
 def test_exclude_types_only_for_activities(runner, cli):

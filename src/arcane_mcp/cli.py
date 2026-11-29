@@ -145,6 +145,15 @@ def _limit(args: list[str]) -> tuple[int | None, list[str]]:
     return value, out
 
 
+def _wants_all(args: list[str]) -> bool:
+    """True if ``args`` ask for every item (``--all``/``-a``), which the CLI won't combine with ``--limit``."""
+    for tok in args:
+        name, sep, value = tok.partition("=")
+        if name in {"--all", "-a"} and (not sep or value.lower() not in {"false", "0"}):
+            return True
+    return False
+
+
 @dataclass
 class CliRunner:
     settings: Settings
@@ -406,7 +415,7 @@ class CliRunner:
         if exclude_types:
             # `--limit N` means N rows in the result, after excluding and folding repeats, so over-fetch.
             requested, rest = _limit(decision.args)
-            if "--all" not in rest:
+            if not _wants_all(rest):
                 keep = requested or ACTIVITIES_DEFAULT_LIMIT
                 fetch = min(max(keep * 5, 50), ACTIVITIES_MAX_FETCH)
                 run_args = rest + ["--limit", str(fetch)]
