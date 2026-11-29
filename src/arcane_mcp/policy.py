@@ -207,8 +207,9 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("projects destroy"), "Removes the project's containers and, by default, its files."),
     Rule(_p("projects down"), "Stops every service in the project."),
     # arcane-cli v3.1: cross-agent copy/move and one-off Compose jobs.
-    Rule(_p("projects move"), "Moves the project to another agent and removes it from this one; "
-                              "by default it also copies volume data, stopping the project while it does."),
+    Rule(_p("projects move"), "Moves the project to another agent and stops it on this one (Arcane v3.2 keeps "
+                              "its files and volumes here); by default it also copies volume data, stopping "
+                              "the project while it does."),
     Rule(_p("projects copy"), "Deploys a copy of the project on another agent; with --volumes it stops the "
                               "project while its volume data is copied."),
     Rule(_p("projects run-job"), "Runs a one-off Compose job container with the command its compose file defines."),

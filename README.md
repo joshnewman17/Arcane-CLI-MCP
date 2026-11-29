@@ -548,6 +548,7 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-health-check`](skills/arcane-health-check/SKILL.md) | One read-only pass: environments, failed activities/jobs (no noise), unhealthy containers, pending updates. Good as a scheduled morning check |
 | [`arcane-templates`](skills/arcane-templates/SKILL.md) | Find and review a template, create a project from it, fill credentials in the UI, deploy; save a stack as a template |
 | [`arcane-inline-edits`](skills/arcane-inline-edits/SKILL.md) | Change a standalone container, create one from a full spec, edit a project's include/config files, build an image from a Dockerfile in chat |
+| [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md) | Copy or move a project with its volume data to another agent, then check its `.env` arrived by name only (values never in chat); export/import go through the UI |
 | [`arcane-env-copy`](skills/arcane-env-copy/SKILL.md) | Copy env values between projects and containers without seeing them; turn a standalone (Unraid) container into a project and switch over |
 | [`arcane-approvals-and-env-fill`](skills/arcane-approvals-and-env-fill/SKILL.md) | How approval forms work; fill a new project's `CHANGE_ME` values (settings in a form, secrets on a one-time page or in the Arcane UI) |
 | [`arcane-github-deploy`](skills/arcane-github-deploy/SKILL.md) | Deploy a GitHub repo as a regular Arcane project: CI builds to GHCR, Arcane pulls. Includes templates and GHCR `denied` troubleshooting |
@@ -687,7 +688,7 @@ downloads a bare binary name.
   create/update are blocked. Use the Arcane UI for those.
 - Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
   container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
-  `projects copy|move` (with `--volumes` for its data).
+  `projects copy|move` (with `--volumes` for its data), see [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md).
 - Swarm workflows, webhook creation, and REST writes are out of scope.
 - Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
 
