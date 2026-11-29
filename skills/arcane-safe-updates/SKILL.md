@@ -49,6 +49,9 @@ level, blockers and the command for each. It covers steps 1 and 2. Note the time
    - Items with `sameImage` share an image: one pull serves them all; update them together.
    - Databases come with a `backup` command. arcane-cli can't run commands inside a container, so the user runs it
      on the Docker host. Ask them to do that (and confirm it worked) before approving a database update.
+     For a high-risk item, a restorable copy of its data helps too: `["volumes", "backups", "create", "<volume>"]`
+     (asks first; a running database's volume copy may not be consistent, so the dump stays the primary backup),
+     or a project export with its volumes in the Arcane UI (Arcane v3.2+; `projects export` is blocked here).
    Background on the risk notes:
    - **Moving tags**: `:latest`, `:nightly`, `:dev`, `:edge`, `main-*`/`develop-*`. The update can be any amount of
      upstream change (e.g. a `mealie:nightly` update is an unreviewed snapshot). Prefer pinning a release tag.

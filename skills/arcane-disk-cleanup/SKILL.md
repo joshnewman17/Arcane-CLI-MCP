@@ -12,6 +12,9 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
 - Measure before removing anything. Deleted volume data can't be recovered.
 - Every prune or delete returns `needs_confirmation: true` first. Show the user what it will remove and wait for an explicit yes before retrying with `confirm=true`.
 - Never pass `--remove-volumes` to `projects destroy` without explicit approval naming the volumes. Data in volumes is usually the thing the user cares about most.
+  If the user wants a copy first, offer `["volumes", "backups", "create", "<volume>"]` (asks first) per volume, or
+  a project export with its volumes in the Arcane UI (Arcane v3.2+). `projects export` is blocked here: it writes
+  the archive to this server's own disk.
 - Stopped and "Created" containers are **candidates for review, never for automatic removal**. A leftover `Created`
   container next to a running project of the same name (e.g. an old `LiteLLM` beside the running `litellm` project)
   is a likely duplicate, but list it and let the user decide.

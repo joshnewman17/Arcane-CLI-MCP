@@ -122,6 +122,9 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("images upload"), _LOCAL_FS),
     Rule(_p("images export"), _LOCAL_FS),
     Rule(_p("projects workspace download"), _LOCAL_FS),
+    # arcane-cli v3.2: project archives (compose files plus volume data) are local tar.gz files.
+    Rule(_p("projects export"), _LOCAL_FS),
+    Rule(_p("projects import"), _LOCAL_FS),
     Rule(_p("volumes workspace download"), _LOCAL_FS),
     Rule(_p("volumes workspace put"), _LOCAL_FS),
     Rule(_p("volumes backups download"), _LOCAL_FS),
@@ -204,8 +207,9 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("projects destroy"), "Removes the project's containers and, by default, its files."),
     Rule(_p("projects down"), "Stops every service in the project."),
     # arcane-cli v3.1: cross-agent copy/move and one-off Compose jobs.
-    Rule(_p("projects move"), "Moves the project to another agent and removes it from this one; "
-                              "by default it also copies volume data, stopping the project while it does."),
+    Rule(_p("projects move"), "Moves the project to another agent and stops it on this one (Arcane v3.2 keeps "
+                              "its files and volumes here); by default it also copies volume data, stopping "
+                              "the project while it does."),
     Rule(_p("projects copy"), "Deploys a copy of the project on another agent; with --volumes it stops the "
                               "project while its volume data is copied."),
     Rule(_p("projects run-job"), "Runs a one-off Compose job container with the command its compose file defines."),
@@ -315,7 +319,7 @@ images vulnerabilities summary;images vulnerabilities unignore;jobs;jobs list;jo
 jobs schedules get;jobs schedules update;networks;networks connect;networks counts;networks create;
 networks delete;networks disconnect;networks get;networks list;networks prune;networks topology;projects;
 projects archive;projects build;projects counts;projects create;projects destroy;projects down;
-projects copy;projects get;projects list;projects move;projects pull;projects redeploy;projects restart;
+projects copy;projects export;projects get;projects import;projects list;projects move;projects pull;projects redeploy;projects restart;
 projects run-job;projects tag;projects tags;
 projects unarchive;projects up;projects update;projects updates;projects upgrade;projects workspace;
 projects workspace cat;projects workspace download;projects workspace update;registries;registries create;
