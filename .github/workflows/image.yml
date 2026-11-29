@@ -28,6 +28,11 @@ jobs:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    # One publish per branch or tag at a time, newest last: a run waits for the one before it instead of racing it
+    # for :latest, and GitHub drops an older run that is still waiting. Never cancels a push halfway through.
+    concurrency:
+      group: image-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
