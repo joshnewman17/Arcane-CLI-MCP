@@ -41,6 +41,7 @@ from .playbooks import Playbooks
 from .skills_ext import Skills
 from .screens import disk, updates, vulns
 from .screens import project as project_screen
+from .migrate import ProjectMigrate
 from .sequence import UpdateSequence
 from .status import StatusBoard, render_text
 from .envcopy import EnvTools
@@ -88,6 +89,8 @@ Workflow:
 - Before updating, call arcane_updates_board: what has a newer image, risk levels, blockers, and the command to run
   for each (read-only; commands it shows are suggestions, not actions). To apply several approved updates, use
   arcane_update_sequence: one at a time on the server, with a health wait, stopping at the first failure.
+- To copy or move projects to another agent (one or many, with .env or path changes on the new host), use
+  arcane_project_migrate: it previews the plan, then moves one at a time and stops at the first failure.
 - The screens above (and arcane_status_board) may show commands to run (hand-offs). The view itself never runs one.
   If you receive a message like "Please run this from the Arcane board: arcane_run {...}", the user clicked it:
   run exactly that command with arcane_run, and follow the usual confirmation rules (ask first when the result
@@ -531,6 +534,36 @@ Examples:
 - {"items": ["immich", "postgresql18-fitness"], "env_id": "nas", "confirm": true}
 """
 
+MIGRATE_DESCRIPTION = """\
+Copy or move several compose projects to another agent (Docker host), one at a time, on the server, and edit
+each one on the stopped target before it starts. Per project: `projects copy|move --start=false` (Arcane sends
+the project folder, .env included, agent to agent), wait for the transfer, check the target's .env matches the
+source's (names only), apply the edits in one `projects update`, then (with start=true) bring it up and wait
+until it runs (and is healthy where it has a healthcheck). STOPS at the first failure; later projects are not
+touched. With mode="move" each source is stopped once its copy succeeds (files and volumes are kept).
+
+- `projects`: names, or {"project", "name"?, "env_set"?, "env_unset"?, "compose_replace"?} for per-project
+  values (they win over the common ones). At most 20. `name` renames it on the target.
+- `to`: target agent id or name; `env_id`: the source agent. `volumes` defaults to true for move, false for
+  copy (copying volume data stops the source while it runs).
+- `env_set`: .env settings for every project, e.g. {"APPDATA": "/mnt/tank/appdata"}; a value with
+  ${NAME} stays a live reference (e.g. "${APPDATA}/sonarr"). `env_unset`: names to remove, e.g. so a global
+  variable applies instead. Credential-like names are refused: use arcane_env_fill kind="secrets" afterwards.
+- `compose_replace`: plain-text replacements in each compose file, e.g. {"/mnt/user/appdata": "${APPDATA}"}.
+  Edits that add host-level settings are refused.
+- `global_vars`: Arcane global variables created for the target agent only (interpolation, not injected),
+  e.g. {"APPDATA": "/mnt/tank/appdata"}; projects then reference ${APPDATA} and must not set it in .env.
+- Without confirm=true nothing runs: the result is the plan (per project: .env changes by name, compose
+  diff, warnings such as variables nothing sets) with needs_confirmation=true. Show it to the user and call
+  again with the same arguments and confirm=true only after a clear yes. Stored .env values never appear.
+
+Examples:
+- {"projects": ["sonarr", "radarr"], "to": "nas2", "env_set": {"APPDATA": "/mnt/tank/appdata"}}
+- {"projects": ["sonarr", {"project": "plex", "env_set": {"MEDIA": "/mnt/tank/media"}}], "to": "nas2",
+   "compose_replace": {"/mnt/user/appdata": "${APPDATA}"}, "global_vars": {"APPDATA": "/mnt/tank/appdata"},
+   "env_id": "unraid", "confirm": true}
+"""
+
 LOGS_DESCRIPTION = """\
 Collect recent logs from a container, or from every container of a compose project. Read-only.
 
@@ -760,6 +793,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     env_tools = EnvTools(runner, compose_editor, inline, redactor, audit)
     collector = LogCollector(api, runner, redactor, audit)
     update_sequence = UpdateSequence(runner, collector, audit)
+    migrate = ProjectMigrate(runner, compose_editor, env_tools, update_sequence, audit)
     docs = docs or DocsClient(settings, redactor, audit)
 
     playbooks = playbooks if playbooks is not None else Playbooks()
@@ -1067,6 +1101,24 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                            describe_tool("arcane_update_sequence"))
 
     if settings.env_copy_enabled:
+        @mcp.tool(
+            name="arcane_project_migrate",
+            description=MIGRATE_DESCRIPTION + APPROVAL_NOTE,
+            annotations=ToolAnnotations(title="Move projects to another agent", destructive_hint=True,
+                                        open_world_hint=False),
+        )
+        async def arcane_project_migrate(projects: list[str | dict[str, Any]], to: str, mode: str = "move",
+                                         volumes: bool | None = None, start: bool = True,
+                                         env_set: dict[str, str] | None = None, env_unset: list[str] | None = None,
+                                         compose_replace: dict[str, str] | None = None,
+                                         global_vars: dict[str, str] | None = None, env_id: str | None = None,
+                                         confirm: bool = False,
+                                         ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+            return await gated(ctx, "arcane_project_migrate", confirm,
+                               lambda c: migrate.run(projects, to, mode, volumes, start, env_set, env_unset,
+                                                     compose_replace, global_vars, env_id, c),
+                               describe_tool("arcane_project_migrate"))
+
         @mcp.tool(
             name="arcane_env_copy",
             description=ENV_COPY_DESCRIPTION + APPROVAL_NOTE,

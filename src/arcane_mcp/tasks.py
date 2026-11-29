@@ -56,7 +56,8 @@ log = logging.getLogger(__name__)
 
 EXTENSION_ID = "io.modelcontextprotocol/tasks"
 # Tools whose handlers can reach a background job. Every other tool keeps the plain path.
-TASK_TOOLS = frozenset({"arcane_run", "arcane_image_build", "arcane_update_sequence"})
+TASK_TOOLS = frozenset({"arcane_run", "arcane_image_build", "arcane_update_sequence",
+                        "arcane_project_migrate"})
 POLL_INTERVAL_MS = 5000
 MAX_RUNNING = 4
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
