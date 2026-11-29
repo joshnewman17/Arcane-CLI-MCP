@@ -61,6 +61,8 @@ def test_template_matches_this_repos_workflow():
     ours = yaml.safe_load((ROOT / ".github" / "workflows" / "image.yml").read_text())
     template = yaml.safe_load((ROOT / "skills" / "arcane-github-deploy" / "templates" / "github-workflow.yml").read_text())
     assert ours["jobs"]["image"] == template["jobs"]["image"]
+    # Two publishes of one ref must not race for :latest (an older run finishing last would roll it back).
+    assert ours["jobs"]["image"]["concurrency"] == {"group": "image-${{ github.ref }}", "cancel-in-progress": False}
 
 
 def test_readme_project_compose_parses():
