@@ -292,33 +292,44 @@ async def test_unfilled_secrets_are_not_marked(setup):
     assert "present" not in r and "replaces" not in r["message"]
 
 
-MOUNTS = ("overlay / overlay rw 0 0\n"
-          "tmpfs /tmp tmpfs rw,nosuid 0 0\n"
-          "/dev/sdb1 /data xfs rw 0 0\n"
-          "/dev/sdb1 /tmp/on\\040disk xfs rw 0 0\n")
+def write_mounts(tmp_path):
+    """A fake /proc/self/mounts rooted at a real, symlink-free directory, so the tests don't depend on
+    the host's own layout (on macOS /tmp is a symlink to /private/tmp, which resolve() follows)."""
+    root = tmp_path.resolve() / "root"
+    mounts = tmp_path / "mounts"
+    mounts.write_text("overlay / overlay rw 0 0\n"
+                      f"tmpfs {root}/tmp tmpfs rw,nosuid 0 0\n"
+                      f"/dev/sdb1 {root}/data xfs rw 0 0\n"
+                      f"/dev/sdb1 {root}/tmp/on\\040disk xfs rw 0 0\n")
+    return root, str(mounts)
 
 
 def test_filesystem_type_picks_the_longest_mount(tmp_path):
-    mounts = tmp_path / "mounts"
-    mounts.write_text(MOUNTS)
-    from pathlib import Path
-    assert filesystem_type(Path("/tmp/arcane-cli-mcp"), str(mounts)) == "tmpfs"
-    assert filesystem_type(Path("/data/state"), str(mounts)) == "xfs"
-    assert filesystem_type(Path("/tmp/on disk/x"), str(mounts)) == "xfs"
-    assert filesystem_type(Path("/tmpfoo"), str(mounts)) == "overlay"
-    assert filesystem_type(Path("/x"), str(tmp_path / "missing")) is None
+    root, mounts = write_mounts(tmp_path)
+    assert filesystem_type(root / "tmp/arcane-cli-mcp", mounts) == "tmpfs"
+    assert filesystem_type(root / "data/state", mounts) == "xfs"
+    assert filesystem_type(root / "tmp/on disk/x", mounts) == "xfs"
+    assert filesystem_type(root / "tmpfoo", mounts) == "overlay"
+    assert filesystem_type(root / "x", str(tmp_path / "missing")) is None
+
+
+def test_filesystem_type_follows_symlinks(tmp_path):
+    root, mounts = write_mounts(tmp_path)
+    (root / "tmp").mkdir(parents=True)
+    link = tmp_path / "state-link"
+    link.symlink_to(root / "tmp")
+    assert filesystem_type(link / "arcane-cli-mcp", mounts) == "tmpfs"
 
 
 def test_warns_only_when_the_state_dir_is_on_disk(tmp_path, caplog):
-    from pathlib import Path
-    mounts = tmp_path / "mounts"
-    mounts.write_text(MOUNTS)
-    on_tmpfs = make_settings(tmp_path, state_dir=Path("/tmp/arcane-cli-mcp"))
-    on_disk = make_settings(tmp_path, state_dir=Path("/data/state"))
-    assert warn_if_state_on_disk(on_tmpfs, str(mounts)) is False
-    assert warn_if_state_on_disk(on_disk, str(mounts)) is True
+    root, mounts = write_mounts(tmp_path)
+    on_tmpfs = make_settings(tmp_path, state_dir=root / "tmp/arcane-cli-mcp")
+    on_disk = make_settings(tmp_path, state_dir=root / "data/state")
+    assert warn_if_state_on_disk(on_tmpfs, mounts) is False
+    assert warn_if_state_on_disk(on_disk, mounts) is True
     assert "not tmpfs" in caplog.text and API_KEY not in caplog.text
     assert warn_if_state_on_disk(on_disk, str(tmp_path / "missing")) is False
+
 
 async def test_project_create_points_to_env_fill(setup):
     server, fake, stream, settings = setup()
