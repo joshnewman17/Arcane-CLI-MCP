@@ -240,22 +240,22 @@ async def test_tasks_can_be_turned_off(tmp_path, audit_stream):
 
 def test_tasks_are_bound_to_their_owner(tmp_path):
     store = TaskStore(tmp_path / "t.sqlite3", 60)
-    record = store.create("josh@example.com", "arcane_run", "x")
-    assert store.get(record.task_id, "josh@example.com") is not None
+    record = store.create("user@example.com", "arcane_run", "x")
+    assert store.get(record.task_id, "user@example.com") is not None
     assert store.get(record.task_id, "someone@example.com") is None
     assert store.get(record.task_id, "") is None
 
 
 def test_owner_comes_from_the_verified_user_header(tmp_path):
     class Req:
-        headers = {"x-arcane-cli-mcp-user": "josh@example.com"}
+        headers = {"x-arcane-cli-mcp-user": "user@example.com"}
 
     class Ctx:
         request = Req()
 
     server = build_server(make_settings(tmp_path))
     ext = next(e for e in server._extensions if isinstance(e, tasks_mod.Tasks))
-    assert ext._owner(Ctx()) == "josh@example.com"
+    assert ext._owner(Ctx()) == "user@example.com"
     assert ext._owner(object()) == ""
 
 
