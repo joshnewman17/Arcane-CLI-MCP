@@ -178,3 +178,23 @@ async def test_tool_is_registered_and_gated(settings, monkeypatch):
         assert set(tools["arcane_update_sequence"].input_schema["properties"]) == {"items", "env_id", "confirm"}
         r = (await c.call_tool("arcane_update_sequence", {"items": ["db"]})).structured_content
     assert r["needs_confirmation"] is True and fake.updated() == []
+
+
+def test_project_upgrade_with_no_newer_image_is_already_up_to_date(seq):
+    # Arcane 3.2+: `projects upgrade` runs the updater, which applies nothing when no newer image exists.
+    nothing = (0, {"data": {"activityId": "act-p", "items": [], "checked": 1, "updated": 0, "restarted": 0,
+                            "skipped": 0, "failed": 0, "duration": "1s"}})
+    paperless = [ctr("paperless-web", "example/paperless:2.1", project="paperless", update=True)]
+    fake = Fake([paperless + [APP], [healthy(APP)]], projects=[proj("paperless", update=True)],
+                updates={"paperless": nothing})
+    r = seq(fake).run(["project:paperless", "app"])
+    assert r["ok"] and [x["status"] for x in r["results"]] == ["already up to date", "updated"]
+    assert "no newer image" in r["results"][0]["note"]
+    assert r["counts"]["already_up_to_date"] == 1 and r["counts"]["updated"] == 1
+
+
+def test_counts_with_an_update_still_wait_for_health(seq):
+    applied = (0, {"data": {"items": [], "checked": 1, "updated": 1, "skipped": 0, "failed": 0}})
+    fake = Fake([[APP, WEB], [healthy(WEB)]], updates={"web": applied})
+    r = seq(fake).run(["web"])
+    assert r["ok"] and r["results"][0]["status"] == "updated" and r["results"][0]["health"]["ok"]

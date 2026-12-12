@@ -40,7 +40,7 @@ level, blockers and the command for each. It covers steps 1 and 2. Note the time
      low; a new tag is medium; a major version bump or a database tag change is high.
    - **Unverified** (`stale`) items were last checked longer ago than UPDATE_STALE_MINUTES. Run their re-check
      command (`images updates check`, routine) before updating, so a stale flag doesn't trigger a backup and update
-     for nothing. An update that finds the digest unchanged reports "already up to date".
+     for nothing. An update that finds the digest unchanged, or a project upgrade that finds no newer image to apply, reports "already up to date".
    - **Blocked** items have no update command: a Postgres major-version change (needs a dump/restore or
      `pg_upgrade`, never a plain update) or a container-name conflict (another container already uses a name the
      project's compose file sets; the upgrade fails until one is renamed or removed). Report them; don't work around.

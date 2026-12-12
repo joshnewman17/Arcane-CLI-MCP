@@ -39,6 +39,20 @@ def _inner(data: Any) -> Item:
     return data if isinstance(data, dict) else {}
 
 
+def _nothing_applied(inner: Item, rows: list[Item]) -> bool:
+    """True when an UpdaterResult says nothing was updated, restarted or failed (its counts are all zero).
+
+    Only counts the server actually sent decide it: an older or enveloped result without them is left to the
+    health wait as before.
+    """
+    counts = [inner.get(k) for k in ("updated", "restarted", "failed")]
+    if inner.get("updated") is None or not all(isinstance(c, int) or c is None for c in counts):
+        return False
+    if any(c for c in counts):
+        return False
+    return not any(r.get("status") in ("updated", "restarted") for r in rows)
+
+
 def _risky(item: Item) -> list[str]:
     return [n for n in RISKY_NOTES if n in item.get("risk", [])]
 
@@ -185,6 +199,11 @@ class UpdateSequence:
             note = next((r["note"] for r in rows if r.get("note")), None) or \
                 next((r.get("error") for r in rows if r.get("error")), None) or "nothing to update"
             out.update(status="already up to date", note=note)
+            return out
+        if _nothing_applied(inner, rows):
+            # Since Arcane 3.2 `projects upgrade` only runs the updater, which changes nothing when no newer
+            # image exists; the result then has no rows (or none updated) and zero counts.
+            out.update(status="already up to date", note="Arcane found no newer image to apply")
             return out
         health = self._wait_healthy(item, env, started)
         out["health"] = health
