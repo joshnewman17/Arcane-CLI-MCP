@@ -6,7 +6,7 @@ services:
         # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>2)\.(?<minor>\d+)\.(?<patch>\d+)$
         ARCANE_CLI_V2_VERSION: "2.17.3"
         # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>3)\.(?<minor>\d+)\.(?<patch>\d+)$
-        ARCANE_CLI_V3_VERSION: "3.2.1"
+        ARCANE_CLI_V3_VERSION: "3.3.0"
     image: arcane-cli-mcp:local
     container_name: arcane-cli-mcp
     restart: unless-stopped
