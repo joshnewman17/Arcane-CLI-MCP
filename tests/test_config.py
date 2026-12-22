@@ -62,3 +62,47 @@ def test_env_fill_forms_is_separate_from_approval_forms():
     assert load_settings({**base, "ENV_FILL_FORMS": "OFF"}).env_fill_forms == "off"
     with pytest.raises(ConfigError, match="ENV_FILL_FORMS"):
         load_settings({**base, "ENV_FILL_FORMS": "sometimes"})
+
+
+# --- Dual mode (MCP_AUTH_TOKEN_WITH_ACCESS) ------------------------------------------------------------
+
+ACCESS = {"ARCANE_URL": "http://a", "ARCANE_API_KEY": "k", "CF_ACCESS_TEAM_DOMAIN": "myteam",
+          "CF_ACCESS_AUD": "a" * 64}
+GOOD_TOKEN = "f" * 40  # placeholder-shaped test value, long enough to pass the checks
+
+
+def test_dual_mode_is_off_by_default_and_access_ignores_short_tokens_as_before():
+    s = load_settings({**ACCESS, "MCP_AUTH_TOKEN": "short"})  # unchanged: not checked when it isn't used
+    assert (s.auth_token_with_access, s.auth_token_user, s.auth_token_readonly, s.dual_auth) == (
+        False, "bearer-token", False, False)
+
+
+def test_dual_mode_settings():
+    s = load_settings({**ACCESS, "MCP_AUTH_TOKEN": GOOD_TOKEN, "MCP_AUTH_TOKEN_WITH_ACCESS": "true",
+                       "MCP_AUTH_TOKEN_USER": "hermes", "MCP_AUTH_TOKEN_READONLY": "true"})
+    assert s.dual_auth and s.auth_token_user == "hermes" and s.auth_token_readonly and not s.readonly
+    assert GOOD_TOKEN not in repr(s)
+
+
+@pytest.mark.parametrize("env,msg", [
+    ({"ARCANE_URL": "http://a", "ARCANE_API_KEY": "k", "MCP_AUTH_TOKEN": GOOD_TOKEN,
+      "MCP_AUTH_TOKEN_WITH_ACCESS": "true"}, "needs Cloudflare Access"),
+    ({**ACCESS, "MCP_AUTH_TOKEN_WITH_ACCESS": "true"}, "needs MCP_AUTH_TOKEN"),
+    ({**ACCESS, "MCP_AUTH_TOKEN_WITH_ACCESS": "true", "MCP_AUTH_TOKEN": "tooshort"}, "at least"),
+    ({**ACCESS, "MCP_AUTH_TOKEN_WITH_ACCESS": "true", "MCP_AUTH_TOKEN": "replace_with_a_long_random_string"},
+     "placeholder"),
+    ({**ACCESS, "MCP_AUTH_TOKEN_WITH_ACCESS": "true", "MCP_AUTH_TOKEN": "changeme"}, "placeholder"),
+    ({**ACCESS, "MCP_AUTH_TOKEN_WITH_ACCESS": "true", "MCP_AUTH_TOKEN": GOOD_TOKEN,
+      "MCP_AUTH_TOKEN_USER": "hermes@example.com"}, "MCP_AUTH_TOKEN_USER"),
+])
+def test_dual_mode_config_errors(env, msg):
+    with pytest.raises(ConfigError, match=msg):
+        load_settings(env)
+
+
+def test_dual_mode_options_without_the_flag_warn_and_do_nothing(caplog):
+    with caplog.at_level("WARNING", logger="arcane_mcp"):
+        s = load_settings({**ACCESS, "MCP_AUTH_TOKEN": GOOD_TOKEN, "MCP_AUTH_TOKEN_USER": "hermes",
+                           "MCP_AUTH_TOKEN_READONLY": "true"})
+    assert not s.dual_auth and not s.auth_token_readonly
+    assert "MCP_AUTH_TOKEN_WITH_ACCESS" in caplog.text and GOOD_TOKEN not in caplog.text

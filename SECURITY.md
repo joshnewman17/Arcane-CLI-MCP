@@ -22,7 +22,8 @@ Things that are in scope include, for example:
 - a way to run a command the policy layer should block, or to skip `confirm=true`;
 - secrets (the Arcane API key, the MCP token, values from a project `.env`, credentials in container
   environments or logs) leaking through tool output or the audit log;
-- authentication bypasses in bearer-token or Cloudflare Access mode;
+- authentication bypasses in bearer-token, Cloudflare Access or dual mode (`MCP_AUTH_TOKEN_WITH_ACCESS`), or a
+  bearer caller escaping `MCP_AUTH_TOKEN_READONLY`;
 - reading or writing files inside the MCP container through a tool argument.
 
 Background tasks (`TASKS_ENABLED`) are in scope too: a task created before a command's checks pass, or a task id that answers for a caller other than the one who started it.
@@ -39,6 +40,12 @@ Only the latest commit on `main` and the `latest` image built from it receive fi
   policy layer is defence in depth on top of it (see the README's safety model).
 - Never expose the HTTP endpoint without authentication: set `MCP_AUTH_TOKEN`, or use Cloudflare Access mode
   (`CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`).
+- Dual mode (`MCP_AUTH_TOKEN_WITH_ACCESS=true`) adds a second way in: requests that reach the container with no
+  Access header are accepted with the bearer token alone. A request that carries an Access header must pass the
+  JWT check, with no fallback to the token. Keep the port reachable only from the networks that need it, give
+  agents `MCP_AUTH_TOKEN_READONLY=true`, and tell callers apart by the audit log's `user` (`token:<label>` for
+  bearer calls). The server strips every client-supplied `x-arcane-cli-mcp-*` header, so a client can't claim an
+  identity or clear its read-only flag.
 - Keep the hardening from the example compose file: read-only root filesystem, tmpfs `/tmp`, all capabilities
   dropped, `no-new-privileges`.
 - Use `ARCANE_MCP_READONLY=true` for a look-but-don't-touch setup, and `LOGS_ENABLED=false` or `LOGS_EXCLUDE`
@@ -48,8 +55,9 @@ Only the latest commit on `main` and the `latest` image built from it receive fi
   `APPROVAL_FORMS=required`. Treat forms as one more layer, not a replacement for a scoped key.
 - With `PUBLIC_URL` set, `/env-entry/<token>` pages accept secrets for a project's `.env`. In bearer-token mode
   the one-time token in the link is the only credential, so anyone who gets an unused, unexpired link can
-  write those values (and only those) once. Prefer Cloudflare Access mode, where the link also needs the
-  requester's Access login, and keep `SECRET_LINK_TTL_S` short. The agent chooses which names a page asks
+  write those values (and only those) once. Prefer Cloudflare Access mode (or dual mode, which keeps these
+  pages behind the Access login), where the link also needs the requester's Access login, and keep
+  `SECRET_LINK_TTL_S` short. The agent chooses which names a page asks
   for, and may include one that is already set; the page marks those, so only type a value there if you mean
   to replace it.
 - Keep `ARCANE_MCP_STATE_DIR` on a tmpfs (the image's default, under the compose file's tmpfs `/tmp`). It holds

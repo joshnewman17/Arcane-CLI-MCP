@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .caller import effective_readonly, readonly_cause
 from . import compact as compact_mod
 from . import policy
 from . import tasks as tasks_mod
@@ -395,7 +397,11 @@ class CliRunner:
         try:
             assert self.compat is not None
             args, translated = self.compat.translate_args(args) if isinstance(args, list) else (args, None)
-            decision = policy.evaluate(args, confirm=confirm, readonly=self.settings.readonly)
+            decision = policy.evaluate(args, confirm=confirm, readonly=effective_readonly(self.settings))
+            if "(ARCANE_MCP_READONLY=true)" in decision.reason:
+                # Name the setting that made this call read-only (the server's, or the caller's token setting).
+                decision = dataclasses.replace(decision, reason=decision.reason.replace(
+                    "ARCANE_MCP_READONLY=true", readonly_cause(self.settings)))
             if decision.help:
                 # Same output as arcane_cli_help (no trailing padding, policy note), without the `--env` noise.
                 return {**self.help(list(decision.command_path)), "note": "Answered by arcane_cli_help."}

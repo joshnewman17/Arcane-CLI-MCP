@@ -30,7 +30,11 @@ from .approvals import (
     Approvals, Ask, NoChannel, _modern, _state, describe_run, describe_tool, elicit, form_request, form_supported,
     url_request, url_supported,
 )
-from .audit import AuditLog, Redactor, current_user
+from .audit import AuditLog, Redactor
+from .caller import (
+    AUTH_HEADER, INTERNAL_PREFIX, READONLY_HEADER, TOKEN_USER_PREFIX, USER_HEADER, Caller, bound, effective_readonly,
+)
+from . import caller as caller_ctx
 from .cli import CliRunner
 from .compat import Compat
 from .compose_edit import ComposeEditor, is_secret_name
@@ -57,8 +61,8 @@ from .ui import load_view
 log = logging.getLogger("arcane_mcp")
 
 HEALTH_CACHE_S = 60
-# Set by AuthMiddleware after the Access JWT is verified; any client-supplied copy is stripped first.
-USER_HEADER = "x-arcane-cli-mcp-user"
+# USER_HEADER / AUTH_HEADER / READONLY_HEADER (caller.py) are set by AuthMiddleware after the caller is verified;
+# every client-supplied x-arcane-cli-mcp-* header is stripped first.
 T = TypeVar("T")
 STATUS_BOARD_URI = "ui://arcane-cli-mcp/status-board.html"
 UPDATES_BOARD_URI = "ui://arcane-cli-mcp/updates-board.html"
@@ -799,25 +803,28 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     playbooks = playbooks if playbooks is not None else Playbooks()
     status_board = StatusBoard(runner)
 
-    def as_caller(ctx: Context | None, fn: Callable[[], T]) -> T:
-        """Run ``fn`` with the verified caller (if any) attached to its audit records."""
+    def caller_of(ctx: Context | None) -> Caller:
+        """The verified caller of this request, from the headers AuthMiddleware set (see caller.py)."""
         headers = None
         try:
             headers = ctx.headers if ctx is not None else None
         except ValueError:  # no request context (e.g. direct calls in tests)
             pass
-        token = current_user.set((headers or {}).get(USER_HEADER) or None)
-        try:
+        return Caller.from_headers(headers)
+
+    def as_caller(ctx: Context | None, fn: Callable[[], T]) -> T:
+        """Run ``fn`` with the verified caller (if any) attached to its audit records and read-only decisions."""
+        with bound(caller_of(ctx)):
             return fn()
-        finally:
-            current_user.reset(token)
 
     approvals = Approvals(settings.approval_forms, audit)
     env_fill = EnvFill(env_tools, redactor, audit)
 
-    def with_fill_hint(result: Any, project: str) -> Any:
+    def with_fill_hint(result: Any, project: str, ctx: Context | None) -> Any:
         """After a project is created with CHANGE_ME values, point to arcane_env_fill."""
-        if not isinstance(result, dict) or not result.get("ok") or settings.readonly:
+        if not isinstance(result, dict) or not result.get("ok"):
+            return result
+        if as_caller(ctx, lambda: effective_readonly(settings)):
             return result
         names = [n for n in result.get("placeholders") or [] if isinstance(n, str)]
         if not names:
@@ -836,13 +843,11 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                     describe: Callable[[dict[str, Any]], Ask], allow_self: bool = False,
                     ) -> dict[str, Any] | InputRequiredResult:
         """A write tool's call, approved in a form where the client shows one (see approvals.py)."""
-        user = as_caller(ctx, current_user.get)
-        token = current_user.set(user)
-        try:
+        # The caller (and its read-only flag) stays bound around the form too; every call(...) re-binds it in
+        # its worker thread through off_loop.
+        with bound(caller_of(ctx)):
             return await approvals.gate(ctx, tool, confirm, call, describe, allow_self,
                                         run=lambda fn: off_loop(ctx, fn))
-        finally:
-            current_user.reset(token)
 
     # MCP Apps (io.modelcontextprotocol/ui): hosts that support it render the board's HTML view from
     # structuredContent; every other client gets the plain-text content. Every view is read-only and
@@ -995,7 +1000,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         return with_fill_hint(await gated(
             ctx, "arcane_project_create", confirm,
             lambda c: compose_editor.create(project, compose, env_id, env_hints, env_values, c),
-            describe_tool("arcane_project_create", project=project)), project)
+            describe_tool("arcane_project_create", project=project)), project, ctx)
 
     @mcp.tool(
         name="arcane_template_read",
@@ -1019,7 +1024,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         return with_fill_hint(await gated(
             ctx, "arcane_template_deploy", confirm,
             lambda c: template_manager.deploy(template, project, env_id, env_hints, env_values, c),
-            describe_tool("arcane_template_deploy", project=project, template=template)), project)
+            describe_tool("arcane_template_deploy", project=project, template=template)), project, ctx)
 
     @mcp.tool(
         name="arcane_template_save",
@@ -1146,7 +1151,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
             return with_fill_hint(await gated(
                 ctx, "arcane_container_convert", confirm,
                 lambda c: env_tools.convert(container, project, service, env_id, c),
-                describe_tool("arcane_container_convert", container=container, project=project)), project)
+                describe_tool("arcane_container_convert", container=container, project=project)), project, ctx)
 
         @mcp.tool(
             name="arcane_container_cutover",
@@ -1177,14 +1182,10 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         plan = await off_loop(ctx, lambda: env_fill.plan(project, env_id, kind, keys, values))
         if not plan.get("ok"):
             return plan
-        user = as_caller(ctx, current_user.get)
-        token = current_user.set(user)
-        try:
+        with bound(caller_of(ctx)) as who:
             if kind == "secrets":
-                return await fill_secrets(ctx, plan, user)
+                return await fill_secrets(ctx, plan, who.user)
             return await fill_settings(ctx, plan, values or {}, confirm)
-        finally:
-            current_user.reset(token)
 
     def _plan_out(plan: dict[str, Any], **extra: Any) -> dict[str, Any]:
         base = {k: plan[k] for k in ("project", "env_id") if k in plan}
@@ -1297,8 +1298,10 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                     if plan.get("unfilled_settings") else "")
             return _plan_out(plan, ok=True, unchanged=True,
                              message=f"No unfilled secrets in project {project}'s .env.{more}")
+        # A bearer caller (dual mode) gets no link: /env-entry/ pages need the Access login in that mode, and a
+        # link bound to token:<label> could never be opened by a person signed in through Access.
         usable = (settings.env_fill_forms != "off" and ctx is not None and bool(settings.public_url)
-                  and url_supported(ctx))
+                  and url_supported(ctx) and not caller_ctx.current().is_token)
         if usable:
             modern = _modern(ctx)
             if modern:
@@ -1390,12 +1393,12 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
             link.status, link.written, link.env_unfilled = "written", [], None
             return reply(page("Nothing saved", "<h1>Nothing was changed</h1><p>Every box was empty. You can "
                                                "close this tab.</p>"))
-        token = current_user.set(who or link.user)
+        page_caller = Caller.from_headers(request.headers)
         try:
-            result = await anyio.to_thread.run_sync(lambda: env_fill.write(
-                link.project, link.env, updates, "secrets", "link", seal=list(updates.values())))
+            with bound(Caller(who or link.user, page_caller.auth, page_caller.readonly)):
+                result = await anyio.to_thread.run_sync(lambda: env_fill.write(
+                    link.project, link.env, updates, "secrets", "link", seal=list(updates.values())))
         finally:
-            current_user.reset(token)
             updates.clear()
         if not result.get("ok"):
             link.status, link.error = "failed", result.get("error")
@@ -1478,16 +1481,32 @@ class AuthMiddleware:
 
     - Cloudflare Access mode (``verifier`` set): require a valid ``Cf-Access-Jwt-Assertion`` JWT.
       The bearer token is not consulted; Claude's OAuth token is handled by Access.
-    - Bearer mode (``token`` set): require ``Authorization: Bearer <MCP_AUTH_TOKEN>``.
+    - Dual mode (``verifier`` set and ``token_with_access``): a request that carries an Access header is
+      verified exactly as in Access mode, and a bad JWT is a 401 with no fallback to the bearer token. A request
+      with no Access header must carry ``Authorization: Bearer <MCP_AUTH_TOKEN>`` instead (except /env-entry/
+      pages, which keep needing the Access login). Bearer callers are attributed to ``token:<token_user>`` and,
+      with ``token_readonly``, marked read-only for this request.
+    - Bearer mode (``token`` set, no ``verifier``): require ``Authorization: Bearer <MCP_AUTH_TOKEN>``.
 
-    The internal user header is always stripped from the incoming request, and in Access mode
-    it is set to the verified email so tools can attribute audit records.
+    Every internal ``x-arcane-cli-mcp-*`` header is stripped from the incoming request first, so a client can
+    never set its own user, sign-in method or read-only flag. After Access or dual-mode verification the
+    middleware sets them itself (see caller.py).
     """
 
-    def __init__(self, app: Any, token: str | None = None, verifier: AccessVerifier | None = None) -> None:
+    def __init__(self, app: Any, token: str | None = None, verifier: AccessVerifier | None = None, *,
+                 token_with_access: bool = False, token_user: str = "bearer-token",
+                 token_readonly: bool = False) -> None:
         self.app = app
         self._token = token.encode() if token else None
         self._verifier = verifier
+        self._dual = bool(verifier is not None and token_with_access and self._token)
+        self._token_label = (TOKEN_USER_PREFIX + token_user).encode()
+        self._token_readonly = token_readonly
+
+    def _bearer_ok(self, lookup: dict[bytes, bytes]) -> bool:
+        assert self._token is not None
+        scheme, _, value = lookup.get(b"authorization", b"").partition(b" ")
+        return scheme.lower() == b"bearer" and hmac.compare_digest(value.strip(), self._token)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http" or scope.get("path") == "/healthz":
@@ -1498,12 +1517,24 @@ class AuthMiddleware:
         # bearer mode (where a browser can't send the MCP token) the token in the path is the credential.
         entry = path.startswith(ENTRY_PATH)
         shown = ENTRY_PATH + "…" if entry else path
-        user_header = USER_HEADER.encode()
-        headers = [(k, v) for k, v in scope.get("headers") or [] if k.lower() != user_header]
+        internal = INTERNAL_PREFIX.encode()
+        headers = [(k, v) for k, v in scope.get("headers") or [] if not k.lower().startswith(internal)]
         lookup = {k.lower(): v for k, v in headers}
+        access_key = ACCESS_HEADER.encode()
 
-        if self._verifier is not None:
-            assertion = lookup.get(ACCESS_HEADER.encode(), b"").decode("latin-1") or None
+        if self._dual and access_key not in lookup and not entry:
+            # Dual mode, no Access header at all: the bearer token is the only way in on this path.
+            if not self._bearer_ok(lookup):
+                log.warning("rejected request to %s: no Access JWT and no valid bearer token", shown)
+                await _deny(send, 401, b'Bearer realm="arcane-cli-mcp"')
+                return
+            headers.append((USER_HEADER.encode(), self._token_label))
+            headers.append((AUTH_HEADER.encode(), b"token"))
+            if self._token_readonly:
+                headers.append((READONLY_HEADER.encode(), b"1"))
+        elif self._verifier is not None:
+            # An Access header that is present (even empty) is always verified; failing it never falls back.
+            assertion = lookup.get(access_key, b"").decode("latin-1") or None
             try:
                 identity = await anyio.to_thread.run_sync(self._verifier.verify, assertion)
             except AccessDenied as exc:
@@ -1511,10 +1542,11 @@ class AuthMiddleware:
                 await _deny(send, 401)
                 return
             if identity.email:
-                headers.append((user_header, identity.email.encode()))
+                headers.append((USER_HEADER.encode(), identity.email.encode()))
+            if self._dual:
+                headers.append((AUTH_HEADER.encode(), b"access"))
         elif self._token is not None and not entry:
-            scheme, _, value = lookup.get(b"authorization", b"").partition(b" ")
-            if scheme.lower() != b"bearer" or not hmac.compare_digest(value.strip(), self._token):
+            if not self._bearer_ok(lookup):
                 await _deny(send, 401, b'Bearer realm="arcane-cli-mcp"')
                 return
 
@@ -1528,7 +1560,9 @@ def http_app(settings: Settings, mcp: MCPServer, path: str = "/mcp",
         verifier = AccessVerifier(settings.access_team_domain or "", settings.access_aud or "")
     if verifier is None and not settings.auth_token:
         return app
-    return AuthMiddleware(app, token=settings.auth_token, verifier=verifier)
+    return AuthMiddleware(app, token=settings.auth_token, verifier=verifier,
+                          token_with_access=settings.dual_auth, token_user=settings.auth_token_user,
+                          token_readonly=settings.auth_token_readonly)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1559,8 +1593,16 @@ def main(argv: list[str] | None = None) -> int:
     path = opts.path or os.environ.get("MCP_PATH", "/mcp")
     if settings.access_enabled:
         log.info("Cloudflare Access mode: requests need a valid Access JWT (team %s)", settings.access_team_domain)
-        if settings.auth_token:
-            log.info("MCP_AUTH_TOKEN is ignored in Cloudflare Access mode")
+        if settings.dual_auth:
+            bearer_mode = ("read-only (MCP_AUTH_TOKEN_READONLY=true)" if settings.auth_token_readonly
+                           else "read-only (ARCANE_MCP_READONLY=true)" if settings.readonly
+                           else "NOT read-only (set MCP_AUTH_TOKEN_READONLY=true for agents)")
+            log.info("dual mode (MCP_AUTH_TOKEN_WITH_ACCESS=true): requests with no Access header may use the bearer "
+                     "token instead; they are audited as %s%s and are %s", TOKEN_USER_PREFIX,
+                     settings.auth_token_user, bearer_mode)
+        elif settings.auth_token:
+            log.info("MCP_AUTH_TOKEN is ignored in Cloudflare Access mode (set MCP_AUTH_TOKEN_WITH_ACCESS=true to "
+                     "also accept it on requests without an Access header)")
     elif not settings.auth_token:
         if not settings.allow_no_auth:
             log.error("no authentication configured: anyone who can reach port %s could control Docker through "

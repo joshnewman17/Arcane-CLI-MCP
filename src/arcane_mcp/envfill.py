@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from .caller import effective_readonly
 from .audit import AuditLog, Redactor, current_user
 from .compose_edit import PLACEHOLDER, is_secret_name, unfilled
 from .envcopy import _VAR_KEY, EnvTools, env_line, merge_env, read_env
@@ -172,7 +173,7 @@ class EnvFill:
 
     def _target(self, project: str, env_id: str | None) -> tuple[str, str, str, str]:
         """(env, project id, raw .env, raw compose). Raises ValueError/LookupError with a message fit to show."""
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             raise PermissionError("Filling .env values is not permitted: the server is in read-only mode.")
         project, env = self.tools.editor._resolve(project, env_id)
         if self.tools._is_self("project", project, env):
@@ -249,6 +250,9 @@ class EnvFill:
         started = time.monotonic()
         audit = {"tool": "arcane_env_fill", "action": "write", "project": project, "env_id": env, "kind": kind,
                  "via": via, "keys": sorted(updates)}
+        if effective_readonly(self.settings):  # plan() refuses first; this keeps write() safe on its own
+            self.audit.record(**audit, outcome="blocked", reason="read-only mode")
+            return {"ok": False, "error": "Filling .env values is not permitted: the server is in read-only mode."}
         scrub = Redactor(self.settings.secrets() + [v for v in (seal or []) if len(v) >= 4])
         try:
             project_id, text = self.tools._project_env(project, env)

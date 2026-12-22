@@ -32,6 +32,7 @@ from typing import Any
 
 import yaml
 
+from .caller import effective_readonly, readonly_cause
 from . import hostsafety
 from . import tasks as tasks_mod
 from .audit import AuditLog, Redactor
@@ -258,8 +259,9 @@ class ProjectMigrate:
              env_set: Any = None, env_unset: Any = None, compose_replace: Any = None, global_vars: Any = None,
              env_id: str | None = None) -> Item:
         """What would happen, per project (names, counts, caller-supplied values; never a stored value)."""
-        if self.settings.readonly:
-            return {"ok": False, "blocked": True, "error": "This server is read-only (ARCANE_MCP_READONLY=true)."}
+        if effective_readonly(self.settings):
+            return {"ok": False, "blocked": True,
+                    "error": f"This server is read-only ({readonly_cause(self.settings)})."}
         try:
             if self.runner.generation.major < 3:
                 raise ValueError("Moving projects between agents needs Arcane v3.1 or newer.")
