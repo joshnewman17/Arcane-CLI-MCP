@@ -120,9 +120,13 @@ def build(settings, fake, audit_stream=None, generation=None):
                       sleep=lambda s: None)
 
 
+IMAGES = {"data": [{"id": MEALIE, "repoTags": ["ghcr.io/mealie-recipes/mealie:nightly"],
+                    "usedBy": [{"name": "mealie"}], "updateInfo": {"hasUpdate": True, "latestVersion": "v3"}}]}
+
+
 @pytest.fixture
 def tools(settings, fake, cli):  # noqa: F811
-    cli()
+    cli(responses={("images", "list"): (0, IMAGES, "")})
     return build(settings, fake)
 
 
@@ -241,7 +245,12 @@ def test_patch_preview_is_a_dry_run(tools, fake):
     assert r["needs_confirmation"] is True and r["ok"] is False and fake.writes() == []
     assert r["would_fix"] == 93 + 7 + 12
     mealie, nginx, local = r["plan"]
-    assert mealie["patched_ref"] == "ghcr.io/mealie-recipes/mealie:nightly-patched" and "warnings" not in mealie
+    assert mealie["patched_ref"] == "ghcr.io/mealie-recipes/mealie:nightly-patched"
+    # A newer upstream image exists for mealie: the preview says to update instead, with the hand-off.
+    assert mealie["recommend"] == "update" and "newer upstream image" in mealie["warnings"][0]
+    assert mealie["update_handoffs"][0]["args"] == ["containers", "update", "mealie"]
+    assert r["update_instead"] == ["ghcr.io/mealie-recipes/mealie:nightly"] and "consider updating" in r["reason"]
+    assert "update" not in nginx
     assert nginx["last_failure"]["cause"] == "unsupported_os" and "retry doesn't fix" in nginx["warnings"][0]
     assert local["image"] == "monarch-mcp-server:local" and "local_build" in local["warnings"][0]
     assert "one at a time" in r["reason"]

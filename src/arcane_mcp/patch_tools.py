@@ -24,6 +24,7 @@ from .caller import effective_readonly, readonly_cause
 from .cli import CliRunner
 from .policy import PolicyError
 from .screens import _common as common
+from .screens import patches as patch_screen
 from .writer import ArcaneWriter, WriteRefused
 
 Item = dict[str, Any]
@@ -159,6 +160,8 @@ class PatchTools:
         except (httpx.HTTPError, ValueError) as exc:
             return self._http_error(exc, "the patch targets")
         suffix = values.get("imagePatchSuffix") or "patched"
+        images_r = common.run_ro(self.runner, ["images", "list", "--all"], env)
+        upd_id, upd_tag = patch_screen._update_index(images_r) if images_r.get("ok") else ({}, {})
         plan: list[Item] = []
         refused: list[Item] = []
         seen: set[str] = set()
@@ -204,10 +207,22 @@ class PatchTools:
             elif last.get("status") == "completed":
                 item["last_patch"] = {"at": last.get("createdAt"), "patched_ref": last.get("patchedRef"),
                                       "packages": last.get("packagesUpdated")}
+            upd = upd_id.get(patch_screen._short_id(image_id)) or upd_tag.get(ref)
+            if upd:
+                item["update"] = upd
+                item["recommend"] = "update"
+                item["update_handoffs"] = [
+                    common.handoff(f"Update {name}", ["containers", "update", name], env,
+                                   self_target=common.is_self_container(self.settings, name))
+                    for name in (upd.get("used_by") or [])[:patch_screen.MAX_UPDATE_HANDOFFS]]
+                warnings.append("a newer upstream image exists: updating usually fixes more than patching "
+                                "(see update_handoffs)")
             if warnings:
                 item["warnings"] = warnings
             plan.append({k: v for k, v in item.items() if v not in (None, "")})
-        return {"ok": not refused, "env_id": env, "env_name": env_name, "plan": plan, "refused": refused,
+        out_update = [i["image"] for i in plan if i.get("update")]
+        extra: Item = {"update_instead": out_update} if out_update else {}
+        return {**extra, "ok": not refused, "env_id": env, "env_name": env_name, "plan": plan, "refused": refused,
                 "would_fix": sum(i.get("fixable") or 0 for i in plan),
                 "timeout_s": int(values.get("imagePatchTimeoutSec") or 600)}
 
@@ -228,7 +243,9 @@ class PatchTools:
         if not confirm:
             return {**planned, "ok": False, "needs_confirmation": True, "wait": wait, "on_failure": on_failure,
                     "reason": f"Builds {n} patched image(s) ({how}). Running containers are not touched; a "
-                              "deployment follows only as After verification allows.",
+                              "deployment follows only as After verification allows."
+                              + (f" A newer upstream image exists for {', '.join(planned['update_instead'])}: "
+                                 "consider updating instead." if planned.get("update_instead") else ""),
                     "message": "Nothing was patched. Show the user this preview and call again with confirm=true "
                                "only after they approve it."}
         env = planned["env_id"]
