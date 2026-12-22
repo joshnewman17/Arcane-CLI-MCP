@@ -225,6 +225,11 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("networks delete"), "Removes a network."),
     Rule(_p("networks prune"), "Removes all unused networks."),
     Rule(_p("activities clear"), "Clears activity history."),
+    # Not routine: `jobs run auto-patch` can recreate running workloads when image patching deploys automatically,
+    # and `jobs run auto-update` applies every pending update.
+    Rule(_p("jobs run"), "Runs an Arcane job now, outside its schedule. Image Auto Patch (auto-patch) builds patched "
+                         "images and, when After verification is set to deploy automatically, recreates the "
+                         "workloads using them; Auto Update (auto-update) applies pending updates."),
     Rule(_p("volumes workspace cat"), "Prints a file from inside a volume, which can hold credentials (keys, "
                                       "databases, app secrets) that redaction may not recognise."),
     # GitOps deploys a compose file from git that this server never sees, so its host-level checks can't apply.
