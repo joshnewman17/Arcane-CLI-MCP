@@ -394,6 +394,25 @@ def describe_tool(tool: str, **known: Any) -> Describe:
             else:
                 q = f"Switch over: stop container {container} and bring up project {project}?"
             lines += [f"Warning: {clean(w)}" for w in (p.get("warnings") or [])[:3]]
+        elif tool == "arcane_patch_image":
+            plan = [i for i in p.get("plan") or [] if isinstance(i, dict)]
+            q = f"Patch {len(plan)} image(s) with Copacetic now?"
+            lines += [f"Images: {_names([i.get('image') for i in plan])}",
+                      f"Fixable CVEs: {p.get('would_fix')}" if p.get("would_fix") is not None else None,
+                      ("One at a time, " + ("stopping at the first failure" if p.get("on_failure") == "stop"
+                                            else "carrying on after failures")) if p.get("wait")
+                      else "All at once, in parallel on the agent",
+                      "Running containers are not touched; deployment follows the agent's After verification "
+                      "setting.",
+                      f"Warnings: {sum(len(i.get('warnings') or []) for i in plan)}"
+                      if any(i.get("warnings") for i in plan) else None]
+        elif tool == "arcane_patch_deployment":
+            d = p.get("deployment") or {}
+            q = f"{str(p.get('action') or '?').capitalize()} the patch deployment for {d.get('workload')}?"
+            lines += [f"{d.get('previous')} -> {d.get('target')}", p.get("effect")]
+        elif tool == "arcane_patch_settings":
+            q = f"Change {len(p.get('diff') or [])} image patching setting(s)?"
+            lines += [f"{c.get('key')}: {c.get('from')!r} -> {c.get('to')!r}" for c in (p.get("diff") or [])[:12]]
         elif tool == "arcane_env_fill":
             q = f"Write these values into project {project}'s .env?"
             lines += [f"{k} = {v}" for k, v in (p.get("values") or {}).items()][:20]

@@ -43,7 +43,9 @@ from .docs import DocsClient
 from .logs import LogCollector
 from .playbooks import Playbooks
 from .skills_ext import Skills
+from .patch_tools import PatchTools
 from .screens import disk, patches, updates, vulns
+from .writer import ArcaneWriter
 from .screens import project as project_screen
 from .migrate import ProjectMigrate
 from .sequence import UpdateSequence
@@ -541,6 +543,73 @@ Examples:
 - {"items": ["immich", "postgresql18-fitness"], "env_id": "nas", "confirm": true}
 """
 
+PATCH_IMAGE_DESCRIPTION = """\
+Patch up to 10 scanned images now with Arcane's Copacetic patching (Arcane v3.4+), the way Security > Patches
+does: each becomes a `<tag>-<suffix>` image (suffix `patched` by default) with its fixable OS-package CVEs fixed.
+Running containers are NOT touched by this call; whether a patched image is deployed follows the agent's After
+verification setting and project policies (see arcane_patch_board).
+
+- `images`: image references or IDs from arcane_patch_board `targets` (only scanned images with fixable CVEs are
+  accepted; anything else is refused before anything runs).
+- confirm=false (default) is a dry run: per image the fixable/total CVE counts it would clear, the patched tag it
+  would produce, its last patch result and warnings (locally built, digest-pinned, failed last time for a cause a
+  retry doesn't fix), and `would_fix` for the batch. Nothing is sent. Show it to the user; call again with
+  confirm=true only after they approve it.
+- `wait` (default true): one image at a time, waiting for each result (up to the agent's per-image timeout plus
+  2 minutes), as one background task where the client supports MCP tasks. `wait=false` submits them all at once,
+  Arcane then builds them in parallel, and returns right away.
+- `on_failure`: "stop" (default) stops at the first failed image; "continue" tries every image. Results come per
+  image (completed with packages updated, failed with a cause code, timeout, refused, not_run) with failures grouped
+  by cause.
+
+Examples:
+- {"images": ["ghcr.io/mealie-recipes/mealie:nightly"], "env_id": "docker-sw1"}
+- {"images": ["ghcr.io/mealie-recipes/mealie:nightly", "nginx:1.27"], "env_id": "docker-sw1",
+   "on_failure": "continue", "confirm": true}
+"""
+
+PATCH_DEPLOYMENT_DESCRIPTION = """\
+Approve, reject or roll back one patch deployment (Arcane's Security > Deployments; Arcane v3.4+).
+- approve: recreates the workload's containers on the patched image. Approving a FAILED deployment is Arcane's
+  retry.
+- reject: marks a pending proposal as rejected; nothing restarts.
+- rollback: recreates the workload on its previous image (deployed or failed rows that kept one).
+Take `deployment_id` and the allowed `actions` from arcane_patch_board; an action that doesn't apply to the
+deployment's current state is refused before anything is sent. confirm=false previews the workload,
+previous -> target image and the effect; call again with confirm=true only after the user approves it. The
+MCP server's own project can't be approved or rolled back here (it would drop this call): use the Arcane UI.
+Approve and rollback can take minutes (Arcane waits for the containers) and run as a background task where the
+client supports MCP tasks. Check the workload's health on arcane_status_board afterwards.
+
+Examples:
+- {"deployment_id": "0193f0c2-7b1e-7c55-9a0e-4b5f0f6d2a10", "action": "approve", "env_id": "docker-sw1"}
+- {"deployment_id": "0193f0c2-7b1e-7c55-9a0e-4b5f0f6d2a10", "action": "reject", "env_id": "docker-sw1",
+   "confirm": true}
+"""
+
+PATCH_SETTINGS_DESCRIPTION = """\
+Change Arcane's image patching settings on ONE agent (Settings > Automations > Image patching). Only the patching
+keys can be changed; every other setting stays blocked. `env_id` is required, because Arcane applies settings
+without an agent to every agent. Pass only what should change:
+- `enabled` (scheduled patching on/off), `schedule` (5-field cron, e.g. "0 3 * * *", or @daily),
+  `refresh_upstream` (check patch sources for upstream changes first);
+- `after_verification`: "patch_only" | "require_approval" | "deploy_automatically" (writes both underlying
+  flags, so they can't disagree);
+- `sources`: image references to patch automatically, replacing the list ([] = every eligible image);
+- `project_policies`: per Compose project, "automatic" | "approval" | "disabled", or null to remove that
+  override; merged into the current ones unless `replace_project_policies=true`;
+- `suffix` (patched tag suffix), `timeout_s` (per image), `all_platforms`.
+Values are validated before anything is sent; keys locked by environment variables are refused. confirm=false
+shows the diff (current -> new) and the decoded settings before and after; call again with confirm=true only
+after the user approves it.
+
+Examples:
+- {"env_id": "docker-sw1", "after_verification": "require_approval"}
+- {"env_id": "docker-sw1", "project_policies": {"paperless": "approval", "postgres": "disabled"}}
+- {"env_id": "docker-sw1", "sources": ["ghcr.io/mealie-recipes/mealie:nightly"], "schedule": "30 2 * * *",
+   "confirm": true}
+"""
+
 MIGRATE_DESCRIPTION = """\
 Copy or move several compose projects to another agent (Docker host), one at a time, on the server, and edit
 each one on the stopped target before it starts. Per project: `projects copy|move --start=false` (Arcane sends
@@ -837,6 +906,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     playbooks = playbooks if playbooks is not None else Playbooks()
     status_board = StatusBoard(runner)
+    patch_tools = PatchTools(runner, api, ArcaneWriter(api), redactor, audit)
 
     def caller_of(ctx: Context | None) -> Caller:
         """The verified caller of this request, from the headers AuthMiddleware set (see caller.py)."""
@@ -1147,6 +1217,52 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         return await gated(ctx, "arcane_update_sequence", confirm,
                            lambda c: update_sequence.run(items, env_id, c),
                            describe_tool("arcane_update_sequence"))
+
+    @mcp.tool(
+        name="arcane_patch_image",
+        description=PATCH_IMAGE_DESCRIPTION + APPROVAL_NOTE,
+        annotations=ToolAnnotations(title="Patch images now", destructive_hint=False, open_world_hint=False),
+    )
+    async def arcane_patch_image(images: list[str], env_id: str | None = None, wait: bool = True,
+                                 on_failure: str = "stop", confirm: bool = False,
+                                 ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_patch_image", confirm,
+                           lambda c: patch_tools.patch_images(images, env_id, wait, on_failure, c),
+                           describe_tool("arcane_patch_image"))
+
+    @mcp.tool(
+        name="arcane_patch_deployment",
+        description=PATCH_DEPLOYMENT_DESCRIPTION + APPROVAL_NOTE,
+        annotations=ToolAnnotations(title="Decide a patch deployment", destructive_hint=True, open_world_hint=False),
+    )
+    async def arcane_patch_deployment(deployment_id: str, action: str, env_id: str | None = None,
+                                      confirm: bool = False,
+                                      ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        return await gated(ctx, "arcane_patch_deployment", confirm,
+                           lambda c: patch_tools.decide(deployment_id, action, env_id, c),
+                           describe_tool("arcane_patch_deployment"))
+
+    @mcp.tool(
+        name="arcane_patch_settings",
+        description=PATCH_SETTINGS_DESCRIPTION + APPROVAL_NOTE,
+        annotations=ToolAnnotations(title="Change image patching settings", destructive_hint=False,
+                                    open_world_hint=False),
+    )
+    async def arcane_patch_settings(env_id: str, enabled: bool | None = None, schedule: str | None = None,
+                                    refresh_upstream: bool | None = None, after_verification: str | None = None,
+                                    sources: list[str] | None = None,
+                                    project_policies: dict[str, str | None] | None = None,
+                                    replace_project_policies: bool = False, suffix: str | None = None,
+                                    timeout_s: int | None = None, all_platforms: bool | None = None,
+                                    confirm: bool = False,
+                                    ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        changes = {"enabled": enabled, "schedule": schedule, "refresh_upstream": refresh_upstream,
+                   "after_verification": after_verification, "sources": sources,
+                   "project_policies": project_policies, "replace_project_policies": replace_project_policies,
+                   "suffix": suffix, "timeout_s": timeout_s, "all_platforms": all_platforms}
+        return await gated(ctx, "arcane_patch_settings", confirm,
+                           lambda c: patch_tools.change_settings(env_id, changes, c),
+                           describe_tool("arcane_patch_settings"))
 
     if settings.env_copy_enabled:
         @mcp.tool(

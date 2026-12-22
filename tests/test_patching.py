@@ -326,3 +326,17 @@ def test_board_prefers_an_update_over_a_patch(board):
     text = patches.render_text(p)
     assert "UPDATE AVAILABLE" in text and 'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}' in text
     assert "A newer upstream image exists for: donetick/donetick:latest" in text
+
+
+def test_board_proposes_exact_tool_calls(board):
+    p, _ = board()
+    pend = p["deployments"][0]
+    assert pend["propose"] == [
+        {"tool": "arcane_patch_deployment", "args": {"deployment_id": "d-pend", "action": "approve", "env_id": "0"}},
+        {"tool": "arcane_patch_deployment", "args": {"deployment_id": "d-pend", "action": "reject", "env_id": "0"}}]
+    # Patch proposals leave out images with a newer upstream image (update instead) and local builds.
+    assert p["propose_patch"] == {"tool": "arcane_patch_image",
+                                  "args": {"images": ["ghcr.io/paperless-ngx/paperless-ngx:latest"], "env_id": "0"}}
+    text = patches.render_text(p)
+    assert 'propose (asks first): arcane_patch_deployment {"deployment_id":"d-pend","action":"approve","env_id":"0"}' in text
+    assert 'Patch now (no newer image; asks first): arcane_patch_image {"images":' in text

@@ -40,6 +40,9 @@ Arcane instance (LAN)
 | `arcane_disk_board(env_id?, volume?)` | Read-only disk review for one environment: volume sizes with who-uses-it flags, unused images, stopped containers, and cleanup candidates (unreferenced named volumes, the empty anonymous volumes as one group, unused images; volumes that look like data get a keep hint and this server's own volumes are never candidates). Each candidate shows the `arcane_run` command that would remove it, display-only and marked "asks first". `volume` adds `volumes usage`. Runs `volumes sizes`, `images list`, `images counts`, `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_vuln_board(env_id?, image?, project?, container?)` | Read-only vulnerability review for one environment: the scan summary and the images with critical or high CVEs, ranked running first (top 50), plus the images with no completed scan (failed scans first, with the error; a Trivy database download failure is called out with the setting that fixes it) and the Vulnerability Scan job's last run when it was partial or failed. `image` adds that image's critical/high CVEs and display-only hand-offs to scan it, update its containers, or (as a template that needs your reason) ignore a CVE. CVE titles are third-party scan data. Runs `images vulnerabilities summary` / `image`, `images list`, `containers list`, `jobs list`. `project` / `container` keep only the images their containers use (CVEs by project); the environment-wide scan summary is then left out. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_patch_board(env_id?, image?, all_agents?)` | Read-only review of Arcane's Scheduled Image Patching (Arcane v3.4+): the auto-patch job (enabled, schedule, unmet prerequisites, last run with patched/failed counts), the patching settings decoded (After verification as `patch_only` / `require_approval` / `deploy_automatically`, image sources, project policies, suffix, timeout, keys locked by env vars), the last run's failures grouped by a stable `cause` code with advice and `retryable`, patch deployments pending first with the `actions` Arcane accepts, and scanned targets ranked by fixable CVEs with recent patch history; a target with a newer upstream image is marked `recommend: "update"` with its `containers update` hand-offs, since an update usually fixes more than a patch. `all_agents` adds every agent's deployments and mode (Arcane's Security > Deployments tab). Reads the jobs, settings, `images/patches`, `images/patches/targets` and `updater/patches` endpoints with GET only, plus `images list --all` for updates. See [Image patching](#image-patching). |
+| `arcane_patch_image(images, env_id?, wait?, on_failure?, confirm?)` | Patch up to 10 scanned images now with Copacetic (Arcane v3.4+), from their scan, like Security > Patches. `confirm=false` is a dry run: fixable CVEs each would clear, the patched tag, last result and warnings (newer upstream image with its update hand-off, local build, digest pin, failed last time for a cause a retry won't fix). `wait=true` (default) patches one at a time and returns each result, as one background task where supported; `on_failure` is `stop` (default) or `continue`. Running containers aren't touched. |
+| `arcane_patch_deployment(deployment_id, action, env_id?, confirm?)` | Approve, reject or roll back one patch deployment (`approve` on a failed one is Arcane's retry). Only actions that apply to the deployment's state are sent; the MCP server's own project can't be approved or rolled back. Preview first, then `confirm=true`. |
+| `arcane_patch_settings(env_id, enabled?, schedule?, refresh_upstream?, after_verification?, sources?, project_policies?, replace_project_policies?, suffix?, timeout_s?, all_platforms?, confirm?)` | Change only the image patching settings of one agent (`env_id` required). `after_verification` writes both underlying flags; values are validated; keys locked by env vars are refused. Preview shows the diff, then `confirm=true`. |
 | `arcane_project_view(project, env_id?, container?, tail=100)` | Read-only view of one compose project: status, services running, update flag, and each container's state, health, image and ports with what needs a look. `container` (a container of that project) adds its recent log lines (max 500) through the same collector as `arcane_logs`, so `LOGS_ENABLED`, `LOGS_EXCLUDE`, redaction and the output cap apply; a container of another project is rejected. Restart, redeploy, upgrade and stop commands are display-only hand-offs, left out for this server's own project. Runs `projects get` and `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_playbook(name?)` | Lists the bundled playbooks (with when to use each), or returns one in full. The server's instructions and this tool's description tell Claude to call it before updates, cleanup, CVE review, GitOps syncs, triage or GitHub deploys. The same playbooks are also exposed as MCP prompts (slash commands in clients that support them). |
 | `arcane_project_compose(project, compose?, env_id?, confirm=false)` | Reads a project's compose file, or replaces it with the full new content. A write first returns `needs_confirmation` with a diff, and only runs with `confirm=true`. The project's `.env` is never read or written here, and nothing is redeployed. |
@@ -538,6 +541,7 @@ client polls `tasks/get` until the job is done:
   `images pull|build`, `containers update|redeploy`, `updater run`, `gitops sync`, `system prune`,
   `images vulnerabilities scan`, `podman autoupdate` (`policy.LONG_RUNNING`).
 - `arcane_image_build`.
+- `arcane_patch_image` (the whole batch is one task; with `wait=true` it holds each image's result), and `arcane_patch_deployment` for approve and rollback.
 
 A call only becomes a task after every check has passed: the command policy, read-only mode,
 `needs_confirmation` / `confirm=true`, the self-target guard and argument validation all answer inline,
@@ -687,8 +691,29 @@ with "image patching requires Docker's containerd image store".
 with a newer upstream image are marked to update instead (how many CVEs the update clears is unknown until the new
 image is pulled and scanned). The
 [`arcane-image-patching`](skills/arcane-image-patching/SKILL.md) playbook says what to recommend for each.
-Changing patching settings, patching an image now and deciding a deployment stay in the Arcane UI
-(Settings > Automations, Security) for now; `settings set` / `settings update` remain blocked.
+The board also lists, per deployment and for patchable targets, the exact patch tool calls to make next (`propose`,
+`propose_patch`); like hand-offs they are only shown.
+
+Three tools write, each with a dry-run preview first and `confirm=true` (or an approval form) to apply:
+
+| Tool | Sends (and nothing else) | Notes |
+| --- | --- | --- |
+| `arcane_patch_image` | `POST /api/agents/{id}/images/{sha256}/patch` with `{"scanId": <id>}` | Up to 10 images; only scanned targets; `wait`, `on_failure` |
+| `arcane_patch_deployment` | `POST /api/agents/{id}/updater/patches/{deploymentId}?action=approve\|reject\|rollback` | Only actions valid for the row's state; not for this server's own project |
+| `arcane_patch_settings` | `PATCH /api/agents/{id}/settings` with patching keys only | `env_id` required (Arcane's default is every agent) |
+
+These are the server's only non-GET REST calls. `ArcaneWriter` ([`writer.py`](src/arcane_mcp/writer.py)) checks each
+request against that allowlist (method, path, query and body keys) before sending it, refuses in read-only mode
+(`ARCANE_MCP_READONLY` or a read-only bearer caller) and audits it with the caller. The settings tool uses the REST
+`PATCH` rather than `arcane-cli settings set`, because one request writes both After verification flags at once
+and `settings set` / `settings update` stay blocked in `policy.py` for every key. `jobs run` (for example
+`jobs run auto-patch`, "patch now on the schedule's terms") needs confirm: with automatic deployment it recreates
+workloads. What stays UI-only: Docker's containerd image store, vulnerability scanning settings, and everything
+outside the patching keys. The API key needs `images:patch` (patch now), `image-updates:apply` (deployments) and
+`environment-settings:update` (settings) for these tools; without them Arcane answers 403 and nothing changes.
+`environment-settings:update` is not limited to the patching keys on Arcane's side (this server's allowlist is what
+limits it), so leave it off the key if you'd rather change patching settings only in the UI. The board reads with
+`vulnerabilities:list`, `images:list`, `image-updates:read` and `environment-settings:read`.
 
 arcane-cli has no patching commands (checked on v3.3.0 and on Arcane main in December 2026), so the board reads the
 REST API. On each CLI bump, check for native patch commands and prefer them over the REST calls when they appear.
@@ -760,7 +785,7 @@ downloads a bare binary name.
 - Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
   container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
   `projects copy|move` (with `--volumes` for its data), see [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md).
-- Swarm workflows, webhook creation, and REST writes are out of scope.
+- Swarm workflows, webhook creation, and REST writes other than the three image patching calls are out of scope.
 - Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
 
 ## Security

@@ -16,6 +16,7 @@ tab. The only hand-off is ``jobs run auto-patch``; nothing here runs anything.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -306,6 +307,16 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
         payload["agents"] = agents
     if any(t.get("update") for t in targets):
         payload["update_note"] = UPDATE_NOTE
+    # Proposals: the exact patch tool calls an agent (or the user) can make next. Like hand-offs, only shown; each
+    # tool previews first and asks before it changes anything.
+    for d in payload["deployments"]:
+        d["propose"] = [_propose("arcane_patch_deployment", {"deployment_id": d.get("id"), "action": a,
+                                                            "env_id": d.get("agent_id")}) for a in d.get("actions") or []]
+    patchable = [t["image"] for t in targets if t.get("image") and not t.get("update") and not t.get("local_only")
+                 and "@" not in t["image"] and not _hopeless(t)]
+    if patchable:
+        payload["propose_patch"] = _propose("arcane_patch_image", {"images": patchable[:MAX_PATCH_PROPOSAL],
+                                                                   "env_id": env})
     if not rows:
         payload["deployments_empty"] = _empty_reason(settings, all_agents, agents)
     prerequisites = _prerequisites(job, groups)
@@ -318,6 +329,23 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
     if len(targets) > MAX_ROWS or len(rows) > MAX_ROWS or targets_more or history_more:
         payload["truncated"] = True
     return payload
+
+
+MAX_PATCH_PROPOSAL = 10
+
+
+def _propose(tool: str, args: Item) -> Item:
+    return {"tool": tool, "args": {k: v for k, v in args.items() if v not in (None, "")}}
+
+
+def _hopeless(t: Item) -> bool:
+    """The target's last patch failed for a cause a retry doesn't fix."""
+    cause = (t.get("last_patch") or {}).get("cause")
+    return bool(cause) and not patching.cause_info(cause)["retryable"]
+
+
+def _propose_text(prop: Item) -> str:
+    return f"{prop['tool']} {json.dumps(prop['args'], separators=(',', ':'))}"
 
 
 def _empty_reason(settings: Item, all_agents: bool, agents: list[Item]) -> str:
@@ -384,6 +412,8 @@ def render_text(p: Item) -> str:
         err = f" error: {d['error']}" if d.get("error") else ""
         lines.append(f"- {agent}{d.get('workload')} {d.get('status')}: {d.get('previous')} -> {d.get('target')}"
                      f"{acts} id={d.get('id')}{err}")
+        for prop in d.get("propose") or []:
+            lines.append(f"  propose (asks first): {_propose_text(prop)}")
     if not p["deployments"]:
         lines.append(f"- none. {p.get('deployments_empty', '')}".rstrip())
     if p.get("agents"):
@@ -408,6 +438,8 @@ def render_text(p: Item) -> str:
         lines.append("- none (no scanned image has a fixable CVE, or scanning is off)")
     if p.get("update_note"):
         lines.append(f"{c.get('update_instead', 0)} target(s) have a newer upstream image. {p['update_note']}")
+    if p.get("propose_patch"):
+        lines.append(f"Patch now (no newer image; asks first): {_propose_text(p['propose_patch'])}")
     for h in p.get("handoffs") or []:
         lines.append(f"{h['label']} [{h['approval']}]: {common.handoff_text(h)}")
     if p.get("truncated"):

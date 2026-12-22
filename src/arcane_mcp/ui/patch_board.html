@@ -68,6 +68,7 @@ const APP = "arcane-patch-board";
     box.append(el("div", "note", (d.actions || []).length
       ? "Arcane accepts: " + d.actions.join(", ") + ". Decide in Arcane (Security > Deployments) or ask Claude."
       : "No decision applies in this state."));
+    for (const prop of d.propose || []) box.append(el("pre", "note", prop.tool + " " + JSON.stringify(prop.args)));
     return box;
   }
 
