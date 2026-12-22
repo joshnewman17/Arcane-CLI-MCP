@@ -5,7 +5,7 @@ description: Check Docker containers managed by Arcane for newer images and upda
 
 # Safe container updates with Arcane
 
-Tools: `arcane_environments`, `arcane_updates_board`, `arcane_update_sequence`, `arcane_run`, `arcane_cli_help`
+Tools: `arcane_environments`, `arcane_updates_board`, `arcane_update_sequence`, `arcane_patch_board`, `arcane_run`, `arcane_cli_help`
 (arcane-cli-mcp server).
 
 ## Ground rules
@@ -23,6 +23,12 @@ Tools: `arcane_environments`, `arcane_updates_board`, `arcane_update_sequence`, 
 - **Don't assume anything updates itself.** A container's `autoUpdate: true` only means it's *eligible*. Whether Arcane
   actually auto-updates depends on the **Auto Update** job: check `["jobs", "list"]`. If that job is disabled or has
   `unmetPrerequisites`, nothing is updated automatically; say so.
+- **Patched images.** A container on a `<tag>-patched` image (Arcane's Scheduled Image Patching, see the
+  arcane-image-patching playbook) was patched in place from `<tag>`. Before updating it, check its patch record on
+  `arcane_patch_board` (`image` filter): updating to a newer upstream tag replaces the patched image, and the next
+  patch run patches the new one if it still has fixable OS CVEs. A pending patch deployment for the same workload
+  goes stale once the container changes, so say so. Auto Update exclusions (excluded containers and the
+  update-disabled label) and digest-pinned images also keep a workload out of patch deployments.
 
 ## Steps
 Start with `arcane_updates_board` (read-only): every pending update with its current -> latest version, a risk

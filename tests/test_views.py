@@ -13,6 +13,7 @@ VIEWS = {
     "updates_board": "arcane_updates_board",
     "disk_board": "arcane_disk_board",
     "vuln_board": "arcane_vuln_board",
+    "patch_board": "arcane_patch_board",
     "project_view": "arcane_project_view",
 }
 SHARED_JS = ui._read("_shared.js")

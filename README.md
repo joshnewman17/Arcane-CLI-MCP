@@ -39,6 +39,7 @@ Arcane instance (LAN)
 | `arcane_updates_board(env_id?, project?, container?)` | Read-only update review for one environment: containers and projects with a newer image, current → latest version, a heuristic risk level (low/medium/high, from the update type — same-tag rebuild vs. new tag or major version — plus database, core infra and moving/pre-release tags), when Arcane last checked each item (flags older than `UPDATE_STALE_MINUTES` are marked unverified, with a re-check command), items that share an image, stopped projects, container-name conflicts, the last failed automatic update, a backup command to run on the host for databases, images Arcane can't check, and the Auto Update job state. A Postgres major-version change (needs migration) or a name conflict is shown as blocked, without an update command. Every other item shows the `arcane_run` command that would update it, display-only: it is never run and the user pastes it into chat. Runs `containers list`, `projects list`, `jobs list` and `activities list --status failed`. `project` / `container` narrow it to names that contain the text (case-insensitive); counts then cover only what matches. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_disk_board(env_id?, volume?)` | Read-only disk review for one environment: volume sizes with who-uses-it flags, unused images, stopped containers, and cleanup candidates (unreferenced named volumes, the empty anonymous volumes as one group, unused images; volumes that look like data get a keep hint and this server's own volumes are never candidates). Each candidate shows the `arcane_run` command that would remove it, display-only and marked "asks first". `volume` adds `volumes usage`. Runs `volumes sizes`, `images list`, `images counts`, `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_vuln_board(env_id?, image?, project?, container?)` | Read-only vulnerability review for one environment: the scan summary and the images with critical or high CVEs, ranked running first (top 50), plus the images with no completed scan (failed scans first, with the error; a Trivy database download failure is called out with the setting that fixes it) and the Vulnerability Scan job's last run when it was partial or failed. `image` adds that image's critical/high CVEs and display-only hand-offs to scan it, update its containers, or (as a template that needs your reason) ignore a CVE. CVE titles are third-party scan data. Runs `images vulnerabilities summary` / `image`, `images list`, `containers list`, `jobs list`. `project` / `container` keep only the images their containers use (CVEs by project); the environment-wide scan summary is then left out. See [Interactive screens](#interactive-screens-mcp-apps). |
+| `arcane_patch_board(env_id?, image?, all_agents?)` | Read-only review of Arcane's Scheduled Image Patching (Arcane v3.4+): the auto-patch job (enabled, schedule, unmet prerequisites, last run with patched/failed counts), the patching settings decoded (After verification as `patch_only` / `require_approval` / `deploy_automatically`, image sources, project policies, suffix, timeout, keys locked by env vars), the last run's failures grouped by a stable `cause` code with advice and `retryable`, patch deployments pending first with the `actions` Arcane accepts, and scanned targets ranked by fixable CVEs with recent patch history. `all_agents` adds every agent's deployments and mode (Arcane's Security > Deployments tab). Reads the jobs, settings, `images/patches`, `images/patches/targets` and `updater/patches` endpoints with GET only. See [Image patching](#image-patching). |
 | `arcane_project_view(project, env_id?, container?, tail=100)` | Read-only view of one compose project: status, services running, update flag, and each container's state, health, image and ports with what needs a look. `container` (a container of that project) adds its recent log lines (max 500) through the same collector as `arcane_logs`, so `LOGS_ENABLED`, `LOGS_EXCLUDE`, redaction and the output cap apply; a container of another project is rejected. Restart, redeploy, upgrade and stop commands are display-only hand-offs, left out for this server's own project. Runs `projects get` and `containers list`. See [Interactive screens](#interactive-screens-mcp-apps). |
 | `arcane_playbook(name?)` | Lists the bundled playbooks (with when to use each), or returns one in full. The server's instructions and this tool's description tell Claude to call it before updates, cleanup, CVE review, GitOps syncs, triage or GitHub deploys. The same playbooks are also exposed as MCP prompts (slash commands in clients that support them). |
 | `arcane_project_compose(project, compose?, env_id?, confirm=false)` | Reads a project's compose file, or replaces it with the full new content. A write first returns `needs_confirmation` with a diff, and only runs with `confirm=true`. The project's `.env` is never read or written here, and nothing is redeployed. |
@@ -485,7 +486,7 @@ Point the agent at `http://<host>:8080/mcp` with the header `Authorization: Bear
 
 ### Interactive screens (MCP Apps)
 
-Five tools carry an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) view, each a
+Six tools carry an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) view, each a
 single self-contained HTML page in [`ui/`](src/arcane_mcp/ui/) (shared styles and bridge code are inlined
 at load time by `load_view`, so there is no build step):
 
@@ -494,6 +495,7 @@ at load time by `load_view`, so there is no build step):
 | `arcane_status_board` | `ui://arcane-cli-mcp/status-board.html` | Board of environments, projects and containers. Leads with what needs a look (stopped projects count too) and hides the healthy rest behind "Show all"; a text box narrows it by project, container or image. Called with a filter, it opens on every match, image included, and lists environments without a match in one line. |
 | `arcane_updates_board` | `ui://arcane-cli-mcp/updates-board.html` | Filter All / Risky (high) / Errors, text filter, sortable table; a row expands to its blockers, last failure, re-check and backup steps, and its command. Risk levels are labelled "heuristic". |
 | `arcane_vuln_board` | `ui://arcane-cli-mcp/vuln-board.html` | Headline is critical/high in running images (all images second). Severity filter, "running only", a project picker, sortable images; click an image for its CVE table (with "fix available") and next-step commands. |
+| `arcane_patch_board` | `ui://arcane-cli-mcp/patch-board.html` | Tabs: Overview (job, mode, prerequisites, settings, the "run now" command), Failures (one box per cause with advice and images), Deployments (Agent, Workload, Previous image, Target image, Status, with agent and status pickers and Arcane's empty-state reason; a row expands to its id, error and the decisions Arcane accepts), Targets and History. "All agents" reloads it with every agent's deployments. |
 | `arcane_disk_board` | `ui://arcane-cli-mcp/disk-board.html` | Headline is what's worth reviewing (Arcane's own volumes are counted apart as kept). Size bars per volume, "candidates only", sort by size, "Who uses this?" per volume. Arcane's own `arcane-*` volumes (backups, scan caches) are never offered for deletion, and the "delete all unused volumes" command warns that it would remove them. |
 | `arcane_project_view` | `ui://arcane-cli-mcp/project-view.html` | Expandable containers of one project, "Recent logs" per container with a client-side line filter. |
 
@@ -577,6 +579,7 @@ In stdio mode, logs and audit lines go to stderr so stdout stays clean for the p
 | [`arcane-safe-updates`](skills/arcane-safe-updates/SKILL.md) | Find image updates, update one container at a time, verify health + activities |
 | [`arcane-project-triage`](skills/arcane-project-triage/SKILL.md) | Diagnose a broken stack, propose a fix, redeploy only after confirmation |
 | [`arcane-vuln-review`](skills/arcane-vuln-review/SKILL.md) | Prioritise critical/high CVEs, recommend update/accept/ignore |
+| [`arcane-image-patching`](skills/arcane-image-patching/SKILL.md) | Scheduled Image Patching: check prerequisites, explain failures by cause, recommend exclusions, review pending patch deployments; includes rules for an unattended patching agent |
 | [`arcane-disk-cleanup`](skills/arcane-disk-cleanup/SKILL.md) | Measure volumes/images before pruning anything |
 | [`arcane-gitops`](skills/arcane-gitops/SKILL.md) | Inspect and trigger GitOps syncs, follow the activity to completion |
 | [`arcane-health-check`](skills/arcane-health-check/SKILL.md) | One read-only pass: environments, failed activities/jobs (no noise), unhealthy containers, pending updates. Good as a scheduled morning check |
@@ -657,6 +660,37 @@ HTTP: start the container (or `.venv/bin/arcane-cli-mcp`), run `npx @modelcontex
 choose **Streamable HTTP**, URL `http://localhost:8080/mcp`, and add the header
 `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 
+## Image patching
+
+Arcane v3.4 added **Scheduled Image Patching**: on a schedule (`0 3 * * *` by default) it patches images whose latest
+scan found fixable OS-package CVEs with [Copacetic](https://project-copacetic.github.io/copacetic/), producing a
+`<tag>-patched` image (the suffix is a setting), verifies it and then, depending on **After verification**:
+
+| After verification (UI) | Settings | What happens |
+| --- | --- | --- |
+| Patch only | `imageAutoPatchDeploy=false` | The patched image is kept; nothing is deployed. |
+| Require approval | `imageAutoPatchDeploy=true`, `imageAutoPatchApproval=true` | A deployment is proposed for each running workload and waits in Security > Deployments. |
+| Deploy automatically | `imageAutoPatchDeploy=true`, `imageAutoPatchApproval=false` | Running workloads are recreated on the patched image. |
+
+A Compose project's policy (`imageAutoPatchProjects`: `automatic`, `approval` or `disabled`) overrides that default
+for its services; standalone containers follow the default. Auto Update exclusions, the update-disabled label and
+digest-pinned images keep a workload out of deployments. `imageAutoPatchSources` (empty means every eligible image)
+narrows what is patched.
+
+**Prerequisites:** vulnerability scanning on, and Docker's **containerd image store** on the agent
+(`"features": {"containerd-snapshotter": true}` in `daemon.json`, then a Docker restart). Without it every patch fails
+with "image patching requires Docker's containerd image store".
+
+**What this server does:** `arcane_patch_board` reads all of it (GET only) and groups failures by cause:
+`containerd_store`, `local_build`, `digest_pinned`, `unsupported_os`, `repo_lag`, `interrupted`, `timeout`,
+`package_manager`, `other`. The codes are stable, so an agent can act on them without parsing messages. The
+[`arcane-image-patching`](skills/arcane-image-patching/SKILL.md) playbook says what to recommend for each.
+Changing patching settings, patching an image now and deciding a deployment stay in the Arcane UI
+(Settings > Automations, Security) for now; `settings set` / `settings update` remain blocked.
+
+arcane-cli has no patching commands (checked on v3.3.0 and on Arcane main in December 2026), so the board reads the
+REST API. On each CLI bump, check for native patch commands and prefer them over the REST calls when they appear.
+
 ## Arcane v2 and v3
 
 Arcane v3 renamed the API surface: `/api/environments/...` became `/api/agents/...` (no fallback), `arcane-cli`'s
@@ -706,6 +740,7 @@ with the default `GITHUB_TOKEN` don't trigger CI, so add a `BUMP_TOKEN` secret (
    Review every new path: look for destructive verbs, credential- or settings-related commands (block them),
    and anything that reads a local file, whether as a flag or a positional argument (block it).
 4. Update `policy.py` and the tests, run `pytest`, then push. CI publishes the image, and Arcane picks it up.
+5. Look for image patching commands (`images patch`, `updater patches`, settings for `imageAutoPatch*`). The patch board and the patch tools use the REST API only because the CLI has none; when the CLI gains them, prefer them.
 
 Also check the scan in Arcane afterwards (`images vulnerabilities image ghcr.io/joshnewman17/arcane-cli-mcp:latest`).
 CLI releases are the usual fix for Go standard-library CVEs, since each release is built with a newer Go.

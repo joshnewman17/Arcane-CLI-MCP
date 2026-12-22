@@ -5,11 +5,11 @@ description: One read-only pass over a homelab managed by Arcane - environment s
 
 # Homelab health check with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp server).
+Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_patch_board` (arcane-cli-mcp server).
 
 ## Ground rules
 - **Read-only.** Make no changes. If something needs fixing, report it and name the skill that handles it
-  (arcane-project-triage, arcane-safe-updates, arcane-disk-cleanup, arcane-vuln-review).
+  (arcane-project-triage, arcane-safe-updates, arcane-disk-cleanup, arcane-vuln-review, arcane-image-patching).
 - Keep calls compact (the default). Use the server-side filters instead of pulling full lists.
 - Report problems first. A healthy item is one line in the summary, not a paragraph.
 
@@ -28,6 +28,11 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help` (arcane-cli-mcp se
    rate limiting on the DB registry). The fix is in the Arcane UI (Settings > Security): switch **Trivy DB Registry**
    between ghcr.io and docker.io, or set a **Trivy Server URL**. `arcane_vuln_board` shows the same job status and
    lists the images whose scan failed.
+   **Image Auto Patch** (`auto-patch`) counts too: a `failed` or `partial` last run means images went unpatched.
+   Don't list its failures one by one: call `arcane_patch_board` (with `env_id`) once and report its
+   `failure_groups` (cause and count, non-retryable first) and its pending patch deployments (`counts.pending`),
+   which wait for someone to approve or reject them. A `containerd_store` group, or the job's
+   `unmetPrerequisites`, means nothing patches at all. `repo_lag` and `interrupted` alone are routine.
    Also list jobs that are disabled by `unmetPrerequisites` **only** where it matters for this report, chiefly
    **Auto Update** (when it's off, nothing updates automatically even though containers show `autoUpdate: true`).
 4. **Containers.**
@@ -57,6 +62,8 @@ Homelab health — <date>
 - <env>: 2 failed deploys since 06:10 (<project>)
 - <env>: mealie-app fails every auto-update: container name "mealiev1" already in use
 - <env>: Vulnerability Scan partial, 4 of 7 images unscanned: Trivy DB download failed → switch Trivy DB Registry
+- <env>: Image Auto Patch partial (2 patched, 22 failed: 9 local_build, 6 unsupported_os, ...); 1 patch deployment
+  pending approval → arcane-image-patching
 ℹ FYI
 - 14 containers have updates (2 databases, 3 on :latest); Auto Update job is disabled
 - Arcane v2.17.0, no newer release

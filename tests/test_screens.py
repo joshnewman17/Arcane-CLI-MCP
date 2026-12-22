@@ -379,6 +379,8 @@ SCREENS = {
     "arcane_disk_board": ("ui://arcane-cli-mcp/disk-board.html", "disk_board", {"env_id", "volume"}, {}),
     "arcane_vuln_board": ("ui://arcane-cli-mcp/vuln-board.html", "vuln_board",
                           {"env_id", "image", "project", "container"}, {}),
+    "arcane_patch_board": ("ui://arcane-cli-mcp/patch-board.html", "patch_board",
+                           {"env_id", "image", "all_agents"}, {}),
     "arcane_project_view": ("ui://arcane-cli-mcp/project-view.html", "project_view",
                             {"project", "env_id", "container", "tail"}, {"project": "shop"}),
 }
