@@ -541,6 +541,7 @@ client polls `tasks/get` until the job is done:
   `images pull|build`, `containers update|redeploy`, `updater run`, `gitops sync`, `system prune`,
   `images vulnerabilities scan`, `podman autoupdate` (`policy.LONG_RUNNING`).
 - `arcane_image_build`.
+- `arcane_patch_image` (the whole batch is one task; with `wait=true` it holds each image's result), and `arcane_patch_deployment` for approve and rollback.
 
 A call only becomes a task after every check has passed: the command policy, read-only mode,
 `needs_confirmation` / `confirm=true`, the self-target guard and argument validation all answer inline,
