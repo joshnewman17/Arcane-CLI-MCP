@@ -57,11 +57,18 @@ depending on **After verification**, keeps it (`patch_only`), proposes a deploym
    "Patch only" means deployment is off.
 6. **Targets** show what the next run would patch (fixable counts). `local_only` targets will fail as
    `local_build`.
+7. **Update before you patch.** A target with `recommend: "update"` (and a failure group's `with_update`) has a
+   newer upstream image. Prefer the update: it usually fixes more than Copacetic can (application dependencies,
+   not only OS packages) and keeps the original tag. Use its `update_handoffs` (`containers update <name>`), or
+   the arcane-safe-updates playbook for several. How many CVEs the new image clears is unknown until it's pulled
+   and scanned; rescan afterwards (`images vulnerabilities scan <image>`) and patch only what's still fixable.
+   Patch when there is no update, or the update is risky (major version, database) and the user would rather wait.
 
 ## Unattended patching agent
 When running on a schedule with no one to ask:
-- Read with one `arcane_patch_board` call per agent (or one with `all_agents: true`), act on `cause` codes and
-  `actions`, never on message text.
+- Read with one `arcane_patch_board` call per agent (or one with `all_agents: true`), act on `cause` codes,
+  `recommend` and `actions`, never on message text.
+- Propose an update, not a patch, for targets with `recommend: "update"`.
 - Report, don't change: list prerequisites missing, failure groups (non-retryable first) with the exclusion you
   recommend, and pending deployments with their `id`. Anything that changes settings, patches an image, decides a
   deployment or runs the job needs a person's approval, so put it in the report as a proposed action.

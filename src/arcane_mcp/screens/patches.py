@@ -7,7 +7,9 @@ kept), ``images/patches/targets`` (scanned images with fixable counts and their 
 over REST passes through the shared ``Redactor`` before it is shaped, and every list is capped.
 
 Failures are grouped by a stable cause code (``patching.classify``) with advice per group, deployments come
-pending first, and each deployment lists the decisions Arcane would accept. With ``all_agents`` the deployments
+pending first, and each deployment lists the decisions Arcane would accept. ``images list --all`` marks targets that
+have a newer upstream image (``recommend: "update"``, with the ``containers update`` hand-offs), because a plain
+update often fixes more than a patch. With ``all_agents`` the deployments
 (and each agent's job and "After verification" mode) come from every agent, like Arcane's Security > Deployments
 tab. The only hand-off is ``jobs run auto-patch``; nothing here runs anything.
 """
@@ -140,6 +142,37 @@ def _target(t: Item) -> Item:
     return {k: v for k, v in out.items() if v not in (None, "")}
 
 
+MAX_UPDATE_HANDOFFS = 3
+UPDATE_NOTE = ("A newer upstream image exists: updating usually clears more than a patch (application dependencies "
+               "too) and keeps the original tag. How many CVEs the new image clears is unknown until it is pulled and "
+               "scanned.")
+
+
+def _update_index(result: Item) -> tuple[dict[str, Item], dict[str, Item]]:
+    """``({short image id: update}, {tag: update})`` for images with a newer upstream image (``images list``)."""
+    by_id: dict[str, Item] = {}
+    by_tag: dict[str, Item] = {}
+    for i in common._items(result):
+        if not i.get("hasUpdate"):
+            continue
+        info = {k: v for k, v in {
+            "current_version": i.get("currentVersion"), "latest_version": i.get("latestVersion"),
+            "update_type": i.get("updateType"), "checked_at": i.get("checkedAt"),
+            "used_by": [str(u).lstrip("/") for u in i.get("usedBy") or [] if isinstance(u, str)],
+        }.items() if v not in (None, "", [])}
+        if isinstance(i.get("id"), str):
+            by_id[i["id"]] = info
+        for tag in i.get("tags") or []:
+            if isinstance(tag, str):
+                by_tag[tag] = info
+    return by_id, by_tag
+
+
+def _short_id(image_id: Any) -> str:
+    v = str(image_id or "")
+    return v.split(":", 1)[1][:12] if v.startswith("sha256:") else v[:12]
+
+
 class _Needle:
     """Case-insensitive "image reference contains" filter. Never put into a path or command."""
 
@@ -192,7 +225,24 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
     history_raw, history_more = fetch.pages(_env_path(env, "images/patches"),
                                             {"sort": "createdAt", "order": "desc"}, "patch history", PAGE)
 
+    images_r = common.run_ro(runner, ["images", "list", "--all"], env)
+    if not images_r.get("ok"):
+        fetch.warnings.append(f"update check unavailable: {common.error_of(images_r)}")
+    upd_id, upd_tag = _update_index(images_r) if images_r.get("ok") else ({}, {})
+
+    def update_of(image_id: Any, ref: Any) -> Item | None:
+        return upd_id.get(_short_id(image_id)) or upd_tag.get(str(ref or ""))
+
     targets = [_target(t) for t in targets_raw if needle.ok(t.get("imageRef"))]
+    for t in targets:
+        upd = update_of(t.get("image_id"), t.get("image"))
+        if upd:
+            t["update"] = upd
+            t["recommend"] = "update"
+            t["update_handoffs"] = [
+                common.handoff(f"Update {name}", ["containers", "update", name], env,
+                               self_target=common.is_self_container(runner.settings, name))
+                for name in (upd.get("used_by") or [])[:MAX_UPDATE_HANDOFFS]]
     targets.sort(key=lambda t: (-(t.get("fixable") or 0), str(t.get("image") or "").lower()))
     history = [_record(r) for r in history_raw if needle.ok(r.get("originalRef"), r.get("patchedRef"))]
 
@@ -209,6 +259,10 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
                 failures.append({"image": ref, "message": r.get("error")})
     failures = [f for f in failures if needle.ok(f.get("image"))]
     groups = patching.group_failures(failures)
+    for g in groups:
+        with_update = [i for i in g["images"] if upd_tag.get(i)]
+        if with_update:
+            g["with_update"] = with_update
 
     agents: list[Item] = []
     rows: list[Item] = []
@@ -238,6 +292,7 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
         settings=settings,
         counts={"targets": len(targets), "fixable": sum(t.get("fixable") or 0 for t in targets),
                 "local_only": sum(1 for t in targets if t.get("local_only")),
+                "update_instead": sum(1 for t in targets if t.get("update")),
                 "failures": len(failures), "deployments": len(rows),
                 "pending": by_status.get("pending", 0), "deployments_failed": by_status.get("failed", 0)},
         deployments_by_status=by_status,
@@ -249,6 +304,8 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
     if all_agents:
         payload["all_agents"] = True
         payload["agents"] = agents
+    if any(t.get("update") for t in targets):
+        payload["update_note"] = UPDATE_NOTE
     if not rows:
         payload["deployments_empty"] = _empty_reason(settings, all_agents, agents)
     prerequisites = _prerequisites(job, groups)
@@ -318,6 +375,8 @@ def render_text(p: Item) -> str:
             more = f" (+{g['more_images']} more)" if g.get("more_images") else ""
             lines.append(f"- {g['cause']} x{g['count']}: {g['label']}. {g['advice']} Images: "
                          f"{', '.join(g['images'])}{more}")
+            if g.get("with_update"):
+                lines.append(f"  A newer upstream image exists for: {', '.join(g['with_update'])} (update instead)")
     lines.append("Deployments (pending first):")
     for d in p["deployments"][:15]:
         agent = f"{d['agent']}: " if p.get("all_agents") else ""
@@ -337,9 +396,18 @@ def render_text(p: Item) -> str:
         lp = t.get("last_patch") or {}
         tail = f", last patch {lp.get('status')}" + (f" ({lp['cause']})" if lp.get("cause") else "") if lp else ""
         local = " local build" if t.get("local_only") else ""
-        lines.append(f"- {t.get('image')} {t.get('fixable')}/{t.get('total')} fixable{local}{tail}")
+        upd = t.get("update")
+        newer = ""
+        if upd:
+            ver = f" ({upd.get('current_version', '?')} -> {upd['latest_version']})" if upd.get("latest_version") else ""
+            newer = f"; UPDATE AVAILABLE{ver}, update instead of patching"
+        lines.append(f"- {t.get('image')} {t.get('fixable')}/{t.get('total')} fixable{local}{tail}{newer}")
+        for h in t.get("update_handoffs") or []:
+            lines.append(f"  {h['label']} [{h['approval']}]: {common.handoff_text(h)}")
     if not p["targets"]:
         lines.append("- none (no scanned image has a fixable CVE, or scanning is off)")
+    if p.get("update_note"):
+        lines.append(f"{c.get('update_instead', 0)} target(s) have a newer upstream image. {p['update_note']}")
     for h in p.get("handoffs") or []:
         lines.append(f"{h['label']} [{h['approval']}]: {common.handoff_text(h)}")
     if p.get("truncated"):

@@ -77,11 +77,28 @@ const APP = "arcane-patch-board";
     { key: "total", label: "Total", value: (t) => t.total || 0 },
     { key: "last", label: "Last patch", value: (t) => ((t.last_patch || {}).status || ""), render: (t) => lastCell(t) },
   ];
-  const targetTable = sortableTable(targetColumns, [], { key: (t) => String(t.image_id || t.image) });
+  const targetTable = sortableTable(targetColumns, [], { key: (t) => String(t.image_id || t.image), expand: targetDetail });
+
+  function targetDetail(t) {
+    const box = el("div");
+    const u = t.update;
+    if (u) {
+      box.append(el("div", "note", "A newer upstream image exists"
+        + (u.latest_version ? " (" + (u.current_version || "?") + " → " + u.latest_version + ")" : "")
+        + ". Update instead of patching: it usually clears more, and how many CVEs it clears shows after the new image is scanned."));
+      for (const h of t.update_handoffs || []) box.append(handoffBlock(h));
+    }
+    const lp = t.last_patch;
+    if (lp && lp.error) box.append(el("div", "error", (lp.cause || "error") + ": " + lp.error));
+    if (lp && lp.patched_ref) box.append(el("div", "sub", "Patched image: " + lp.patched_ref));
+    if (!box.childNodes.length) box.append(el("div", "sub", "Scanned " + (t.scanned_at || "?")));
+    return box;
+  }
 
   function lastCell(t) {
     const box = el("div", "chips");
     const lp = t.last_patch;
+    if (t.update) box.append(chip("update available", "warn"));
     if (t.local_only) box.append(chip("local build", "muted"));
     if (!lp) { box.append(chip("never patched", "muted")); return box; }
     box.append(chip(lp.status || "?", lp.status === "completed" ? "ok" : lp.status === "failed" ? "bad" : "info"));
@@ -147,6 +164,7 @@ const APP = "arcane-patch-board";
         chip(g.retryable ? "clears or retries" : "needs a change", g.retryable ? "ok" : "warn"));
       box.append(head, el("div", "note", g.advice));
       box.append(el("div", "sub", (g.images || []).join(", ") + (g.more_images ? " (+" + g.more_images + " more)" : "")));
+      if ((g.with_update || []).length) box.append(el("div", "note", "Newer upstream image (update instead): " + g.with_update.join(", ")));
       if (g.example) box.append(el("pre", "note", g.example));
       main.append(box);
     }
@@ -200,7 +218,11 @@ const APP = "arcane-patch-board";
     else if (tab === "targets") {
       const rows = (board.targets || []).filter((t) => matches(t.image));
       if (!rows.length) main.append(el("div", "empty", "No scanned image has a fixable CVE."));
-      else { targetTable.setRows(rows); main.append(targetTable.node); }
+      else {
+        if (board.update_note) main.append(el("div", "note", (board.counts || {}).update_instead + " target(s) have a newer upstream image. " + board.update_note));
+        targetTable.setRows(rows);
+        main.append(targetTable.node);
+      }
     } else if (tab === "history") {
       const rows = (board.history || []).filter((h) => matches(h.image, h.status, h.cause));
       if (!rows.length) main.append(el("div", "empty", "No patch runs yet."));

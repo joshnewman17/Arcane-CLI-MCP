@@ -183,9 +183,19 @@ ROUTES = {
 }
 
 
+IMAGES = {"data": [
+    {"id": "sha256:" + "a1" * 32, "repoTags": ["ghcr.io/mealie-recipes/mealie:nightly"], "usedBy": [{"name": "mealie"}],
+     "updateInfo": {"hasUpdate": True, "currentVersion": "nightly", "latestVersion": "nightly",
+                    "updateType": "digest", "checkTime": "2026-12-22T04:00:00Z"}},
+    {"id": "sha256:" + "b2" * 32, "repoTags": ["donetick/donetick:latest"], "usedBy": [{"name": "donetick"}],
+     "updateInfo": {"hasUpdate": True, "currentVersion": "v0.1.40", "latestVersion": "v0.1.41"}},
+    {"id": "sha256:" + "c3" * 32, "repoTags": ["opnsense-mcp-reimagined:main"], "updateInfo": {"hasUpdate": False}},
+]}
+
+
 @pytest.fixture
 def board(settings, runner, cli):  # noqa: F811
-    cli()
+    cli(responses={("images", "list"): (0, IMAGES, "")})
 
     def make(routes=None, **kw):
         seen = []
@@ -299,3 +309,20 @@ def test_board_unknown_env(board):
 def test_api_get_reaches_patch_endpoints(settings, path):
     api, _ = api_for(settings, {"/patches": {"data": []}, "/targets": {"data": []}})
     assert api.get(path, public=True)["ok"] is True
+
+
+def test_board_prefers_an_update_over_a_patch(board):
+    p, _ = board()
+    by = {t["image"]: t for t in p["targets"]}
+    mealie = by["ghcr.io/mealie-recipes/mealie:nightly"]
+    assert mealie["recommend"] == "update" and mealie["update"]["used_by"] == ["mealie"]
+    assert mealie["update_handoffs"][0]["args"] == ["containers", "update", "mealie"]
+    assert mealie["update_handoffs"][0]["approval"] == "routine"
+    assert "update" not in by["opnsense-mcp-reimagined:main"]
+    assert p["counts"]["update_instead"] == 1 and "unknown until it is pulled and scanned" in p["update_note"]
+    # A failed image with a newer upstream image says so in its group.
+    lag = next(g for g in p["failure_groups"] if g["cause"] == "repo_lag")
+    assert lag["with_update"] == ["donetick/donetick:latest"]
+    text = patches.render_text(p)
+    assert "UPDATE AVAILABLE" in text and 'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}' in text
+    assert "A newer upstream image exists for: donetick/donetick:latest" in text
