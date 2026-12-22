@@ -347,3 +347,25 @@ def test_page_referrer_policy_keeps_origin_header():
     from arcane_mcp.envfill import PAGE_HEADERS, page
     assert PAGE_HEADERS["Referrer-Policy"] == "same-origin"
     assert "no-referrer" not in page("t", "<p>x</p>")
+
+
+async def test_dual_mode_bearer_callers_get_no_secret_link(setup):
+    """In dual mode /env-entry/ pages need the Access login, so a link bound to token:<label> could never be
+    opened: a bearer caller is pointed to the Arcane UI instead, and an Access caller still gets the page."""
+    from arcane_mcp.access import AccessVerifier
+
+    from .test_access import AUD, JWK, TEAM, FakeJwks, token
+    from .test_server import mcp_client, serving
+
+    server, _, stream, settings = setup(public_url=PUBLIC, access_team_domain=TEAM, access_aud=AUD,
+                                        auth_token_with_access=True, auth_token_user="hermes")
+    app = http_app(settings, server, verifier=AccessVerifier(TEAM, AUD, fetch_jwks=FakeJwks(JWK)))
+    bearer_cb, access_cb = Answers(("accept", None)), Answers(("accept", None))
+    async with serving(app):
+        async with mcp_client(app, {"Authorization": f"Bearer {MCP_TOKEN}"}, elicitation_callback=bearer_cb) as c:
+            r = (await c.call_tool("arcane_env_fill", {"project": "app", "kind": "secrets"})).structured_content
+        async with mcp_client(app, {"Cf-Access-Jwt-Assertion": token()}, elicitation_callback=access_cb) as c:
+            a = (await c.call_tool("arcane_env_fill", {"project": "app", "kind": "secrets"})).structured_content
+    assert bearer_cb.seen == [] and r["ok"] is False and r["needs_user"] is True and r["fill_in_ui"]
+    (asked,) = access_cb.seen
+    assert isinstance(asked, t.ElicitRequestURLParams) and a.get("pending")

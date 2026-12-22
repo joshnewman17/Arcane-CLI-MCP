@@ -36,6 +36,7 @@ from typing import Any
 
 import yaml
 
+from .caller import effective_readonly
 from . import hostsafety
 from .api import ApiClient
 from .audit import REDACTED, AuditLog, Redactor
@@ -348,7 +349,7 @@ class ComposeEditor:
         started = time.monotonic()
         audit: dict[str, Any] = {"tool": "arcane_project_compose", "action": "write", "project": project,
                                  "env_id": env_id, "confirm": confirm}
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self.audit.record(**audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True,
                     "error": "Editing compose files is not permitted: the server is in read-only mode."}
@@ -427,7 +428,7 @@ class ComposeEditor:
         started = time.monotonic()
         audit: dict[str, Any] = {"tool": "arcane_project_create", "action": "create", "project": project,
                                  "env_id": env_id, "confirm": confirm, **(audit_extra or {})}
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self.audit.record(**audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True,
                     "error": "Creating projects is not permitted: the server is in read-only mode."}

@@ -34,6 +34,7 @@ from typing import Any
 
 import yaml
 
+from .caller import effective_readonly
 from . import compact, policy
 from .audit import REDACTED, AuditLog, Redactor
 from .cli import CliRunner, clean_error, parse_json, tail
@@ -269,7 +270,7 @@ class TemplateManager:
         action = "update" if template is not None else "create"
         audit: dict[str, Any] = {"tool": "arcane_template_save", "action": action, "template": template or name,
                                  "confirm": confirm}
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self.audit.record(**audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True,
                     "error": "Saving templates is not permitted: the server is in read-only mode."}
@@ -364,7 +365,7 @@ class TemplateManager:
                confirm: bool = False) -> dict[str, Any]:
         audit: dict[str, Any] = {"tool": "arcane_template_deploy", "action": "create", "template": template,
                                  "project": project, "env_id": env_id, "confirm": confirm}
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self.audit.record(**audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True,
                     "error": "Creating projects is not permitted: the server is in read-only mode."}

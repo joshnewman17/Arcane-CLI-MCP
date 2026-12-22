@@ -46,6 +46,7 @@ from typing import Any
 
 import yaml
 
+from .caller import effective_readonly
 from . import hostsafety
 from .audit import REDACTED, AuditLog, Redactor
 from .cli import CliRunner, clean_error, parse_json
@@ -376,7 +377,7 @@ class EnvTools:
         audit: dict[str, Any] = {"tool": "arcane_env_copy", "action": "copy", "source": source, "target": target,
                                  "env_id": env_id, "confirm": confirm}
         secrets: list[str] = []
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self._record(secrets, **audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True, "error": "Copying env values is not permitted: the server is in "
                                                            "read-only mode."}
@@ -567,7 +568,7 @@ class EnvTools:
         audit: dict[str, Any] = {"tool": "arcane_container_convert", "action": "convert", "container": container,
                                  "project": project, "env_id": env_id, "confirm": confirm}
         secrets: list[str] = []
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self._record(secrets, **audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True, "error": "Converting containers is not permitted: the server is "
                                                            "in read-only mode."}
@@ -674,7 +675,7 @@ class EnvTools:
         audit: dict[str, Any] = {"tool": "arcane_container_cutover", "action": "rollback" if rollback else "cutover",
                                  "container": container, "project": project, "env_id": env_id, "confirm": confirm}
         secrets: list[str] = []
-        if self.settings.readonly:
+        if effective_readonly(self.settings):
             self._record(secrets, **audit, outcome="blocked", reason="read-only mode")
             return {"ok": False, "blocked": True, "error": "Cutover is not permitted: the server is in read-only "
                                                            "mode."}

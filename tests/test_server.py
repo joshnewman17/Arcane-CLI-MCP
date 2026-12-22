@@ -1,18 +1,28 @@
 """End-to-end: real MCP client -> server -> subprocess -> fake arcane-cli script."""
 
+import contextlib
+import io
 import json
 import os
 import sys
 from pathlib import Path
 
 import httpx
+import httpx2
+import mcp_types as mt
 import pytest
 from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 
+from arcane_mcp.access import AccessVerifier
+from arcane_mcp.caller import AUTH_HEADER, READONLY_HEADER, USER_HEADER
 from arcane_mcp.config import write_cli_config
+from arcane_mcp.envfill import ENTRY_PATH
 from arcane_mcp.server import build_server, http_app
 
 from .conftest import API_KEY, FAKE_CLI, MCP_TOKEN, make_settings
+from .test_access import AUD, JWK, OTHER_KEY, TEAM, FakeJwks, token
+from .test_tasks import TasksClient, hold
 
 pytestmark = pytest.mark.anyio
 
@@ -253,3 +263,180 @@ def test_stdio_entrypoint_smoke(tmp_path):
     assert "local" in json.dumps(result)
     assert '"tool":"arcane_run"' in stderr
     assert API_KEY not in json.dumps(lines) + stdout_rest + stderr
+
+
+# --- Dual mode: Cloudflare Access JWT or a LAN bearer token (MCP_AUTH_TOKEN_WITH_ACCESS) --------------
+
+PING = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+RAW = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+BEARER = {"Authorization": f"Bearer {MCP_TOKEN}"}
+COMPOSE = "services:\n  web:\n    image: nginx:1.27\n"
+
+
+def dual_app(tmp_path, *, dual=True, token_readonly=False, **overrides):
+    wrapper = tmp_path / "arcane-cli"
+    wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{FAKE_CLI}' \"$@\"\n")
+    wrapper.chmod(0o755)
+    settings = make_settings(tmp_path, cli_path=str(wrapper), max_output_chars=4000, access_team_domain=TEAM,
+                             access_aud=AUD, auth_token_with_access=dual, auth_token_user="hermes",
+                             auth_token_readonly=token_readonly, **overrides)
+    write_cli_config(settings)
+    stream = io.StringIO()
+    app = http_app(settings, build_server(settings, audit_stream=stream),
+                   verifier=AccessVerifier(TEAM, AUD, fetch_jwks=FakeJwks(JWK)))
+    return app, stream, settings
+
+
+@contextlib.asynccontextmanager
+async def raw_client(app):
+    inner = app.app
+    async with inner.router.lifespan_context(inner), \
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+
+
+def serving(app):
+    """The app's lifespan (its session manager can start only once per app, so wrap every client in one)."""
+    return app.app.router.lifespan_context(app.app)
+
+
+@contextlib.asynccontextmanager
+async def mcp_client(app, headers, **client_kw):
+    """A real MCP client over Streamable HTTP, through the auth middleware, with the given request headers."""
+    http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test", headers=headers)
+    async with http, Client(streamable_http_client("http://test/mcp", http_client=http), **client_kw) as c:
+        yield c
+
+
+def audited(stream, tool="arcane_run") -> list[dict]:
+    return [e for e in (json.loads(line) for line in stream.getvalue().splitlines() if line.strip())
+            if e.get("tool") == tool]
+
+
+JWT = lambda **kw: {"Cf-Access-Jwt-Assertion": token(**kw)}  # noqa: E731
+
+
+async def test_access_mode_still_rejects_bearer_without_the_flag(tmp_path):
+    app, _, _ = dual_app(tmp_path, dual=False)
+    async with raw_client(app) as client:
+        assert (await client.post("/mcp", json=PING, headers={**RAW, **BEARER})).status_code == 401
+        assert (await client.post("/mcp", json=PING, headers={**RAW, **JWT()})).status_code != 401
+
+
+async def test_dual_mode_rejects_wrong_missing_and_mixed_credentials(tmp_path):
+    app, _, _ = dual_app(tmp_path)
+    async with raw_client(app) as client:
+        assert (await client.post("/mcp", json=PING, headers=RAW)).status_code == 401
+        wrong = await client.post("/mcp", json=PING, headers={**RAW, "Authorization": "Bearer " + "x" * 32})
+        assert wrong.status_code == 401 and "bearer" in wrong.headers["www-authenticate"].lower()
+        # A bad JWT never falls back to the bearer token, even a valid one; nor does an empty Access header.
+        forged = {**RAW, **BEARER, "Cf-Access-Jwt-Assertion": token(key=OTHER_KEY)}
+        assert (await client.post("/mcp", json=PING, headers=forged)).status_code == 401
+        expired = {**RAW, **BEARER, **JWT(exp=1)}
+        assert (await client.post("/mcp", json=PING, headers=expired)).status_code == 401
+        empty = {**RAW, **BEARER, "Cf-Access-Jwt-Assertion": ""}
+        assert (await client.post("/mcp", json=PING, headers=empty)).status_code == 401
+        assert (await client.post("/mcp", json=PING, headers={**RAW, **BEARER})).status_code != 401
+        assert (await client.post("/mcp", json=PING, headers={**RAW, **JWT()})).status_code != 401
+        assert (await client.get("/healthz")).status_code == 200
+
+
+async def test_dual_mode_attributes_each_path_and_strips_spoofed_headers(tmp_path):
+    app, stream, _ = dual_app(tmp_path)
+    spoof = {USER_HEADER: "attacker@example.com", AUTH_HEADER: "access", READONLY_HEADER: "1",
+             "X-Arcane-Cli-Mcp-Other": "x"}
+    async with serving(app):
+        async with mcp_client(app, {**JWT(), **spoof}) as c:
+            r = await c.call_tool("arcane_run", {"args": ["projects", "destroy", "x"]})
+            assert r.structured_content["needs_confirmation"] is True  # the spoofed read-only flag was dropped
+        async with mcp_client(app, {**BEARER, **spoof}) as c:
+            r = await c.call_tool("arcane_run", {"args": ["projects", "destroy", "x"]})
+            assert r.structured_content["needs_confirmation"] is True
+        users = [e.get("user") for e in audited(stream)]
+        assert users == ["user@example.com", "token:hermes"]
+        assert "attacker@example.com" not in stream.getvalue()
+
+
+async def test_bearer_readonly_refuses_writes_while_jwt_callers_keep_their_mode(tmp_path):
+    app, stream, settings = dual_app(tmp_path, token_readonly=True)
+    destroy = {"args": ["projects", "destroy", "x"], "confirm": True}
+    # A client can't switch read-only off again: its own copy of the marker is stripped.
+    async with serving(app):
+        async with mcp_client(app, {**BEARER, READONLY_HEADER: "0"}) as c:
+            r = (await c.call_tool("arcane_run", destroy)).structured_content
+            assert r["blocked"] is True and "read-only" in r["error"] and "MCP_AUTH_TOKEN_READONLY" in r["error"]
+            assert "ARCANE_MCP_READONLY" not in r["error"]
+            listed = (await c.call_tool("arcane_run", {"args": ["containers", "list"]})).structured_content
+            assert listed["ok"] is True  # reads still work
+            w = (await c.call_tool("arcane_project_compose", {"project": "stack", "compose": COMPOSE,
+                                                              "confirm": True})).structured_content
+            assert w["blocked"] is True and "read-only" in w["error"]
+            seq = (await c.call_tool("arcane_update_sequence", {"items": ["web"], "confirm": True})).structured_content
+            assert seq["ok"] is False and "read-only" in seq["error"]
+        assert not any("destroy" in call["argv"] for call in calls(settings))
+        async with mcp_client(app, JWT()) as c:
+            asked = (await c.call_tool("arcane_run", {"args": ["projects", "destroy", "x"]})).structured_content
+            assert asked["needs_confirmation"] is True
+            done = (await c.call_tool("arcane_run", destroy)).structured_content
+            assert done["ok"] is True
+            w = (await c.call_tool("arcane_project_compose", {"project": "stack", "compose": COMPOSE})
+                 ).structured_content
+            assert "read-only" not in json.dumps(w)
+        assert any("destroy" in call["argv"] for call in calls(settings))
+        assert [e["user"] for e in audited(stream) if e.get("outcome") == "blocked"] == ["token:hermes"]
+
+
+async def test_bearer_readonly_holds_on_the_background_task_path(tmp_path):
+    app, _, settings = dual_app(tmp_path, token_readonly=True)
+    redeploy = {"args": ["projects", "redeploy", "stack"], "confirm": True}
+    ext = TasksClient()
+    async with serving(app):
+        async with mcp_client(app, BEARER, extensions=[ext]) as c:
+            r = (await c.call_tool("arcane_run", redeploy)).structured_content
+            assert r["blocked"] is True and "read-only" in r["error"]
+            b = (await c.call_tool("arcane_image_build", {"dockerfile": "FROM alpine\n", "tags": ["x:1"],
+                                                          "confirm": True})).structured_content
+            assert b["blocked"] is True and "read-only" in b["error"]
+        assert ext.created == [] and not any("redeploy" in call["argv"] for call in calls(settings))
+        # The same call from an Access caller does become a background task over this transport.
+        ext = TasksClient()
+        gate = hold(settings)
+        async with mcp_client(app, JWT(), extensions=[ext]) as c:
+            await c.call_tool("arcane_run", redeploy)
+            gate.unlink()
+        assert len(ext.created) == 1
+
+
+async def test_bearer_readonly_never_gets_an_approval_form(tmp_path):
+    app, _, settings = dual_app(tmp_path, token_readonly=True, approval_forms="auto")
+    asked: list[object] = []
+
+    async def form(context, params):
+        asked.append(params)
+        return mt.ElicitResult(action="accept", content={"approve": True})
+
+    async with serving(app):
+        async with mcp_client(app, BEARER, elicitation_callback=form) as c:
+            r = (await c.call_tool("arcane_run", {"args": ["system", "prune"], "confirm": True})).structured_content
+        assert r["blocked"] is True and asked == [] and not any("prune" in call["argv"] for call in calls(settings))
+        async with mcp_client(app, JWT(), elicitation_callback=form) as c:
+            r = (await c.call_tool("arcane_run", {"args": ["system", "prune"], "confirm": True})).structured_content
+        assert len(asked) == 1 and r["ok"] is True
+
+
+async def test_env_entry_pages_need_the_access_login_in_dual_mode(tmp_path):
+    app, _, _ = dual_app(tmp_path, public_url="https://mcp.example.com")
+    path = ENTRY_PATH + "x" * 43
+    async with raw_client(app) as client:
+        assert (await client.get(path)).status_code == 401  # bearer mode would show the page (410: no such link)
+        assert (await client.get(path, headers=BEARER)).status_code == 401
+        assert (await client.get(path, headers=JWT())).status_code == 410
+
+
+async def test_bearer_mode_is_unchanged_by_the_dual_settings(e2e):
+    settings, server = e2e
+    app = http_app(settings, server)
+    async with raw_client(app) as client:
+        assert (await client.post("/mcp", json=PING, headers={**RAW, **BEARER})).status_code != 401
+        assert (await client.post("/mcp", json=PING, headers=RAW)).status_code == 401
+        assert (await client.get(ENTRY_PATH + "x" * 43)).status_code != 401  # still the link's own capability

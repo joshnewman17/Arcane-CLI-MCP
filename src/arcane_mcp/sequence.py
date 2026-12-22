@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .caller import effective_readonly, readonly_cause
 from . import tasks as tasks_mod
 from .audit import AuditLog
 from .cli import CliRunner
@@ -74,8 +75,9 @@ class UpdateSequence:
             return {"ok": False, "error": "items must be a non-empty list of container or project names"}
         if len(names) > MAX_ITEMS:
             return {"ok": False, "error": f"at most {MAX_ITEMS} items per sequence"}
-        if self.runner.settings.readonly:
-            return {"ok": False, "error": "This server is read-only (ARCANE_MCP_READONLY=true)."}
+        if effective_readonly(self.runner.settings):
+            return {"ok": False,
+                    "error": f"This server is read-only ({readonly_cause(self.runner.settings)})."}
         board = updates.collect(self.runner, env_id)
         if not board.get("ok") and "items" not in board:
             return {"ok": False, "error": board.get("error") or "could not read pending updates"}

@@ -75,6 +75,12 @@ class Settings:
     allow_no_auth: bool = False
     access_team_domain: str | None = None
     access_aud: str | None = None
+    # Dual mode: in Access mode, also accept the bearer token on requests that carry no Access header (e.g. an
+    # agent on the LAN calling the container directly). Bearer calls are attributed to token:<auth_token_user>
+    # and, with auth_token_readonly, run read-only whatever `readonly` says.
+    auth_token_with_access: bool = False
+    auth_token_user: str = "bearer-token"
+    auth_token_readonly: bool = False
     # The MCP server's own deployment, so mutating commands can't restart it mid-call.
     self_project: str | None = "arcane-cli-mcp"
     self_containers: tuple[str, ...] = ("arcane-cli-mcp", "arcane-cli-mcp-tunnel")
@@ -126,6 +132,11 @@ class Settings:
         return bool(self.access_team_domain and self.access_aud)
 
     @property
+    def dual_auth(self) -> bool:
+        """Access mode that also accepts MCP_AUTH_TOKEN on requests without an Access header."""
+        return self.access_enabled and self.auth_token_with_access and bool(self.auth_token)
+
+    @property
     def cli_config_path(self) -> Path:
         return self.state_dir / "arcanecli.yml"
 
@@ -173,7 +184,27 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         raise ConfigError("set both CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or neither")
 
     auth_token = env.get("MCP_AUTH_TOKEN", "").strip() or None
-    if auth_token and not (team and aud):
+    with_access = _bool(env.get("MCP_AUTH_TOKEN_WITH_ACCESS"))
+    token_user_raw = env.get("MCP_AUTH_TOKEN_USER", "").strip()
+    token_user = token_user_raw or "bearer-token"
+    token_readonly = _bool(env.get("MCP_AUTH_TOKEN_READONLY"))
+    if with_access:
+        if not (team and aud):
+            raise ConfigError("MCP_AUTH_TOKEN_WITH_ACCESS=true needs Cloudflare Access mode "
+                              "(CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD); without Access, MCP_AUTH_TOKEN alone is "
+                              "already the bearer mode")
+        if not auth_token:
+            raise ConfigError("MCP_AUTH_TOKEN_WITH_ACCESS=true needs MCP_AUTH_TOKEN "
+                              "(generate one with: openssl rand -hex 32)")
+    elif token_user_raw or token_readonly:
+        logging.getLogger("arcane_mcp").warning(
+            "MCP_AUTH_TOKEN_USER / MCP_AUTH_TOKEN_READONLY only apply with MCP_AUTH_TOKEN_WITH_ACCESS=true "
+            "and are ignored (for a read-only server use ARCANE_MCP_READONLY=true)")
+    if with_access and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", token_user):
+        raise ConfigError("MCP_AUTH_TOKEN_USER must be 1-64 letters, digits, dots, dashes or underscores "
+                          "(for example hermes)")
+    # The token is the credential in bearer mode and on dual mode's bearer path, so it has to be a real one.
+    if auth_token and (not (team and aud) or with_access):
         if auth_token.lower() in _PLACEHOLDER_TOKENS or "replace" in auth_token.lower():
             raise ConfigError("MCP_AUTH_TOKEN is still the example placeholder; generate one with: openssl rand -hex 32")
         if len(auth_token) < MIN_AUTH_TOKEN_CHARS:
@@ -229,6 +260,9 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         verify_tls=_bool(env.get("ARCANE_VERIFY_TLS"), default=True),
         access_team_domain=team,
         access_aud=aud,
+        auth_token_with_access=with_access,
+        auth_token_user=token_user,
+        auth_token_readonly=token_readonly and with_access,
         self_project=env.get("SELF_PROJECT", "arcane-cli-mcp").strip() or None,
         self_containers=tuple(
             c.strip() for c in env.get("SELF_CONTAINERS", "arcane-cli-mcp,arcane-cli-mcp-tunnel").split(",") if c.strip()

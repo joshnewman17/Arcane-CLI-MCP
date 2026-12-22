@@ -42,6 +42,7 @@ from typing import Any
 
 import yaml
 
+from .caller import effective_readonly
 from . import hostsafety
 from .api import ApiClient
 from .audit import REDACTED, AuditLog, Redactor
@@ -219,7 +220,7 @@ class InlineTools:
     # -- helpers -------------------------------------------------------------------------------
 
     def _readonly(self, audit: dict[str, Any], what: str) -> dict[str, Any] | None:
-        if not self.settings.readonly:
+        if not effective_readonly(self.settings):
             return None
         self.audit.record(**audit, outcome="blocked", reason="read-only mode")
         return {"ok": False, "blocked": True, "error": f"{what} is not permitted: the server is in read-only mode."}

@@ -233,7 +233,10 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `ARCANE_DEFAULT_ENV` | Default environment id | `0` |
 | `MCP_HOST` / `MCP_PORT` | Listen address | `0.0.0.0` / `8080` |
 | `MCP_PATH` | MCP endpoint path | `/mcp` |
-| `MCP_AUTH_TOKEN` | Required `Authorization: Bearer` token, at least 24 characters (the `.env.example` placeholder is refused). Ignored in Cloudflare Access mode. In HTTP mode the server won't start unless this or Cloudflare Access is set. | – |
+| `MCP_AUTH_TOKEN` | Required `Authorization: Bearer` token, at least 24 characters (the `.env.example` placeholder is refused). In Cloudflare Access mode it is ignored unless `MCP_AUTH_TOKEN_WITH_ACCESS=true` (see [dual mode](#access--lan-bearer-dual-mode)). In HTTP mode the server won't start unless this or Cloudflare Access is set. | – |
+| `MCP_AUTH_TOKEN_WITH_ACCESS` | Dual mode: in Cloudflare Access mode, also accept `Authorization: Bearer <MCP_AUTH_TOKEN>` on requests that carry **no** Access header (a request with a bad Access JWT is still refused). Needs Access and `MCP_AUTH_TOKEN`; the token gets the same length and placeholder checks as in bearer mode | `false` |
+| `MCP_AUTH_TOKEN_USER` | Dual mode: label for bearer callers, recorded as `user` = `token:<label>` in the audit log (letters, digits, `.`, `_`, `-`) | `bearer-token` |
+| `MCP_AUTH_TOKEN_READONLY` | Dual mode: bearer callers run in read-only mode; Access callers keep whatever `ARCANE_MCP_READONLY` says | `false` |
 | `ALLOW_NO_AUTH` | Start in HTTP mode with no authentication (only behind something that already authenticates every request) | `false` |
 | `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` | Cloudflare Access mode: every MCP request must carry a valid `Cf-Access-Jwt-Assertion` JWT for this team and application AUD tag (see [Connect Claude](#claudeai-custom-connector)). Set both or neither. | – |
 | `ARCANE_MCP_READONLY` | Only allow read-only commands | `false` |
@@ -452,6 +455,34 @@ Authentication has two modes:
 
 Never expose this server to the internet without one of these. It can stop and delete your containers.
 
+#### Access + LAN bearer (dual mode)
+
+Access mode normally ignores `MCP_AUTH_TOKEN`. To keep claude.ai on Cloudflare Access and also let an agent on
+your own network (for example a self-hosted agent on another Docker host) call the container directly, set
+`MCP_AUTH_TOKEN_WITH_ACCESS=true` next to `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` and `MCP_AUTH_TOKEN`:
+
+| Request | Result |
+|---|---|
+| Valid `Cf-Access-Jwt-Assertion` | Accepted, audited as the Access email (as in Access mode) |
+| Invalid, expired or empty `Cf-Access-Jwt-Assertion`, with or without a bearer token | 401: there is no fallback to the token |
+| No Access header, valid `Authorization: Bearer <MCP_AUTH_TOKEN>` | Accepted, audited as `token:<MCP_AUTH_TOKEN_USER>` |
+| No Access header, wrong or missing bearer token | 401 |
+| `/env-entry/` secret page | Needs the Access login, as in Access mode; bearer callers get no secret links and are pointed to the Arcane UI |
+| `/healthz` | Unauthenticated, as always |
+
+- **On the LAN path the token is the only protection.** Internet traffic still has to pass Cloudflare Access at
+  the edge, but anything that can reach the container's port with the token has full use of the server. Keep the
+  port off the internet, generate the token with `openssl rand -hex 32`, and limit who can reach the port.
+- **For agents, set `MCP_AUTH_TOKEN_READONLY=true`** so bearer calls can only read (every write tool, `arcane_run`
+  writes, background tasks and approval forms included), and consider a separate, more limited Arcane API key
+  for the deployment the agent uses. The Arcane role stays the real boundary.
+- **Telling callers apart.** Every audit entry carries `user`: the Access email for people, `token:hermes` (with
+  `MCP_AUTH_TOKEN_USER=hermes`) for the agent. Background tasks are bound to that same value.
+- Clients can't claim an identity or switch read-only mode off: the server strips every `x-arcane-cli-mcp-*`
+  header from incoming requests and sets its own after checking the credential.
+
+Point the agent at `http://<host>:8080/mcp` with the header `Authorization: Bearer <token>`.
+
 ### Interactive screens (MCP Apps)
 
 Five tools carry an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) view, each a
@@ -514,7 +545,8 @@ Arcane may still finish work it had already started on its side, and the task sa
 client without the extension and older protocol versions keep the synchronous answer.
 
 Tasks are bound to the caller: in Cloudflare Access mode a task id only answers for the verified email that
-started it (anyone else gets "unknown task"); with a bearer token there is one caller. Task records live in
+started it (anyone else gets "unknown task"); with a bearer token there is one caller (in dual mode,
+`token:<MCP_AUTH_TOKEN_USER>`). Task records live in
 `tasks.sqlite3` under `ARCANE_MCP_STATE_DIR` (mode 0600) and expire after `TASKS_TTL_S`. If the server restarts
 mid-job (for example, it redeployed itself with `allow_self`), the task reports that its result was lost
 instead of hanging. At most four tasks run at once; a fifth long call runs synchronously.
