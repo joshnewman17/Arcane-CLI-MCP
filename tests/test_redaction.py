@@ -201,3 +201,72 @@ def test_plain_variable_values_and_flag_lookalikes_are_kept():
         ["variables", "create", "--key", "K", "--value", "v1"]
     assert redact_argv(["admin", "federated", "create", "--token-ttl", "600"])[-1] == "600"
     assert redact_argv(["variables", "create", "--value", "v", "--secret=false"])[-2] == "v"
+
+
+# -- dual-auth settings and quoted values (credential-named keys whose values are not credentials) -----------
+
+DUAL_COMPOSE = f"""\
+services:
+  arcane-cli-mcp:
+    image: ghcr.io/joshnewman17/arcane-cli-mcp:latest
+    environment:
+      MCP_AUTH_TOKEN: "{BEARER}"
+      MCP_AUTH_TOKEN_WITH_ACCESS: "true"
+      MCP_AUTH_TOKEN_USER: hermes
+      MCP_AUTH_TOKEN_READONLY: "true"
+      ARCANE_API_KEY: ${{ARCANE_API_KEY:?required}}
+      TUNNEL_TOKEN: '{QUERY_TOKEN}'
+      - "SESSION_SECRET={PG_PW}"
+"""
+
+
+@pytest.mark.parametrize("text,expected", [
+    ('MCP_AUTH_TOKEN_WITH_ACCESS: "true"', 'MCP_AUTH_TOKEN_WITH_ACCESS: "true"'),
+    ("MCP_AUTH_TOKEN_USER: hermes", "MCP_AUTH_TOKEN_USER: hermes"),
+    ("MCP_AUTH_TOKEN_USER=hermes", "MCP_AUTH_TOKEN_USER=hermes"),
+    ("- MCP_AUTH_TOKEN_READONLY=true", "- MCP_AUTH_TOKEN_READONLY=true"),
+    ("GITHUB_TOKEN_ENABLED: 'false'", "GITHUB_TOKEN_ENABLED: 'false'"),
+    # Real credentials stay hidden, with the quotes balanced (the opening quote used to be eaten).
+    (f'MCP_AUTH_TOKEN: "{BEARER}"', f'MCP_AUTH_TOKEN: "{REDACTED}"'),
+    (f"MCP_AUTH_TOKEN: {BEARER}", f"MCP_AUTH_TOKEN: {REDACTED}"),
+    (f"TUNNEL_TOKEN: '{QUERY_TOKEN}'", f"TUNNEL_TOKEN: '{REDACTED}'"),
+    (f'- "API_KEY={QUERY_TOKEN}"', f'- "API_KEY={REDACTED}"'),
+    (f'export DB_PASSWORD="{PG_PW} x"', f'export DB_PASSWORD="{REDACTED}"'),
+    # A short label under any other credential name is still a credential: only the named settings are exempt.
+    ("ADMIN_TOKEN_USER: hermes", f"ADMIN_TOKEN_USER: {REDACTED}"),
+    ("DB_PASSWORD: hunter2", f"DB_PASSWORD: {REDACTED}"),
+    ("API_KEY: 1", f"API_KEY: {REDACTED}"),
+])
+def test_env_line_values(text, expected):
+    assert Redactor().text(text) == expected
+
+
+@pytest.mark.parametrize("text", ['API_KEY: "${API_KEY}"', "X_TOKEN: ''", 'X_TOKEN: ""'])
+def test_quoted_placeholders_and_empty_values_untouched(text):
+    assert Redactor().text(text) == text
+
+
+def test_dual_auth_settings_readable_in_compose(settings, monkeypatch):
+    redactor = Redactor([BEARER])
+    audit = AuditLog(None, redactor, io.StringIO())
+    monkeypatch.setattr(cli_mod.subprocess, "run", lambda argv, **kw: SimpleNamespace(
+        returncode=0, stderr="", stdout=json.dumps({"data": {"id": "p1", "name": "arcane-cli-mcp"}})))
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": {
+        "composeFileName": "compose.yaml", "composeContent": DUAL_COMPOSE}}))
+    ed = ComposeEditor(cli_mod.CliRunner(settings, redactor, audit),
+                       ApiClient(settings, redactor, audit, transport=transport), redactor, audit)
+    compose = ed.read("arcane-cli-mcp")["compose"]
+    assert_clean(compose)
+    for line in ('MCP_AUTH_TOKEN_WITH_ACCESS: "true"', "MCP_AUTH_TOKEN_USER: hermes",
+                 'MCP_AUTH_TOKEN_READONLY: "true"', "ARCANE_API_KEY: ${ARCANE_API_KEY:?required}",
+                 f'MCP_AUTH_TOKEN: "{REDACTED}"', f"TUNNEL_TOKEN: '{REDACTED}'", f'- "SESSION_SECRET={REDACTED}"'):
+        assert line in compose, line
+
+
+def test_variable_pairs_follow_the_same_exemptions():
+    r = Redactor()
+    out = r.obj([{"key": "MCP_AUTH_TOKEN_USER", "value": "hermes"},
+                 {"key": "MCP_AUTH_TOKEN_READONLY", "value": "true"},
+                 {"key": "MCP_AUTH_TOKEN", "value": BEARER},
+                 {"key": "ADMIN_TOKEN_USER", "value": "hermes"}])
+    assert [v["value"] for v in out] == ["hermes", "true", REDACTED, REDACTED]

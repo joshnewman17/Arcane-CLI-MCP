@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane image patching</title>
+<!--
+  MCP App view for the arcane_patch_board tool. Read-only: the only tool it ever calls is
+  arcane_patch_board itself (Refresh, "All agents" and the image filter). The one command it shows
+  (run the patch job) is a hand-off to copy, never run. Deployment decisions are listed, not made here.
+  Everything from Arcane is rendered with textContent, and nothing is loaded from the network.
+-->
+<style>/*@shared-css*/</style>
+<style>
+  h2 { font-size: 14px; margin: 16px 0 6px; font-weight: 600; }
+  .group { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin: 8px 0; }
+  .group .title { font-weight: 600; }
+  select.filter { max-width: 220px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Image patching</h1>
+  <span class="stamp" id="stamp"></span>
+  <button id="refresh" type="button" hidden>Refresh</button>
+  <button id="expand" type="button" hidden>Expand</button>
+</header>
+<div class="controls" id="controls"></div>
+<main id="board"><div class="empty waiting">Waiting for data…</div></main>
+<script>/*@shared-js*/</script>
+<script>
+const TOOL = "arcane_patch_board";
+const APP = "arcane-patch-board";
+(() => {
+  "use strict";
+  let board = null;
+  let tab = "overview";
+  let needle = "";
+  let agentFilter = "";
+  let statusFilter = "";
+  const MODES = { patch_only: "Patch only", require_approval: "Require approval", deploy_automatically: "Deploy automatically" };
+  const STATUS_CHIP = { pending: "warn", failed: "bad", deployed: "ok", rejected: "muted", rolled_back: "muted" };
+
+  function args(extra) {
+    const a = {};
+    if (board && board.env_id) a.env_id = String(board.env_id);
+    if (board && board.filter && board.filter.image) a.image = String(board.filter.image);
+    if (board && board.all_agents) a.all_agents = true;
+    return Object.assign(a, extra || {});
+  }
+
+  const deploymentColumns = [
+    { key: "agent", label: "Agent", value: (d) => d.agent || "" },
+    { key: "workload", label: "Workload", value: (d) => d.workload || "" },
+    { key: "previous", label: "Previous image", value: (d) => d.previous || "" },
+    { key: "target", label: "Target image", value: (d) => d.target || "" },
+    { key: "status", label: "Status", value: (d) => d.status || "",
+      render: (d) => chip(String(d.status || "?").replace("_", " "), STATUS_CHIP[d.status] || "info") },
+  ];
+  const deploymentTable = sortableTable(deploymentColumns, [], { key: (d) => String(d.id), expand: deploymentDetail });
+
+  function deploymentDetail(d) {
+    const box = el("div");
+    if (d.error) box.append(el("div", "error", d.error));
+    if (d.source) box.append(el("div", "sub", "Source image: " + d.source));
+    if (d.rollback_ref) box.append(el("div", "sub", "Rollback image: " + d.rollback_ref));
+    box.append(el("div", "sub", "Deployment id: " + d.id));
+    box.append(el("div", "note", (d.actions || []).length
+      ? "Arcane accepts: " + d.actions.join(", ") + ". Decide in Arcane (Security > Deployments) or ask Claude."
+      : "No decision applies in this state."));
+    return box;
+  }
+
+  const targetColumns = [
+    { key: "image", label: "Image", value: (t) => t.image || "" },
+    { key: "fixable", label: "Fixable", value: (t) => t.fixable || 0 },
+    { key: "total", label: "Total", value: (t) => t.total || 0 },
+    { key: "last", label: "Last patch", value: (t) => ((t.last_patch || {}).status || ""), render: (t) => lastCell(t) },
+  ];
+  const targetTable = sortableTable(targetColumns, [], { key: (t) => String(t.image_id || t.image), expand: targetDetail });
+
+  function targetDetail(t) {
+    const box = el("div");
+    const u = t.update;
+    if (u) {
+      box.append(el("div", "note", "A newer upstream image exists"
+        + (u.latest_version ? " (" + (u.current_version || "?") + " → " + u.latest_version + ")" : "")
+        + ". Update instead of patching: it usually clears more, and how many CVEs it clears shows after the new image is scanned."));
+      for (const h of t.update_handoffs || []) box.append(handoffBlock(h));
+    }
+    const lp = t.last_patch;
+    if (lp && lp.error) box.append(el("div", "error", (lp.cause || "error") + ": " + lp.error));
+    if (lp && lp.patched_ref) box.append(el("div", "sub", "Patched image: " + lp.patched_ref));
+    if (!box.childNodes.length) box.append(el("div", "sub", "Scanned " + (t.scanned_at || "?")));
+    return box;
+  }
+
+  function lastCell(t) {
+    const box = el("div", "chips");
+    const lp = t.last_patch;
+    if (t.update) box.append(chip("update available", "warn"));
+    if (t.local_only) box.append(chip("local build", "muted"));
+    if (!lp) { box.append(chip("never patched", "muted")); return box; }
+    box.append(chip(lp.status || "?", lp.status === "completed" ? "ok" : lp.status === "failed" ? "bad" : "info"));
+    if (lp.cause) box.append(chip(lp.cause, "muted"));
+    return box;
+  }
+
+  const historyColumns = [
+    { key: "at", label: "When", value: (h) => h.at || "" },
+    { key: "image", label: "Image", value: (h) => h.image || "" },
+    { key: "status", label: "Status", value: (h) => h.status || "",
+      render: (h) => chip(h.status || "?", h.status === "completed" ? "ok" : h.status === "failed" ? "bad" : "info") },
+    { key: "detail", label: "Detail", sortable: false,
+      render: (h) => el("span", "sub", h.error ? (h.cause + ": " + h.error) : (h.packages != null ? h.packages + " packages" : "")) },
+  ];
+  const historyTable = sortableTable(historyColumns, [], { key: (h) => String(h.id || (h.at + h.image)) });
+
+  function matches(...values) {
+    return !needle || values.join(" ").toLowerCase().includes(needle);
+  }
+
+  function overview(main) {
+    const s = board.settings || {};
+    const job = board.job || {};
+    const c = board.counts || {};
+    const tiles = el("div", "tiles");
+    tiles.append(tile(c.fixable || 0, "fixable CVEs"), tile(c.failures || 0, "failures"),
+      tile(c.pending || 0, "pending approvals"), tile(c.targets || 0, "targets"));
+    main.append(tiles);
+    const line = el("div", "summary-line");
+    line.append(chip(s.enabled ? "scheduled patching on" : "scheduled patching off", s.enabled ? "ok" : "muted"));
+    line.append(el("span", null, " " + (s.schedule || "") + " · after verification: " + (MODES[s.after_verification] || s.after_verification)));
+    main.append(line);
+    const last = job.last_run;
+    if (last) main.append(el("div", last.status === "succeeded" ? "note" : "error",
+      "Last run " + last.status + " at " + (last.finished_at || "?") + ": " + (last.message || "")));
+    for (const p of board.prerequisites || []) main.append(el("div", "error", "Missing: " + p.label + (p.advice ? ". " + p.advice : "")));
+    const facts = [];
+    if ((s.sources || []).length) facts.push("Image sources: " + s.sources.join(", "));
+    const pol = Object.entries(s.project_policies || {});
+    if (pol.length) facts.push("Project policies: " + pol.map(([k, v]) => k + " = " + v).join(", "));
+    facts.push("Suffix: -" + (s.suffix || "patched") + " · timeout " + (s.timeout_s == null ? "?" : s.timeout_s + " s")
+      + (s.refresh_upstream ? " · refreshes upstream" : "") + (s.all_platforms ? " · all platforms" : ""));
+    if ((s.locked || []).length) facts.push("Locked by environment variables: " + s.locked.join(", "));
+    for (const f of facts) main.append(el("div", "sub", f));
+    for (const h of board.handoffs || []) main.append(handoffBlock(h));
+    if ((board.agents || []).length) {
+      main.append(el("h2", null, "Agents"));
+      for (const a of board.agents) {
+        main.append(el("div", "sub", a.name + ": " + (a.enabled ? "on" : "off") + ", " + (MODES[a.after_verification] || a.after_verification)
+          + ", " + a.deployments + " deployments"));
+      }
+    }
+  }
+
+  function failures(main) {
+    const groups = (board.failure_groups || []).filter((g) => matches(g.cause, g.label, (g.images || []).join(" ")));
+    if (!groups.length) { main.append(el("div", "empty", "No failures in the last run.")); return; }
+    for (const g of groups) {
+      const box = el("div", "group");
+      const head = el("div", "chips");
+      head.append(el("span", "title", g.label + " "), chip(g.cause, "muted"), chip("×" + g.count, "info"),
+        chip(g.retryable ? "clears or retries" : "needs a change", g.retryable ? "ok" : "warn"));
+      box.append(head, el("div", "note", g.advice));
+      box.append(el("div", "sub", (g.images || []).join(", ") + (g.more_images ? " (+" + g.more_images + " more)" : "")));
+      if ((g.with_update || []).length) box.append(el("div", "note", "Newer upstream image (update instead): " + g.with_update.join(", ")));
+      if (g.example) box.append(el("pre", "note", g.example));
+      main.append(box);
+    }
+  }
+
+  function deployments(main) {
+    const rows = board.deployments || [];
+    if (!rows.length) { main.append(el("div", "empty", board.deployments_empty || "No deployments yet.")); return; }
+    const agents = [...new Set(rows.map((d) => d.agent).filter(Boolean))].sort();
+    const statuses = [...new Set(rows.map((d) => d.status).filter(Boolean))];
+    const bar = el("div", "controls");
+    bar.append(select("All agents", agents, agentFilter, (v) => { agentFilter = v; draw(); }),
+      select("All statuses", statuses, statusFilter, (v) => { statusFilter = v; draw(); }));
+    main.append(bar);
+    const shown = rows.filter((d) => (!agentFilter || d.agent === agentFilter) && (!statusFilter || d.status === statusFilter)
+      && matches(d.agent, d.workload, d.previous, d.target, d.status));
+    if (!shown.length) { main.append(el("div", "empty", "No deployments match.")); return; }
+    deploymentTable.setRows(shown);
+    main.append(deploymentTable.node);
+  }
+
+  function select(allLabel, values, current, onChange) {
+    const s = el("select", "filter");
+    const all = el("option", null, allLabel);
+    all.value = "";
+    s.append(all);
+    for (const v of values) {
+      const o = el("option", null, String(v).replace("_", " "));
+      o.value = v;
+      if (v === current) o.selected = true;
+      s.append(o);
+    }
+    s.addEventListener("change", () => onChange(s.value));
+    return s;
+  }
+
+  function draw() {
+    const main = document.getElementById("board");
+    main.replaceChildren();
+    if (!board) return;
+    if (board.filter && board.filter.image) {
+      const line = el("div", "summary-line filter-banner");
+      line.append(el("span", null, "Showing only images whose reference contains \u201c" + board.filter.image + "\u201d."));
+      main.append(line);
+    }
+    if (board.error) main.append(el("div", "error", board.error));
+    for (const w of board.warnings || []) main.append(el("div", "note", w));
+    if (tab === "overview") overview(main);
+    else if (tab === "failures") failures(main);
+    else if (tab === "deployments") deployments(main);
+    else if (tab === "targets") {
+      const rows = (board.targets || []).filter((t) => matches(t.image));
+      if (!rows.length) main.append(el("div", "empty", "No scanned image has a fixable CVE."));
+      else {
+        if (board.update_note) main.append(el("div", "note", (board.counts || {}).update_instead + " target(s) have a newer upstream image. " + board.update_note));
+        targetTable.setRows(rows);
+        main.append(targetTable.node);
+      }
+    } else if (tab === "history") {
+      const rows = (board.history || []).filter((h) => matches(h.image, h.status, h.cause));
+      if (!rows.length) main.append(el("div", "empty", "No patch runs yet."));
+      else { historyTable.setRows(rows); main.append(historyTable.node); }
+    }
+    if (board.truncated) main.append(el("div", "note", "Some items were cut to fit the server's limit."));
+    bridge.reportSize();
+  }
+
+  function render(payload, text) {
+    const main = document.getElementById("board");
+    if (!payload) {
+      board = null;
+      main.replaceChildren(el("pre", "note", text || "No data."));
+      return;
+    }
+    board = payload;
+    setStamp(payload.generated_at, payload.all_agents ? "all agents" : (payload.env_name || ""));
+    allButton.hidden = !bridge.canCall() || !!payload.all_agents;
+    draw();
+  }
+
+  const allButton = el("button", null, "All agents");
+  allButton.type = "button";
+  allButton.hidden = true;
+  allButton.addEventListener("click", async () => {
+    allButton.disabled = true;
+    try { await bridge.call(args({ all_agents: true })); } catch (err) { allButton.textContent = "Failed: " + err.message; }
+    allButton.disabled = false;
+  });
+
+  const controls = document.getElementById("controls");
+  controls.append(
+    chipFilter([{ value: "overview", label: "Overview" }, { value: "failures", label: "Failures" },
+      { value: "deployments", label: "Deployments" }, { value: "targets", label: "Targets" },
+      { value: "history", label: "History" }], "overview", (v) => { tab = v; draw(); }),
+    filterBox((v) => { needle = v; draw(); }, "Search…"),
+    allButton,
+  );
+
+  bridge.start({
+    tool: TOOL,
+    onResult: render,
+    refreshArgs: () => args(),
+  });
+})();
+</script>
+</body>
+</html>

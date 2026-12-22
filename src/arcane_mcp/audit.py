@@ -28,13 +28,6 @@ _PATTERNS = [
                r"(?=[A-Za-z0-9._~+/=-]*(?:[0-9+/=]|[A-Z][a-z]|[a-z][A-Z]))([A-Za-z0-9._~+/=-]{8,})"),
     re.compile(r"(?i)(\"?api[_-]?key\"?\s*[:=]\s*\"?)(?![{\[$?-])([^\s,;\"']+)"),
     re.compile(r"(?i)(\"?(?:access|refresh|jwt)[_-]?token\"?\s*[:=]\s*\"?)(?![{\[$?-])([^\s,;\"']+)"),
-    # .env-style lines (and compose `environment:` mappings, and `KEY=value` items of env arrays)
-    # whose key names a credential: `TUNNEL_TOKEN=eyJ...`, `DB_PASSWORD: ...`, `SENTRY_DSN=...`.
-    re.compile(
-        r"(?m)^(\s*(?:-\s*)?[\"']?(?:export\s+)?"
-        r"(?:[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE|SALT|WEBHOOK)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?(?:PASS|PWD|DSN))"
-        r"(?:\s*=\s*|:\s+))(?![$\s|>])(.+?)([\"']?)$"
-    ),
     # Userinfo in any URL: `postgresql://user:pw@db`, `redis://:pw@cache`, `mongodb+srv://u:p@x`.
     re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@\"']*:)(?!\$\{|\[REDACTED\])([^\s@/\"']+)(?=@)"),
     # Credential-like query parameters: `?token=...`, `&sig=...`.
@@ -43,6 +36,36 @@ _PATTERNS = [
         r"secret|client_secret|sig|signature|auth)=)(?![$\[])([^&\s\"'#]+)"
     ),
 ]
+
+# .env-style lines (and compose `environment:` mappings, and `KEY=value` items of env arrays) whose key names
+# a credential: `TUNNEL_TOKEN=eyJ...`, `DB_PASSWORD: ...`, `SENTRY_DSN=...`. A quote that opens the value belongs
+# to the prefix and the matching closing quote to the suffix, so `KEY: "s3cret"` becomes `KEY: "[REDACTED]"` (not
+# a stray `[REDACTED]"`), and a quoted placeholder (`KEY: "${KEY}"`) is left alone like an unquoted one.
+_ENV_LINE = re.compile(
+    r"(?m)^(\s*(?:-\s*)?[\"']?(?:export\s+)?"
+    r"(?P<key>[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|COOKIE|SALT|WEBHOOK)[A-Z0-9_]*"
+    r"|(?:[A-Z0-9_]*_)?(?:PASS|PWD|DSN))"
+    r"(?:\s*=\s*|:\s+)(?![\"']{2}\s*$)(?P<q>[\"']?+))(?![$\s|>])(?P<value>.+?)(?P<close>(?P=q)|[\"']?)$"
+)
+
+# Variables whose names look like credentials but whose values never are. This server's own dual-auth settings
+# carry a flag or a sign-in label (MCP_AUTH_TOKEN itself stays secret), and any credential-named variable whose
+# value is a plain boolean (`*_TOKEN_READONLY: "true"`) has nothing to hide.
+NON_SECRET_VARS = frozenset({"MCP_AUTH_TOKEN_WITH_ACCESS", "MCP_AUTH_TOKEN_USER", "MCP_AUTH_TOKEN_READONLY"})
+_PLAIN_BOOL = re.compile(r"(?i)^(?:true|false|yes|no|on|off)$")
+
+
+def is_non_secret_var(name: str, value: str) -> bool:
+    """True when a credential-named variable (``name``) holds a value that is not a credential."""
+    return name in NON_SECRET_VARS or bool(_PLAIN_BOOL.match(value.strip().strip("\"'")))
+
+
+def _env_line(m: re.Match[str]) -> str:
+    value = m.group("value")
+    if value == REDACTED or is_non_secret_var(m.group("key"), value):
+        return m.group(0)
+    return m.group(1) + REDACTED + m.group("close")
+
 
 # arcane-cli flags whose value is a credential (`repos create --token`, `registries update --password`, ...).
 # Values passed on the command line would otherwise reach the audit log and the echoed command verbatim.
@@ -125,7 +148,7 @@ def _is_secret_pair(item: dict[str, Any]) -> bool:
     if item.get("isSecret") is True:
         return True
     name = item.get("key", item.get("name"))
-    return isinstance(name, str) and bool(_SECRET_VAR_NAME.match(name))
+    return isinstance(name, str) and bool(_SECRET_VAR_NAME.match(name)) and not is_non_secret_var(name, item["value"])
 
 
 def _keep_prefix(m: re.Match[str]) -> str:
@@ -147,6 +170,7 @@ class Redactor:
             value = value.replace(s, REDACTED)
         for pat in _SHAPES:
             value = pat.sub(REDACTED, value)
+        value = _ENV_LINE.sub(_env_line, value)
         for pat in _PATTERNS:
             value = pat.sub(_keep_prefix, value)
         return value

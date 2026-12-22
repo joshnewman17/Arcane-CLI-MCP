@@ -39,6 +39,12 @@ _INLINE_SECRET = re.compile(
     r"(?i)(\b[\w.-]*(?:token|key|secret|passw(?:or)?d|pwd|credential|cookie|authorization)[\w.-]*[\"']?\s*[=:]\s*)"
     r"(?!\[REDACTED\])(\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
 )
+# The caller of this server's own audit lines (`{"ts":"...","user":"token:<label>",...}`): a bearer caller is
+# recorded as `token:<MCP_AUTH_TOKEN_USER>`, a 1-64 character label, never the token itself (that one is in
+# ``Settings.secrets()`` and is removed by the shared redactor first). Without this, `_INLINE_SECRET` read
+# `token:` as a credential name and hid who made each call.
+_AUDIT_TOKEN_USER = re.compile(r'(\{"ts":"[^"\n]*"[^\n]*?"user":"token):(?=[A-Za-z0-9._-]{1,64}")')
+_AUDIT_TOKEN_MARK = "\x00arcane-mcp-token-user\x00"
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
 
 
@@ -77,7 +83,9 @@ def line_time(line: str) -> datetime | None:
 def redact_logs(redactor: Redactor, lines: list[str]) -> list[str]:
     """Redact the kept lines as one block, so multi-line secrets (PEM keys) are caught whole."""
     text = redactor.text("\n".join(lines))
+    text = _AUDIT_TOKEN_USER.sub(lambda m: m.group(1)[:-len("token")] + _AUDIT_TOKEN_MARK, text)
     text = _INLINE_SECRET.sub(lambda m: m.group(1) + REDACTED, text)
+    text = text.replace(_AUDIT_TOKEN_MARK, "token:")
     return text.split("\n") if lines else []
 
 

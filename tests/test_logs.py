@@ -186,3 +186,34 @@ def test_finds_containers_past_the_output_cap(tmp_path, runner, audit_stream):
     assert c.collect(container="f" * 12)["ok"] is True
     assert [s["container"] for s in c.collect(project="tailscale-mcp")["logs"]] == ["tailscale-mcp-tunnel"]
     assert [s["start"] for s in seen[:2]] == [0, 100]  # pages until totalItems, even on a short page
+
+
+def test_own_audit_lines_keep_the_bearer_label(tmp_path, runner, audit_stream):
+    """This server's audit lines name a bearer caller `token:<label>`; the label stays, the token doesn't."""
+    from arcane_mcp.logs import redact_logs
+    from arcane_mcp.audit import REDACTED
+    token = "Bearer-Value-9f8e7d6c5b4a3210"
+    lines = [
+        '2026-12-21T10:00:00.1Z {"ts":"2026-12-21T10:00:00.100+00:00","tool":"arcane_run","user":"token:hermes",'
+        '"outcome":"ok"}',
+        '2026-12-21T10:00:01Z {"ts":"2026-12-21T10:00:01+00:00","user":"token:hermes","api_token":"zzz-secret"}',
+        f'2026-12-21T10:00:02Z {{"ts":"x","user":"token:{token}"}}',
+        "2026-12-21T10:00:03Z other app: token:abc123secret",
+        '2026-12-21T10:00:04Z other app {"user":"token:abc123secret"}',
+    ]
+    out = redact_logs(Redactor([token]), lines)
+    assert '"user":"token:hermes","outcome":"ok"' in out[0]
+    assert '"user":"token:hermes"' in out[1] and "zzz-secret" not in out[1]
+    assert token not in out[2] and REDACTED in out[2]
+    assert "abc123secret" not in out[3] and "abc123secret" not in out[4]
+
+    # Through the collector too (arcane_logs / arcane_project_view use the same path).
+    log = lines[0] + "\n"
+
+    def handler(request):
+        if request.url.path.endswith("/logs/download"):
+            return httpx.Response(200, text=log)
+        return httpx.Response(200, json=CONTAINERS)
+
+    got = make(tmp_path, runner, audit_stream, handler).collect(container="web", tail=5)["logs"][0]["lines"]
+    assert any('"user":"token:hermes"' in x for x in got)

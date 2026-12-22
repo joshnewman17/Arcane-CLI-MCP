@@ -5,7 +5,7 @@ description: Review container image vulnerabilities reported by Arcane, prioriti
 
 # Vulnerability review with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
+Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_vuln_board`, `arcane_patch_board`.
 
 ## Ground rules
 - Resolve `env_id` first with `arcane_environments` when more than one environment exists.
@@ -31,9 +31,13 @@ In apps that render MCP Apps, start with `arcane_vuln_board` (read-only: images 
 3. **Drill in** for each image with critical/high findings: `["images", "vulnerabilities", "image", "<image>", "--severity", "critical,high", "--all"]`. For each CVE note the package, installed version, fixed version (if any), and whether a fix exists.
 4. **Recommend an action per CVE (or group):**
    - **Update image.** A fixed version exists, or the upstream image has a newer tag. Check `["containers", "updates"]` / `["images", "updates", "summary"]`. Hand off to the arcane-safe-updates workflow.
-   - **Patch in place.** Arcane has an "Image Auto Patch" job (Copacetic) for fixable OS-package CVEs. Check
-     `["jobs", "list"]`: if it's disabled (`unmetPrerequisites`), mention it as an option the user can enable in
-     Settings → Security. Don't try to enable it.
+   - **Patch in place.** Arcane's Scheduled Image Patching (Copacetic, Arcane v3.4+) rebuilds an image with its
+     fixable OS-package CVEs fixed, as a `<tag>-patched` image, and can deploy it. `arcane_patch_board` shows
+     whether it's on, the After verification mode, which images it can patch (`targets` with fixable counts), why
+     others fail (`failure_groups` by cause) and deployments waiting for approval; follow the arcane-image-patching
+     playbook. A container running a `-patched` tag has already been patched: its remaining CVEs are the ones
+     Copacetic can't fix (application dependencies, or no fixed package yet). Patching settings are changed in the
+     Arcane UI (Settings > Automations), never with `settings set`.
    - **Accept / monitor.** No fix yet, or low real-world exposure (e.g. the vulnerable package isn't reachable, or the service is LAN-only). Explain why.
    - **Ignore.** A false positive or accepted risk, and only on request. Show the exact command first:
      `["images", "vulnerabilities", "ignore", "<CVE>", "--image", "<image>", "--package", "<pkg>", "--version", "<ver>", "--reason", "<user's reason>"]`
