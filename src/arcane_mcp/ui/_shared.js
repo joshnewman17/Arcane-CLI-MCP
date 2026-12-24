@@ -245,6 +245,28 @@ function tile(value, label) {
   return t;
 }
 
+// A row of tiles. In a narrow answer (one app, one image, a short list) a tile whose value says nothing
+// (0, "no", "0 B", empty) is left out unless it is marked keep, so the card shows only what bears on it.
+function emptyValue(v) {
+  return v === undefined || v === null || v === "" || v === 0 || v === "0" || v === "no" || /^0(\.0)? ?(B|MB|GB)$/.test(String(v));
+}
+function tileRow(specs, narrow) {
+  const row = el("div", "tiles");
+  for (const s of specs) {
+    if (narrow && !s.keep && emptyValue(s.value)) continue;
+    const t = tile(s.value, s.label);
+    if (s.cls) t.classList.add(s.cls);
+    row.append(t);
+  }
+  return row.children.length ? row : null;
+}
+
+// Sort, filter and search controls only help a long list: hide them for a narrow answer.
+function showControls(show) {
+  const c = document.getElementById("controls");
+  if (c) c.hidden = !show;
+}
+
 // A <details> block: `body` is a Node built with el() (never HTML).
 function expandable(title, body, open) {
   const d = el("details", "more");
@@ -437,7 +459,8 @@ function sortableTable(columns, rows, opts) {
     bridge.reportSize();
   }
   draw();
-  return { node: wrap, setRows(next) { data = next || []; draw(); } };
+  // Sorting three rows or fewer adds nothing but a control.
+  return { node: wrap, setRows(next) { data = next || []; sortbar.hidden = data.length <= 3; draw(); } };
 }
 
 // Shows a hand-off the server built as an action button (the server's label, e.g. "Update SearXNG").

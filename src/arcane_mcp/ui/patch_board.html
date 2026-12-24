@@ -125,10 +125,11 @@ const APP = "arcane-patch-board";
     const s = board.settings || {};
     const job = board.job || {};
     const c = board.counts || {};
-    const tiles = el("div", "tiles");
-    tiles.append(tile(c.fixable || 0, "fixable CVEs"), tile(c.failures || 0, "failures"),
-      tile(c.pending || 0, "pending approvals"), tile(c.targets || 0, "targets"));
-    main.append(tiles);
+    // Zero tiles say nothing: pending approvals and failures show only when there are some.
+    const tiles = tileRow([{ value: c.fixable || 0, label: "fixable CVEs", keep: true },
+      { value: c.failures || 0, label: "failures" }, { value: c.pending || 0, label: "pending approvals" },
+      { value: c.targets || 0, label: "targets", keep: true }], true);
+    if (tiles) main.append(tiles);
     const line = el("div", "summary-line");
     line.append(chip(s.enabled ? "scheduled patching on" : "scheduled patching off", s.enabled ? "ok" : "muted"));
     line.append(el("span", null, " " + (s.schedule || "") + " · after verification: " + (MODES[s.after_verification] || s.after_verification)));
