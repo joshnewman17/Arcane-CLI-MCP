@@ -1,7 +1,8 @@
 """The server's only non-GET calls to the Arcane REST API, limited to an explicit allowlist.
 
 ``ApiClient`` (and ``arcane_api_get``) stays GET-only. Image patching has no arcane-cli commands, so the patch
-tools need three writes, and nothing else may be sent:
+tools need three writes; a global secret's value may not go on arcane-cli's command line, where other processes
+could see it, so the one-time page (globalsecret.py) needs two more. Nothing else may be sent:
 
 =========  =======================================================  ===================  =====================
 Method     Path (v3 spelling; v2 uses /api/environments/{id})      Query                Body
@@ -9,6 +10,8 @@ Method     Path (v3 spelling; v2 uses /api/environments/{id})      Query        
 POST       /api/agents/{env}/images/{sha256:<64 hex>}/patch         none                 ``{"scanId": <id>}``
 POST       /api/agents/{env}/updater/patches/{deploymentId}         ``action`` only      none
 PATCH      /api/agents/{env}/settings                               none                 patching keys only
+POST       /api/variables                                           none                 one new secret
+PATCH      /api/variables/{id}                                      none                 value, ``isSecret: true``
 =========  =======================================================  ===================  =====================
 
 Every request is checked against ``ALLOWLIST`` (method, routed path, query keys and values, body keys) right
@@ -56,6 +59,25 @@ def _settings_body(body: Any) -> bool:
             and all(isinstance(v, str) and len(v) <= 4096 for v in body.values()))
 
 
+def _secret_value(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 4096 and not any(c in value for c in "\r\n\x00")
+
+
+def _new_secret_body(body: Any) -> bool:
+    if not isinstance(body, dict) or set(body) != {"key", "value", "isSecret", "allEnvironments", "environmentIds"}:
+        return False
+    agents = body["environmentIds"]
+    return (body["isSecret"] is True and _secret_value(body["value"])
+            and isinstance(body["key"], str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", body["key"]) is not None
+            and isinstance(agents, list) and all(isinstance(a, str) and re.fullmatch(ENV_SEGMENT, a) for a in agents)
+            and body["allEnvironments"] is (not agents))
+
+
+def _replace_secret_body(body: Any) -> bool:
+    return (isinstance(body, dict) and set(body) == {"value", "isSecret"} and body["isSecret"] is True
+            and _secret_value(body["value"]))
+
+
 @dataclass(frozen=True)
 class Allowed:
     name: str
@@ -73,6 +95,9 @@ ALLOWLIST: tuple[Allowed, ...] = (
             re.compile(_PREFIX + r"/updater/patches/(?P<deployment>[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})$"),
             {"action": frozenset(patching.DEPLOYMENT_ACTIONS)}, _no_body),
     Allowed("patch_settings", "PATCH", re.compile(_PREFIX + r"/settings$"), {}, _settings_body),
+    Allowed("create_secret", "POST", re.compile(r"^/api/variables$"), {}, _new_secret_body),
+    Allowed("replace_secret", "PATCH", re.compile(rf"^/api/variables/(?!(?:sync|providers)$){ENV_SEGMENT}$"), {},
+            _replace_secret_body),
 )
 
 
@@ -149,7 +174,7 @@ class ArcaneWriter:
             out["error"] = patching.clip(str(detail)) if detail else f"Arcane answered HTTP {resp.status_code}"
         return out
 
-    # -- the three writes ---------------------------------------------------------------------------------
+    # -- the allowlisted writes ---------------------------------------------------------------------------------
 
     def patch_image(self, env: str, image_id: str) -> dict[str, Any]:
         """Start patching one scanned image from its scan (what Arcane's Security > Patches table does)."""
@@ -166,3 +191,15 @@ class ArcaneWriter:
 
     def patch_settings(self, env: str, values: dict[str, str]) -> dict[str, Any]:
         return self.send("arcane_patch_settings", "PATCH", f"/api/environments/{env}/settings", body=dict(values))
+
+    def create_secret(self, name: str, value: str, agents: tuple[str, ...]) -> dict[str, Any]:
+        """A new global secret, for ``agents`` or (none given) every agent. Callers must not pass on ``error``: it is
+        Arcane's own text, which could repeat the value."""
+        return self.send("arcane_global_secret", "POST", "/api/variables", body={
+            "key": name, "value": value, "isSecret": True, "allEnvironments": not agents,
+            "environmentIds": list(agents)})
+
+    def replace_secret(self, variable_id: str, value: str) -> dict[str, Any]:
+        """A new value for an existing global variable, kept as (or turned into) a secret. Same note on ``error``."""
+        return self.send("arcane_global_secret", "PATCH", f"/api/variables/{variable_id}",
+                         body={"value": value, "isSecret": True})

@@ -1,8 +1,7 @@
 """The image patching write tools: patch images now, decide patch deployments, change patching settings.
 
 Each tool previews with ``confirm=false`` (nothing is sent) and returns ``needs_confirmation`` so ``gated`` asks
-the user, in a form where the client has one. Every write goes through ``ArcaneWriter`` (an explicit allowlist of
-three requests); reads use ``ApiClient.get_private`` plus the ``Redactor``. Read-only mode (server-wide or for a
+the user, in a form where the client has one. Every write goes through ``ArcaneWriter`` (an explicit allowlist); reads use ``ApiClient.get_private`` plus the ``Redactor``. Read-only mode (server-wide or for a
 read-only bearer caller) refuses before anything is planned.
 """
 

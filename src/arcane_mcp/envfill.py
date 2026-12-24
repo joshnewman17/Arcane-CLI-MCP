@@ -33,6 +33,7 @@ from .caller import effective_readonly
 from .audit import AuditLog, Redactor, current_user
 from .compose_edit import PLACEHOLDER, is_secret_name, unfilled
 from .envcopy import _VAR_KEY, EnvTools, env_line, merge_env, read_env
+from .globalsecret import SecretTarget
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +79,12 @@ class Link:
     written: list[str] = field(default_factory=list)
     env_unfilled: list[str] | None = None
     error: str | None = None
+    secret: SecretTarget | None = None  # a link of arcane_global_secret: writes this secret instead of a .env
+
+    @property
+    def _slot(self) -> tuple[Any, ...]:
+        """What the link is for: a new link for the same thing replaces the old one."""
+        return (self.project, self.env, self.secret and (self.secret.name, self.secret.agents))
 
     @property
     def short(self) -> str:
@@ -107,20 +114,20 @@ class LinkStore:
                 del self._links[link.id]
 
     def create(self, project: str, env: str, keys: list[str], user: str | None,
-               replaces: list[str] | None = None) -> tuple[Link, str]:
+               replaces: list[str] | None = None, secret: SecretTarget | None = None) -> tuple[Link, str]:
         with self._lock:
             self._sweep()
-            for link in self._links.values():  # one open link per project: a new one replaces the old
-                if link.status == "open" and (link.project, link.env) == (project, env):
+            token = pysecrets.token_urlsafe(32)
+            new = Link(id=uuid.uuid4().hex, digest=self._digest(token), project=project, env=env, keys=list(keys),
+                       user=user, expires=self.clock() + self.ttl_s,
+                       replaces=[k for k in (replaces or []) if k in keys], secret=secret)
+            for link in self._links.values():  # one open link per project (or secret): a new one replaces the old
+                if link.status == "open" and link._slot == new._slot:
                     link.status = "revoked"
             if sum(1 for link in self._links.values() if link.status == "open") >= self.max_active:
                 raise ValueError("too many secret-entry links are open; wait for them to expire or be used")
-            token = pysecrets.token_urlsafe(32)
-            link = Link(id=uuid.uuid4().hex, digest=self._digest(token), project=project, env=env, keys=list(keys),
-                        user=user, expires=self.clock() + self.ttl_s,
-                        replaces=[k for k in (replaces or []) if k in keys])
-            self._links[link.id] = link
-            return link, token
+            self._links[new.id] = new
+            return new, token
 
     def get(self, link_id: str) -> Link | None:
         with self._lock:

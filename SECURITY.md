@@ -53,7 +53,8 @@ Only the latest commit on `main` and the `latest` image built from it receive fi
 - Approval forms (`APPROVAL_FORMS`) only help when a person answers them. Some agent clients and automation
   answer elicitation requests themselves, and clients without forms fall back to `confirm=true` unless you set
   `APPROVAL_FORMS=required`. Treat forms as one more layer, not a replacement for a scoped key.
-- With `PUBLIC_URL` set, `/env-entry/<token>` pages accept secrets for a project's `.env`. In bearer-token mode
+- With `PUBLIC_URL` set, `/env-entry/<token>` pages accept secrets for a project's `.env` or one Arcane global
+  secret (`arcane_global_secret`; the page names it and says whether it creates or replaces it). In bearer-token mode
   the one-time token in the link is the only credential, so anyone who gets an unused, unexpired link can
   write those values (and only those) once. Prefer Cloudflare Access mode (or dual mode, which keeps these
   pages behind the Access login), where the link also needs the requester's Access login, and keep
