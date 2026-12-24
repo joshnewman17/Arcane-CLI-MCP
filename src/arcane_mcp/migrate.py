@@ -30,6 +30,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import httpx
 import yaml
 
 from .caller import effective_readonly, readonly_cause
@@ -210,9 +211,33 @@ class ProjectMigrate:
         return code, payload, clean_error(self.runner.redactor.text(stderr))
 
     def _variables(self) -> list[Item]:
-        code, data, err = self._raw(["variables", "list"])
-        if code != 0 or not isinstance(data, list):
-            raise LookupError(err or "could not list Arcane's global variables")
+        """Every global variable, secret ones included (Arcane never returns their values).
+
+        Read from the API: since arcane-cli 3.4 `variables list` leaves secrets out, and `secrets list` fails on
+        servers older than 3.4."""
+        try:
+            return self._api_rows("/api/variables")
+        except httpx.HTTPStatusError as exc:
+            raise LookupError(f"could not list Arcane's global variables (HTTP {exc.response.status_code})") from None
+        except (httpx.HTTPError, ValueError) as exc:
+            raise LookupError(f"could not list Arcane's global variables ({type(exc).__name__})") from None
+
+    def _provider_keys(self, dst: str) -> set[str]:
+        """Names of the secrets that external providers (Arcane v3.4) supply to ``dst``. Only used for warnings, so
+        a server without providers, or a key that may not read them, counts as none."""
+        try:
+            rows = self._api_rows("/api/variables/providers")
+        except (httpx.HTTPError, ValueError):
+            return set()
+        return {str(k) for p in rows if p.get("enabled") and (
+                    p.get("allEnvironments") or dst in (p.get("environmentIds") or []))
+                for k in p.get("lastKeys") or []}
+
+    def _api_rows(self, path: str) -> list[Item]:
+        body = self.editor.api.get_private(path)
+        data = body.get("data") if isinstance(body, dict) else body
+        if not isinstance(data, list):
+            raise ValueError(f"unexpected answer from {path}")
         return [v for v in data if isinstance(v, dict)]
 
     def _project_names(self, env: str) -> set[str]:
@@ -288,6 +313,7 @@ class ProjectMigrate:
 
         on_target = {str(v.get("key")) for v in variables
                      if v.get("allEnvironments") or dst in (v.get("environmentIds") or [])}
+        on_target |= self._provider_keys(dst)
         # What ${VAR} resolves to on each side, for the host-safety check: the source as the project runs now,
         # the target with the new global variables. Secret globals stay unknown (the check then fails closed).
         scope = {"source": known_globals(variables, src), "target": {**known_globals(variables, dst), **globals_}}

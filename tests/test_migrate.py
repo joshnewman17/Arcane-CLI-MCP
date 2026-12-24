@@ -37,7 +37,7 @@ RADARR_COMPOSE = ("services:\n  radarr:\n    image: lscr.io/linuxserver/radarr\n
 class Fake:
     """arcane-cli (v3) and the Arcane API for two agents, "0" (unraid) and "2" (nas2)."""
 
-    def __init__(self, transfer="success", corrupt=None, variables=(), sync="synced", up_state="running"):
+    def __init__(self, transfer="success", corrupt=None, variables=(), providers=(), sync="synced", up_state="running"):
         self.projects = {
             "0": {"sonarr": {"id": "p1", "env": SONARR_ENV, "compose": SONARR_COMPOSE, "status": "running"},
                   "radarr": {"id": "p2", "env": RADARR_ENV, "compose": RADARR_COMPOSE, "status": "running"},
@@ -49,6 +49,7 @@ class Fake:
         self.default_transfer = transfer if isinstance(transfer, str) else "success"
         self.corrupt = corrupt
         self.variables = [dict(v) for v in variables]
+        self.providers = providers  # a list, or the HTTP status the endpoint answers with
         self.sync = sync
         self.up_state = up_state
         self.calls = []
@@ -126,7 +127,7 @@ class Fake:
                     for n, p in self.projects[env].items() if p["status"] == "running"]
             return self.ok(rows)
         if verb == "variables list":
-            return self.ok(self.variables)
+            return self.ok([v for v in self.variables if not v.get("isSecret")])  # as arcane-cli 3.4 does
         if verb == "variables create":
             self.variables.append({"id": f"v{len(self.variables)}", "key": args[args.index("--key") + 1],
                                    "value": args[args.index("--value") + 1],
@@ -137,6 +138,12 @@ class Fake:
         raise AssertionError(f"unexpected command {args}")
 
     def api(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/variables":
+            return httpx.Response(200, json={"success": True, "data": self.variables})
+        if request.url.path == "/api/variables/providers":
+            if isinstance(self.providers, int):
+                return httpx.Response(self.providers, json={"success": False})
+            return httpx.Response(200, json={"success": True, "data": list(self.providers)})
         parts = request.url.path.split("/")  # /api/agents/<env>/projects/<id>/compose
         env, pid = parts[3], parts[5]
         for p in self.projects.get(env, {}).values():
@@ -261,6 +268,44 @@ def test_global_var_already_scoped_to_the_target_is_refused(setup):
                                         "allEnvironments": False}])
     res = mig.run(["sonarr"], "nas2", global_vars={"APPDATA": "/mnt/tank/appdata"}, confirm=True)
     assert res["refused"][0]["global_var"] == "APPDATA" and not fake.ran("projects move")
+
+
+def test_secret_global_scoped_to_the_target_is_refused(setup):
+    mig, fake, _, _ = setup(variables=[{"id": "v1", "key": "APPDATA", "value": "", "isSecret": True,
+                                        "environmentIds": ["2"], "allEnvironments": False}])
+    res = mig.run(["sonarr"], "nas2", global_vars={"APPDATA": "/mnt/tank/appdata"}, confirm=True)
+    assert res["refused"][0]["global_var"] == "APPDATA"
+    assert not fake.ran("projects move", "variables create")
+
+
+TAG = {"linuxserver/radarr": "linuxserver/radarr:${RADARR_TAG}"}
+
+
+def test_secret_globals_and_provider_keys_count_as_set_on_the_target(setup):
+    secret = {"id": "v1", "key": "RADARR_TAG", "value": "", "isSecret": True, "allEnvironments": True}
+    mig, _, _, _ = setup(variables=[secret])
+    assert "warnings" not in mig.run(["radarr"], "nas2", compose_replace=TAG)["plan"][0]
+    provider = {"id": "p1", "enabled": True, "environmentIds": ["2"], "lastKeys": ["RADARR_TAG"]}
+    mig, _, _, _ = setup(providers=[provider])
+    assert "warnings" not in mig.run(["radarr"], "nas2", compose_replace=TAG)["plan"][0]
+    for other in ({**provider, "enabled": False}, {**provider, "environmentIds": ["0"]}):
+        mig, _, _, _ = setup(providers=[other])
+        assert "RADARR_TAG" in mig.run(["radarr"], "nas2", compose_replace=TAG)["plan"][0]["warnings"][0]
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_servers_or_keys_without_secret_providers_still_plan(setup, status):
+    mig, _, _, _ = setup(providers=status)
+    res = mig.run(["radarr"], "nas2", compose_replace=TAG)
+    assert res["needs_confirmation"] and "RADARR_TAG" in res["plan"][0]["warnings"][0]
+
+
+def test_unreadable_global_variables_stop_the_plan(setup, monkeypatch):
+    mig, fake, _, _ = setup()
+    monkeypatch.setattr(mig.editor.api._client, "get", lambda *a, **k: httpx.Response(
+        403, request=httpx.Request("GET", "http://arcane.test/api/variables")))
+    res = mig.run(["sonarr"], "nas2", confirm=True)
+    assert not res["ok"] and "HTTP 403" in res["error"] and not fake.ran("projects move")
 
 
 def test_warns_about_references_nothing_sets(setup):

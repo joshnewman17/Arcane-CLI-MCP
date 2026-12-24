@@ -44,6 +44,25 @@ BLOCKED_CASES = [
     ["podman", "quadlets", "install", "/data/app.container"],
     ["podman", "secrets", "create", "s"],
     ["podman", "secrets", "update", "s"],
+    # arcane-cli v3.4
+    ["secrets", "create", "--key", "K", "--value", "v"],
+    ["secrets", "create", "--key", "K"],
+    ["secrets", "update", "s1", "--value", "v"],
+    ["secrets", "update", "s1", "--inject"],
+    ["variables", "create", "--key", "K", "--value", "v", "--secret"],
+    ["variables", "create", "--secret=true", "--key", "K", "--value", "v"],
+    ["variables", "create", "--key", "K", "--value", "v", "--secret=1", "--secret=false"],
+    ["variables", "create", "--key", "K", "--value", "v", "--secret", "false"],  # pflag reads this as --secret
+    ["variables", "create", "--key", "DB_PASSWORD", "--value", "v"],
+    ["variables", "create", "--key=api_key", "--value=v"],
+    ["variables", "update", "v1", "--secret"],
+    ["variables", "update", "v1", "--key", "DB_PASSWORD", "--value", "v"],
+    ["repos", "credentials", "create"],
+    ["repos", "credentials", "update", "c1"],
+    ["secrets", "providers", "create", "--name", "x", "--preset", "p", "--credential", "token=t"],
+    ["secrets", "providers", "update", "p1", "--input", "url=https://other.example.com"],
+    ["secrets", "providers", "test", "--id", "p1", "--input", "url=https://other.example.com"],
+    ["secrets", "providers", "test", "--id", "p1"],
 ]
 
 
@@ -91,6 +110,16 @@ CONFIRM_CASES = [
     ["projects", "copy", "web", "--to", "2"],
     ["projects", "copy", "web", "--to", "2", "--volumes"],
     ["projects", "run-job", "web", "migrate"],
+    # arcane-cli v3.4
+    ["repos", "credentials", "delete", "c1"],
+    ["secrets", "delete", "s1"],
+    ["variables", "create", "--key", "APPDATA", "--value", "/mnt/a"],
+    ["variables", "create", "--key", "APPDATA", "--value", "/mnt/a", "--secret=false"],
+    ["variables", "create", "--key", "USE_TOKEN", "--value", "true"],
+    ["variables", "update", "v1", "--value", "/mnt/b"],
+    ["variables", "delete", "v1"],
+    ["secrets", "providers", "delete", "p1"],
+    ["secrets", "providers", "refresh", "p1"],
 ]
 
 
@@ -140,6 +169,11 @@ READONLY_OK = [
     ["podman", "quadlets", "list", "--status", "active"],
     ["podman", "secrets", "inspect", "s"],
     ["podman", "autoupdate", "--dry-run"],
+    ["gitops", "status", "s1", "--check-drift"],
+    ["repos", "credentials", "list"],
+    ["secrets", "list"],
+    ["secrets", "providers", "list"],
+    ["secrets", "providers", "presets"],
 ]
 
 READONLY_DENY = [
@@ -323,3 +357,39 @@ def test_cli_v3_1_project_commands():
         assert r.long_running is True
     assert {("projects", "copy"), ("projects", "move")} <= policy.SELF_MUTATING
     assert ("projects", "run-job") not in policy.SELF_MUTATING
+
+
+# --- arcane-cli v3.4: global secrets, secret providers, saved Git credentials ------------
+
+@pytest.mark.parametrize("args", [["secrets", "delete", "s1"], ["secrets", "providers", "delete", "p1"],
+                                  ["repos", "credentials", "delete", "c1"]], ids=lambda a: " ".join(a))
+def test_v34_deletes_strip_the_short_force_flag(args):
+    r = ev(*args, "-f")
+    assert r.decision is Decision.NEEDS_CONFIRM and "-f" in r.stripped and "-f" not in r.args
+
+
+@pytest.mark.parametrize("flag", ["--credentials-file", "--definition-file"])
+def test_secret_provider_file_flags_are_rejected(flag):
+    for tail in ([flag, "/data/arcanecli.yml"], [f"{flag}=/data/arcanecli.yml"]):
+        with pytest.raises(PolicyError, match="filesystem"):
+            ev("secrets", "providers", "create", "--name", "x", *tail, confirm=True)
+
+
+def test_secrets_never_get_a_root_agent_flag():
+    # `secrets create --agent` is the secret's scope, so a filled-in root flag would change where it applies.
+    for path in (("secrets", "create"), ("secrets", "list"), ("secrets", "providers", "refresh")):
+        assert not policy.env_scoped(path, 3)
+    assert policy.env_scoped(("podman", "secrets", "list"), 3)
+
+
+@pytest.mark.parametrize("tail, expected", [
+    (["v1", "--value", "x"], "v1"),
+    (["--value", "x", "--key", "K", "v1"], "v1"),
+    (["--value=x", "--inject", "v1"], "v1"),
+    (["--value", "x"], None),
+    (["v1", "v2"], None),
+    (["--unknown", "v1", "s1"], None),
+    (["--", "s1"], None),
+])
+def test_variable_update_id_is_read_the_way_the_cli_reads_it(tail, expected):
+    assert policy.variable_update_id(["variables", "update", *tail]) == expected

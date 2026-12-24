@@ -1,4 +1,4 @@
-# arcane-cli v3.3.0 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
+# arcane-cli v3.4.2 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
 # see README > Upgrading the pinned CLI.
 activities
 activities cancel
@@ -245,12 +245,30 @@ registries usage
 repos
 repos branches
 repos create
+repos credentials
+repos credentials create
+repos credentials delete
+repos credentials list
+repos credentials update
 repos delete
 repos files
 repos get
 repos list
 repos test
 repos update
+secrets
+secrets create
+secrets delete
+secrets list
+secrets providers
+secrets providers create
+secrets providers delete
+secrets providers list
+secrets providers presets
+secrets providers refresh
+secrets providers test
+secrets providers update
+secrets update
 self-update
 self-update channel
 self-update channel next

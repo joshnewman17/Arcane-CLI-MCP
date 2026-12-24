@@ -18,7 +18,7 @@ Evaluation order (first match wins):
    command needs ``confirm=true`` (default deny); ``CONFIRM`` only supplies a
    more specific reason for some of them.
 
-Verified against ``arcane-cli`` v2.17.x and v3.0.0 ``--help`` (see ``compat.py``: the MCP server drives
+Verified against ``arcane-cli`` v2.17.x and v3.4.x ``--help`` (see ``compat.py``: the MCP server drives
 whichever matches the Arcane server, so the tables below hold both generations' commands). Re-check this file
 when you bump either pinned CLI version; ``tests/test_policy.py`` covers every rule.
 """
@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import hostsafety
+from .audit import is_non_secret_var, is_secret_var_name
 
 Path = tuple[str, ...]
 
@@ -70,6 +71,7 @@ _GITOPS_RESOLVE = (
     "Settles a sync conflict: use_arcane (the default) pushes Arcane's copies of the files to git, "
     "use_repository overwrites the project's files with the repository's copies."
 )
+GLOBAL_SECRETS = "Global secrets can't be created or changed through MCP, because their values would pass through the chat."
 _LOCAL_FS = (
     "This command reads or writes files on the MCP server's own filesystem, "
     "which holds no user files and does hold credentials. Use the Arcane web UI."
@@ -137,6 +139,19 @@ BLOCKED: tuple[Rule, ...] = (
     # so through MCP these could only create empty secrets.
     Rule(_p("podman secrets create"), f"Secret values can't be passed safely through MCP. {_UI}"),
     Rule(_p("podman secrets update"), f"Secret values can't be passed safely through MCP. {_UI}"),
+    # arcane-cli v3.4: saved Git credentials are read as JSON from stdin, which is never connected.
+    Rule(_p("repos credentials create"), f"Git credentials can't be passed safely through MCP. {_UI}"),
+    Rule(_p("repos credentials update"), f"Git credentials can't be passed safely through MCP. {_UI}"),
+    # Global secrets: the value would pass through the chat. `variables create|update` can set them too, see
+    # `global_secret_write`.
+    Rule(_p("secrets create"), f"{GLOBAL_SECRETS} {_UI}"),
+    Rule(_p("secrets update"), f"{GLOBAL_SECRETS} {_UI}"),
+    # External secret providers carry credentials and decide where every agent's secrets come from. `update` and
+    # `test --id` can also point a saved provider's stored credentials at another address.
+    Rule(_p("secrets providers create"), f"Secret provider connections are out of scope. {_UI}"),
+    Rule(_p("secrets providers update"), f"Secret provider connections are out of scope. {_UI}"),
+    Rule(_p("secrets providers test"), f"Secret provider connections are out of scope. {_UI} "
+                                       "`secrets providers list` shows each provider's last fetch and error."),
 )
 
 # --- 3. Read-only allowlist (default deny in read-only mode) -------------------
@@ -164,7 +179,9 @@ READONLY: tuple[Rule, ...] = tuple(
         "projects counts", "projects get", "projects list", "projects tags", "projects updates",
         "projects workspace cat",
         "registries get", "registries list", "registries test", "registries usage",
-        "repos branches", "repos files", "repos get", "repos list", "repos test",
+        "repos branches", "repos credentials list", "repos files", "repos get", "repos list", "repos test",
+        # Names, scopes and fetch status only: Arcane never returns the values or the providers' credentials.
+        "secrets list", "secrets providers list", "secrets providers presets",
         "settings list", "settings public",
         "system info",
         "templates content", "templates default", "templates get", "templates list",
@@ -242,6 +259,14 @@ CONFIRM: tuple[Rule, ...] = (
                                             "templates (third-party compose files) from, or whether it is used."),
     Rule(_p("templates registries delete"), "Removes a template registry and the templates it provides."),
     Rule(_p("templates fetch"), "Makes the Arcane server download a template registry index from the given URL."),
+    # arcane-cli v3.4. No value is involved in these.
+    Rule(_p("secrets delete"), "Deletes a global secret. Projects that reference it get an empty value the next time "
+                               "they are deployed."),
+    Rule(_p("secrets providers delete"), "Removes an external secret provider and every secret it supplies to "
+                                         "projects."),
+    Rule(_p("secrets providers refresh"), "Fetches the provider's secrets now and sends them to every agent, "
+                                          "replacing the current values."),
+    Rule(_p("repos credentials delete"), "Deletes a saved Git credential."),
     Rule(_p("gitops sync"), _GITOPS_SYNC),
     Rule(_p("gitops create"), _GITOPS),
     Rule(_p("gitops import"), _GITOPS),
@@ -283,9 +308,10 @@ SELF_MUTATING_ALL: frozenset[Path] = frozenset({_p("system containers stop"), _p
 NON_ENV_GROUPS = frozenset({"auth", "config", "version", "completion", "self-update", "generate", "doctor", "help"})
 # Arcane v3's CLI marks more groups as global. `admin` must not get a root `--agent`: `admin oidc`/`admin federated`
 # have their own `--agent` flag (the role-assignment scope) that the root one would silently fill in.
-NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "templates", "variables"}
+NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "secrets", "templates",
+                                       "variables"}
 
-# Every command path in arcane-cli v2.17.x and v3.1.x (tests/fixtures/cli-commands-v{2,3}.txt).
+# Every command path in arcane-cli v2.17.x and v3.4.x (tests/fixtures/cli-commands-v{2,3}.txt).
 # Used to work out where the command path ends and positional arguments begin.
 KNOWN_COMMANDS: frozenset[Path] = frozenset(
     _p(s)
@@ -329,7 +355,11 @@ projects run-job;projects tag;projects tags;
 projects unarchive;projects up;projects update;projects updates;projects upgrade;projects workspace;
 projects workspace cat;projects workspace download;projects workspace update;registries;registries create;
 registries delete;registries get;registries list;registries test;registries update;registries usage;repos;
-repos branches;repos create;repos delete;repos files;repos get;repos list;repos test;repos update;
+repos branches;repos create;repos credentials;repos credentials create;repos credentials delete;
+repos credentials list;repos credentials update;repos delete;repos files;repos get;repos list;repos test;repos update;
+secrets;secrets create;secrets delete;secrets list;secrets providers;secrets providers create;
+secrets providers delete;secrets providers list;secrets providers presets;secrets providers refresh;
+secrets providers test;secrets providers update;secrets update;
 self-update;self-update channel;self-update channel next;self-update channel stable;self-update run;
 settings;settings list;settings public;settings update;system;system containers;system containers start;
 system containers stop;system convert;system info;system prune;system upgrade;templates;templates content;
@@ -383,6 +413,7 @@ FORCE_SHORT_F: frozenset[Path] = frozenset(
         "agents delete", "gitops resolve",
         "volumes backups delete", "admin backups delete", "admin backups s3 delete",
         "templates registries delete", "projects move",
+        "repos credentials delete", "secrets delete", "secrets providers delete",
     )
 )
 # Where a dedicated tool replaces a command's local-file flags.
@@ -410,7 +441,9 @@ REJECT_FLAGS: dict[str, str] = {
 LOCAL_FILE_FLAGS = frozenset(
     {"--file", "-f", "--env-file", "--dockerfile-inline", "--token-file", "--extra-file", "--provider-config",
      # `repos create/update`: paths of SSH and OpenPGP key files the CLI reads and uploads.
-     "--ssh-key", "--signing-key"}
+     "--ssh-key", "--signing-key",
+     # `secrets providers create/update/test`.
+     "--credentials-file", "--definition-file"}
 )
 
 MAX_ARGS = 64
@@ -680,6 +713,49 @@ def env_file_push(path: Path, args: list[str]) -> str | None:
     return None
 
 
+_VARIABLE_WRITES: frozenset[Path] = frozenset({_p("variables create"), _p("variables update")})
+_VARIABLE_VALUE_FLAGS = frozenset({"--key", "--value", "--request-timeout"})
+_VARIABLE_BOOL_FLAGS = frozenset({"--inject", "--secret", "--no-color"})
+
+
+def names_a_credential(key: str, args: list[str]) -> bool:
+    """Whether a `variables create|update` call would put a value in a variable whose name says it's a credential."""
+    return is_secret_var_name(key.strip()) and any(
+        v and not is_non_secret_var(key.strip(), v) for v in _flag_values(args, "--value"))
+
+
+def global_secret_write(path: Path, args: list[str]) -> str | None:
+    """Why a `variables create|update` call would set a global secret, or None.
+
+    `--secret` makes the variable a secret, and a credential-named one is a secret kept as a plain variable. An update
+    names its variable only by id, so ``CliRunner`` also looks the id up (``variable_update_id``)."""
+    if path not in _VARIABLE_WRITES:
+        return None
+    for tok in args[len(path):]:
+        if _flag_name(tok) == "--secret" and (_inline_value(tok) or "true").strip().lower() not in _BOOL_FALSE:
+            return GLOBAL_SECRETS
+    if any(names_a_credential(k, args) for k in _flag_values(args, "--key")):
+        return f"{GLOBAL_SECRETS} This variable's name says it holds a credential."
+    return None
+
+
+def variable_update_id(args: list[str]) -> str | None:
+    """The id in a `variables update` command, or None when it isn't exactly one id and flags this server knows
+    (the caller then refuses: guessing wrong could let a secret through as a plain variable)."""
+    ids: list[str] = []
+    rest = iter(args[len(_p("variables update")):])
+    for tok in rest:
+        name = _flag_name(tok)
+        if not tok.startswith("-"):
+            ids.append(tok)
+        elif name in _VARIABLE_VALUE_FLAGS:
+            if _inline_value(tok) is None:
+                next(rest, None)
+        elif name not in _VARIABLE_BOOL_FLAGS:
+            return None
+    return ids[0] if len(ids) == 1 else None
+
+
 def _confirm_reason(path: Path, args: list[str]) -> str:
     if path == _p("gitops create"):
         modes = [m.strip().lower() for m in _flag_values(args, "--mode")]
@@ -725,6 +801,10 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
             f"`{' '.join(path)}` is blocked for --backup-path {pushed_env}: .env files hold secrets and would be "
             f"pushed to the git repository. Leave them out of the backup paths, or set this up in the Arcane web UI.",
         )
+
+    secret_write = global_secret_write(path, clean)
+    if secret_write:
+        return result(Decision.BLOCK, f"`{' '.join(path)}` is blocked: {secret_write} {_UI}")
 
     takeover = host_takeover(path, clean)
     if takeover:
