@@ -5,7 +5,7 @@ description: Review container image vulnerabilities reported by Arcane, prioriti
 
 # Vulnerability review with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_vuln_board`, `arcane_patch_board`.
+Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_check`, `arcane_vuln_board`.
 
 ## Ground rules
 - Resolve `env_id` first with `arcane_environments` when more than one environment exists.
@@ -13,7 +13,9 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_vuln_boar
 - `needs_confirmation: true` means stop and ask. Never auto-retry with `confirm=true`.
 
 ## Steps
-In apps that render MCP Apps, start with `arcane_vuln_board` (read-only: images ranked running first with critical/high counts; `image` lists one image's CVEs and shows the scan, update and ignore commands); it covers steps 1 to 3.
+Start with `arcane_check {"what": "vulns"}` (read-only: images ranked running first with critical/high counts; `image`
+lists one image's CVEs and shows the scan, update and ignore commands); it covers steps 1 to 3. Open
+`arcane_vuln_board` instead only if the user asks to see the board or wants to browse the images themselves.
 
 1. **Overview.** `["images", "vulnerabilities", "summary"]`. Expect big totals on a homelab (hundreds of criticals,
    thousands of highs across dozens of images); the totals alone aren't actionable, so don't lead with them.
@@ -32,7 +34,7 @@ In apps that render MCP Apps, start with `arcane_vuln_board` (read-only: images 
 4. **Recommend an action per CVE (or group):**
    - **Update image.** A fixed version exists, or the upstream image has a newer tag. Check `["containers", "updates"]` / `["images", "updates", "summary"]`. Hand off to the arcane-safe-updates workflow.
    - **Patch in place.** Arcane's Scheduled Image Patching (Copacetic, Arcane v3.4+) rebuilds an image with its
-     fixable OS-package CVEs fixed, as a `<tag>-patched` image, and can deploy it. `arcane_patch_board` shows
+     fixable OS-package CVEs fixed, as a `<tag>-patched` image, and can deploy it. `arcane_check {"what": "patching"}` shows
      whether it's on, the After verification mode, which images it can patch (`targets` with fixable counts), why
      others fail (`failure_groups` by cause) and deployments waiting for approval; follow the arcane-image-patching
      playbook. A container running a `-patched` tag has already been patched: its remaining CVEs are the ones

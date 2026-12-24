@@ -78,6 +78,11 @@ def filter_line(payload: Item) -> str | None:
     return f"Filtered: only items whose {NameFilter(**f).describe()}." if f else None
 
 
+def more_line(total: int, shown: int) -> list[str]:
+    """'... and N more' for render_text, so a cut list never reads as the whole list."""
+    return [f"- ... and {total - shown} more"] if total > shown else []
+
+
 def _needle(value: str | None, what: str) -> str | None:
     if value is None:
         return None

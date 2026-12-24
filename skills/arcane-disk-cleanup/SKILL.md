@@ -5,7 +5,7 @@ description: Free disk space on Docker hosts managed by Arcane by measuring volu
 
 # Disk cleanup with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
+Tools: `arcane_environments`, `arcane_check`, `arcane_disk_board`, `arcane_run`, `arcane_cli_help`.
 
 ## Ground rules
 - Resolve `env_id` first with `arcane_environments` when more than one environment exists.
@@ -21,7 +21,9 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`.
 - Leave the MCP server's own project (`arcane-cli-mcp`) and its volumes alone.
 
 ## Steps
-In apps that render MCP Apps, start with `arcane_disk_board` (read-only sizes, candidates and the command for each; `volume` adds who uses it); it covers the measuring in step 1 and 2.
+Start with `arcane_check {"what": "disk"}` (read-only sizes, candidates and the command for each; `volume` adds who
+uses it); it covers the measuring in step 1 and 2. Open `arcane_disk_board` instead only if the user asks to see the
+board or wants to go through the volumes themselves.
 
 1. **Measure.**
    - `["system", "info"]` for host disk and Docker usage, if available.

@@ -5,7 +5,7 @@ description: Copy or move one or many Arcane compose projects, with their volume
 
 # Copy or move a project to another agent
 
-Tools: `arcane_project_migrate`, `arcane_environments`, `arcane_status_board`, `arcane_project_view`, `arcane_run`,
+Tools: `arcane_project_migrate`, `arcane_environments`, `arcane_check`, `arcane_run`,
 `arcane_env_copy`,
 `arcane_project_compose`, `arcane_project_file`, `arcane_env_fill`, `arcane_cli_help` (arcane-cli-mcp server).
 
@@ -72,7 +72,7 @@ The rest of this skill is the manual way, for one project at a time or when the 
 
 ## Steps
 1. **Pick both agents.** `arcane_environments`; confirm the source and the target with the user by name.
-2. **Look at the project on the source.** `arcane_project_view {"project": "<name>", "env_id": "<source>"}`:
+2. **Look at the project on the source.** `arcane_check {"what": "project", "project": "<name>", "env_id": "<source>"}`:
    state, containers, and the volumes and bind mounts its services use. Tell the user what will and won't
    come along:
    - **Named volumes** in the project are copied with `--volumes` (the source is **stopped** while their data
@@ -124,8 +124,8 @@ The rest of this skill is the manual way, for one project at a time or when the 
    `env_unfilled: []`.
 7. **Start it and verify.** `["projects", "up", "<new name>"]` with `env_id` set to the target (if it is
    already running because nothing needed to change, but you changed something anyway, use `redeploy`).
-   Then `arcane_status_board {"project": "<new name>", "env_id": "<target>"}`: running, and healthy where
-   there is a healthcheck. If not, use `arcane_project_view` for the failing container's logs.
+   Then `arcane_check {"what": "status", "project": "<new name>", "env_id": "<target>"}`: running, and healthy where
+   there is a healthcheck. If not, use `arcane_logs` for the failing container's logs.
 
 ## Finish
 - Summarise: what moved where, volumes copied, `.env` check result (names only), the target's state.

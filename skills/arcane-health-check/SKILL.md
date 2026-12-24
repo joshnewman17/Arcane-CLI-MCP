@@ -5,11 +5,12 @@ description: One read-only pass over a homelab managed by Arcane - environment s
 
 # Homelab health check with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_patch_board` (arcane-cli-mcp server).
+Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_check` (arcane-cli-mcp server).
 
 ## Ground rules
 - **Read-only.** Make no changes. If something needs fixing, report it and name the skill that handles it
   (arcane-project-triage, arcane-safe-updates, arcane-disk-cleanup, arcane-vuln-review, arcane-image-patching).
+- Answer in text. This is a report, often a scheduled one: don't open the interactive boards for it.
 - Keep calls compact (the default). Use the server-side filters instead of pulling full lists.
 - Report problems first. A healthy item is one line in the summary, not a paragraph.
 
@@ -23,13 +24,13 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_patch_boa
 3. **Jobs.** `["jobs", "list"]`. Report any job whose `lastRun.status` is `failed` or `partial`, with its message and
    `failures` (e.g. an image-update check that's `partial` because one registry denied access: name the image).
    **Vulnerability Scan** (`vulnerability-scan`) counts too: a `partial` or `failed` run means some images went
-   unscanned, so the vuln board under-reports. If the message or `failures` say `failed to download vulnerability
+   unscanned, so the vulnerability counts under-report. If the message or `failures` say `failed to download vulnerability
    DB` / `DB error` / `OCI artifact error`, report it as its own cause: Trivy couldn't fetch its database (usually
    rate limiting on the DB registry). The fix is in the Arcane UI (Settings > Security): switch **Trivy DB Registry**
-   between ghcr.io and docker.io, or set a **Trivy Server URL**. `arcane_vuln_board` shows the same job status and
+   between ghcr.io and docker.io, or set a **Trivy Server URL**. `arcane_check {"what": "vulns"}` shows the same job status and
    lists the images whose scan failed.
    **Image Auto Patch** (`auto-patch`) counts too: a `failed` or `partial` last run means images went unpatched.
-   Don't list its failures one by one: call `arcane_patch_board` (with `env_id`) once and report its
+   Don't list its failures one by one: call `arcane_check {"what": "patching", "env_id": "<env>", "format": "json"}` once and report its
    `failure_groups` (cause and count, non-retryable first) and its pending patch deployments (`counts.pending`),
    which wait for someone to approve or reject them. A `containerd_store` group, or the job's
    `unmetPrerequisites`, means nothing patches at all. `repo_lag` and `interrupted` alone are routine.
@@ -44,7 +45,7 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_patch_boa
    **Repeated update failures.** In the failed activity from step 2, look for `auto_update` (and redeploy) entries
    for the same `resourceName` on more than one run. A project that fails every auto-update run is stuck, not
    unlucky: often a container-name conflict (`The container name "/x" is already in use`) or a stopped project.
-   Report it once with the cause; `arcane_updates_board` shows the same item as blocked.
+   Report it once with the cause; `arcane_check {"what": "updates"}` shows the same item as blocked.
 5. **Pending updates.** `{"args": ["containers", "list", "--all"], "filter_has_update": true}`. Count them and name the
    notable ones (databases, moving tags like `:latest`/`:nightly`, the reverse proxy). Mention containers with
    `image_untagged: true`: Arcane can't tell whether they're current.

@@ -268,14 +268,31 @@ def test_ui_enabled_setting(tmp_path):
 
 
 def test_descriptions_scope_questions_about_one_app():
-    """A question about one app ("what version of Frigate?") must get a filtered board, not the overview."""
+    """A question about one app ("what version of Frigate?") must get a filtered answer, not the overview."""
     from arcane_mcp import server
-    for desc in (server.STATUS_DESCRIPTION, server.UPDATES_DESCRIPTION, server.VULN_DESCRIPTION):
+    for desc in (server.CHECK_DESCRIPTION, server.STATUS_DESCRIPTION, server.UPDATES_DESCRIPTION,
+                 server.VULN_DESCRIPTION):
         assert "ALWAYS pass" in desc
-    assert "never call this without a filter for a question\nabout one app" in server.STATUS_DESCRIPTION
+    assert "never answer a question about one app without a filter" in server.CHECK_DESCRIPTION
+    assert '{"what": "status", "container": "frigate"}' in server.CHECK_DESCRIPTION
     assert '{"container": "frigate"}' in server.STATUS_DESCRIPTION
-    assert "ALWAYS pass that name as container=" in server.INSTRUCTIONS
-    assert "Never answer a question about one app with an unfiltered\n  board" in server.INSTRUCTIONS
-    # The project view needs an exact compose project; loose containers go to the filtered status board.
-    assert "use arcane_status_board with container= first" in server.INSTRUCTIONS.replace("\n  ", " ")
+    flat = server.INSTRUCTIONS.replace("\n  ", " ")
+    assert "ALWAYS pass that name as container=" in flat
+    assert "Never answer a question about one app with an unfiltered result" in flat
+    # The project view needs an exact compose project; loose containers go to the filtered status.
+    assert 'use what="status" with container= first' in flat
     assert "arcane_status_board with `container` instead" in server.PROJECT_DESCRIPTION
+
+
+def test_boards_are_described_as_on_request_only():
+    """The tool choice is the only thing that decides whether a card shows, so every board has to say when not to."""
+    from arcane_mcp import server
+    for what, desc in {"status": server.STATUS_DESCRIPTION, "updates": server.UPDATES_DESCRIPTION,
+                       "disk": server.DISK_DESCRIPTION, "vulns": server.VULN_DESCRIPTION,
+                       "patching": server.PATCH_DESCRIPTION, "project": server.PROJECT_DESCRIPTION}.items():
+        assert "call this only when the user asks" in desc
+        assert f'arcane_check with what="{what}" instead' in desc
+        assert "Prefer this" not in desc
+    text = server.INSTRUCTIONS
+    assert "arcane_check" in text[:600]  # hosts may cut long instructions, so the rule has to come first
+    assert text.index("arcane_check") < text.index("arcane_status_board")

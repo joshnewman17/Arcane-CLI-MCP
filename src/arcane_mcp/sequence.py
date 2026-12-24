@@ -96,7 +96,7 @@ class UpdateSequence:
                                                        "write container:<name> or project:<name>"})
                 continue
             if not matches:
-                refused.append({"item": raw, "reason": "no pending update for it on arcane_updates_board "
+                refused.append({"item": raw, "reason": "no pending update for it in arcane_check what=updates "
                                                        "(already up to date, or not found)"})
                 continue
             item = matches[0]

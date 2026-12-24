@@ -5,7 +5,7 @@ description: Diagnose a misbehaving Docker Compose stack (Arcane "project") - wo
 
 # Project (stack) triage with Arcane
 
-Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_api_get` (read-only fallback).
+Tools: `arcane_environments`, `arcane_check`, `arcane_logs`, `arcane_run`, `arcane_cli_help`, `arcane_api_get` (read-only fallback).
 
 ## Ground rules
 - Resolve `env_id` first with `arcane_environments` when more than one environment exists.
@@ -13,7 +13,9 @@ Tools: `arcane_environments`, `arcane_run`, `arcane_cli_help`, `arcane_api_get` 
 - `needs_confirmation: true` means stop and ask. Never auto-retry with `confirm=true`.
 
 ## Steps
-In apps that render MCP Apps, `arcane_project_view` (read-only, `project` plus optional `container` for recent logs) shows steps 2 and 3 in one view; use it once you know the project.
+`arcane_check {"what": "project", "project": "<project>"}` (read-only; add `container` for its recent logs) covers steps
+2 and 3 in one call; use it once you know the project. `arcane_project_view` shows the same as an interactive card:
+only when the user asks to see it.
 
 1. **Find the project.** `["projects", "list", "--all"]`. Match the user's description to a project name. Ask if it's ambiguous.
 2. **Project details.** `["projects", "get", "<project>"]`. Note its status, services, and compose/env file locations.

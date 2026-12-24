@@ -12,7 +12,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, TextIO, TypeVar
+from functools import partial
+from typing import Any, Literal, TextIO, TypeVar
 from urllib.parse import parse_qs
 
 import anyio.to_thread
@@ -78,29 +79,31 @@ Manage a Docker homelab through Arcane (https://getarcane.app) via the official 
 
 Workflow:
 - Call arcane_environments first when more than one environment may exist, and pass env_id explicitly.
-- For "how is everything running" / "what's down or needs updating", call arcane_status_board (read-only).
+- To look anything up, call arcane_check (read-only): what= status, updates, vulns, disk, patching or project.
+  It answers in text and shows nothing on screen. Use it for questions ("is Frigate up?", "anything
+  vulnerable?", "what needs updating?"), for checks before, during or after other work, and always in
+  scheduled or unattended runs.
+- The board tools (arcane_status_board, arcane_updates_board, arcane_vuln_board, arcane_disk_board,
+  arcane_patch_board, arcane_project_view) hold the same data, but every call puts an interactive card in the
+  user's chat. Call one only when the user asks to see, open or show a board (or a dashboard, table or view), or
+  wants to go through a long list themselves ("let me go through my pending updates"). One card per request:
+  don't open a second one to check something, and don't call arcane_check for data a card just returned. When in
+  doubt, use arcane_check.
 - When the user names one app, project or container ("is Frigate up?", "what version of Immich am I on?",
-  "does Paperless need an update?"), ALWAYS pass that name as container= (or project=) to the status, updates
-  or vuln board, so the board shows only that app. Never answer a question about one app with an unfiltered
-  board. The status board's filtered text lists each matching container with its image; the image tag is
+  "does Paperless need an update?"), ALWAYS pass that name as container= (or project=), with what="status",
+  "updates" or "vulns" (and on a board, if they asked for one). Never answer a question about one app with an
+  unfiltered result. The filtered status lists each matching container with its image; the image tag is
   the version unless it says it is a moving tag (latest, stable, ...). If nothing matches, try the other
   filter or a shorter name.
-- To look into one compose project (state, containers, recent logs of one), call arcane_project_view (read-only;
-  logs follow the LOGS_ENABLED / LOGS_EXCLUDE rules; restart/redeploy commands it shows are suggestions, not
-  actions). It needs the exact project name; for a container that isn't in a project, or when you aren't sure
-  of the name, use arcane_status_board with container= first.
-- For CVEs / "is anything vulnerable", call arcane_vuln_board: images ranked with running ones first, and the
-  critical/high CVEs of one image (read-only; scan, update and ignore commands it shows are suggestions only).
-- For Arcane's Scheduled Image Patching (`-patched` images, the auto-patch job, patch failures, patch deployments
-  waiting for approval), call arcane_patch_board (read-only; all_agents=true covers every agent's deployments).
-- Before cleaning up disk space, call arcane_disk_board: volume and image sizes, cleanup candidates and the
-  command for each (read-only; commands it shows are suggestions, not actions).
-- Before updating, call arcane_updates_board: what has a newer image, risk levels, blockers, and the command to run
-  for each (read-only; commands it shows are suggestions, not actions). To apply several approved updates, use
+- To look into one compose project (state, containers, recent logs of one), use what="project" with the exact
+  project name (logs follow the LOGS_ENABLED / LOGS_EXCLUDE rules). For a container that isn't in a project, or
+  when you aren't sure of the name, use what="status" with container= first.
+- Before updating, use what="updates" (risk levels, blockers, the command for each); before cleaning up disk space,
+  what="disk" (sizes, cleanup candidates, the command for each). To apply several approved updates, use
   arcane_update_sequence: one at a time on the server, with a health wait, stopping at the first failure.
 - To copy or move projects to another agent (one or many, with .env or path changes on the new host), use
   arcane_project_migrate: it previews the plan, then moves one at a time and stops at the first failure.
-- The screens above (and arcane_status_board) may show commands to run (hand-offs). The view itself never runs one.
+- arcane_check and the boards may show commands to run (hand-offs). They are suggestions: nothing there runs one.
   If you receive a message like "Please run this from the Arcane board: arcane_run {...}", the user clicked it:
   run exactly that command with arcane_run, and follow the usual confirmation rules (ask first when the result
   says needs_confirmation). Otherwise run one only when asked to.
@@ -528,9 +531,9 @@ unhealthy container or timeout it STOPS and returns that item's error, recent lo
 items after it are not touched. The answer is one summary: each item's image and old -> new version, its
 health, the update's activity id and the previous image for a rollback.
 
-- `items`: names as shown on arcane_updates_board (container or project names; write container:<name> or
-  project:<name> if both exist), at most 20, leaf services first. Call arcane_updates_board first and show
-  the user the list.
+- `items`: names as listed by arcane_check what="updates" (container or project names; write container:<name>
+  or project:<name> if both exist), at most 20, leaf services first. Read that list first and show the user
+  what you'll update.
 - Every item must have a pending update and is checked before anything runs: the MCP server's own
   deployment and blocked items (a Postgres major-version change, a container-name conflict) are refused,
   and then nothing runs.
@@ -547,9 +550,9 @@ PATCH_IMAGE_DESCRIPTION = """\
 Patch up to 10 scanned images now with Arcane's Copacetic patching (Arcane v3.4+), the way Security > Patches
 does: each becomes a `<tag>-<suffix>` image (suffix `patched` by default) with its fixable OS-package CVEs fixed.
 Running containers are NOT touched by this call; whether a patched image is deployed follows the agent's After
-verification setting and project policies (see arcane_patch_board).
+verification setting and project policies (see arcane_check what="patching").
 
-- `images`: image references or IDs from arcane_patch_board `targets` (only scanned images with fixable CVEs are
+- `images`: image references or IDs from arcane_check what="patching" `targets` (only scanned images with fixable CVEs are
   accepted; anything else is refused before anything runs).
 - confirm=false (default) is a dry run: per image the fixable/total CVE counts it would clear, the patched tag it
   would produce, its last patch result and warnings (locally built, digest-pinned, failed last time for a cause a
@@ -574,12 +577,12 @@ Approve, reject or roll back one patch deployment (Arcane's Security > Deploymen
   retry.
 - reject: marks a pending proposal as rejected; nothing restarts.
 - rollback: recreates the workload on its previous image (deployed or failed rows that kept one).
-Take `deployment_id` and the allowed `actions` from arcane_patch_board; an action that doesn't apply to the
+Take `deployment_id` and the allowed `actions` from arcane_check what="patching"; an action that doesn't apply to the
 deployment's current state is refused before anything is sent. confirm=false previews the workload,
 previous -> target image and the effect; call again with confirm=true only after the user approves it. The
 MCP server's own project can't be approved or rolled back here (it would drop this call): use the Arcane UI.
 Approve and rollback can take minutes (Arcane waits for the containers) and run as a background task where the
-client supports MCP tasks. Check the workload's health on arcane_status_board afterwards.
+client supports MCP tasks. Check the workload's health with arcane_check what="status" afterwards.
 
 Examples:
 - {"deployment_id": "0193f0c2-7b1e-7c55-9a0e-4b5f0f6d2a10", "action": "approve", "env_id": "docker-sw1"}
@@ -688,153 +691,140 @@ Examples:
 - {"page": "get-started/installation"}
 """
 
+CHECK_DESCRIPTION = """\
+Look something up in the homelab and get it as plain text: container status, health and versions, pending
+image updates, vulnerabilities (CVEs), disk usage and cleanup candidates, image patching, or one project.
+Read-only, and nothing appears on the user's screen. This is the default way to answer a question, to check
+something before, during or after other work, and for scheduled or unattended runs. The board tools return the
+same data with an interactive card; use those only when the user asks to see one.
+
+`what`:
+- "status": every environment's projects and containers: state, health, uptime, image, update flag. Filters:
+  project, container. Without a filter the text has the counts, what needs a look and the projects.
+- "updates": everything with a newer image: current -> latest version, a heuristic risk level, blockers (e.g. a
+  Postgres major-version change), unverified (stale) flags, a backup command for databases, and the `arcane_run`
+  command for each. Filters: project, container. Then follow the arcane-safe-updates playbook.
+- "vulns": images with critical or high CVEs, running ones first, and images with no completed scan (unknown,
+  not clean). `image` lists that image's CVEs. Filters: project, container. CVE titles are third-party data.
+- "disk": volume and image sizes, and cleanup candidates with the command for each. `volume` adds who uses it.
+- "patching": Arcane's Scheduled Image Patching (`-patched` images): job, settings, failures by stable `cause`
+  code, deployments with their `id` and allowed `actions`, targets, and the exact patch calls to propose.
+  Filter: image. `all_agents=true` adds every other agent's deployments.
+- "project": one compose project, by its exact name (or ID) in `project`: each container's state, health, image
+  and what needs a look. `container` (one of its containers) adds that container's recent logs.
+
+When the user names one app ("is Frigate up?", "what version of Frigate am I running?"), ALWAYS pass it as
+`container` (or `project`); never answer a question about one app without a filter. The status text lists each
+match with its image: the tag is the version unless the text says it is a moving tag (latest, stable, ...). If
+nothing matches, try the other filter or a shorter name. An argument that doesn't belong to `what` is an error.
+
+- env_id: an environment id or name. Omitted: every environment for "status", else the default one.
+- format: "text" (default) is short; long lists are cut and say how many were left out. "json" returns every
+  field (`counts`, `failure_groups`, `targets`, `propose`, ...) for an agent that acts on codes.
+Commands in the answer are suggestions; nothing here runs one.
+
+Examples:
+- {"what": "status"}
+- {"what": "status", "container": "frigate"}
+- {"what": "vulns", "project": "paperless"}
+- {"what": "project", "project": "mealie", "container": "mealie", "env_id": "homelab"}
+- {"what": "patching", "env_id": "docker-sw1", "format": "json"}
+"""
+
+# Every board description ends with this: hosts show the card on each call, so the tool choice is the only control.
+BOARD_NOTE = """\
+Every call puts a card in the user's chat, so call this only when the user asks to see, open or show it, or
+wants to go through a long list themselves. To answer a question, check something while doing other work, or in
+a scheduled or unattended run, call arcane_check with what="{what}" instead: same data, as text, no card.
+"""
+
 STATUS_DESCRIPTION = """\
-Read-only status board for the homelab, or for one app: every Arcane environment with its projects and
-containers, their state, health, uptime, image and whether an image update is available. Use it when the
-user asks how things are running, what's down or unhealthy, or what needs updating, and for one app's
-state or version. In Claude apps that support interactive connectors it renders as a live board; elsewhere
-the text answer lists the counts and everything that needs a look. It never changes anything; to act on
-what it shows, use arcane_run (and follow its confirmation rules).
-
-When the user names one app, project or container ("is Frigate up?", "what version of Frigate am I
-running?"), ALWAYS pass it as `container` (or `project`); never call this without a filter for a question
-about one app. With a filter the board shows only what matches, environments without a match are left out,
-and the text lists each matching container with its state and image. The image tag is the version unless
-the text says it is a moving tag (latest, stable, ...). If nothing matches, try the other filter or a
-shorter name.
-
+Open the interactive status board: every Arcane environment with its projects and containers, their state,
+health, uptime, image and update flag, what needs a look first. Read-only.
+""" + BOARD_NOTE.format(what="status") + """
 - env_id: an environment id or name to show only that one; omit it for every environment.
 - project: only projects whose name contains this (case-insensitive), with their containers.
 - container: only containers whose name contains this (case-insensitive), and their projects.
+ALWAYS pass `container` (or `project`) when the user asked to see one app.
 
 Examples:
-- {}
-- {"env_id": "homelab"}
-- {"container": "frigate"}
-- {"project": "immich"}
+- {}   ("show me the status board")
+- {"container": "frigate"}   ("show me Frigate on the board")
 """
 
 UPDATES_DESCRIPTION = """\
-Read-only update review for one environment: every container or project with a newer image, its current
-and latest version, a risk level (low / medium / high) from the kind of update (a new build of the same tag
-vs. a new tag or major version), the image (database, core infra) and its tag (moving or pre-release); these
-are heuristics, not a compatibility check. It also says when Arcane last checked each item (older than
-UPDATE_STALE_MINUTES is "unverified", with a re-check command), which items share an image, stopped projects
-(an upgrade starts them), container-name conflicts and the last failed automatic update, a backup command
-for databases, images Arcane can't check (untagged), and whether the auto-update job is on. A Postgres
-major-version change or a name conflict is shown as blocked, with no update command. Every other item
-carries the `arcane_run` command that would update it; it is only shown, never run.
-Prefer this over arcane_run when the user asks what needs updating or wants to review updates before
-applying them, then follow the arcane-safe-updates playbook. In Claude apps that render interactive
-connectors it is a sortable review table; elsewhere the text answer lists every item. When the user asks
-about one app ("does Immich need an update?"), ALWAYS pass its name as `project` or `container`.
-
+Open the interactive update review for one environment: a sortable table of every container or project with a
+newer image, its current and latest version, risk level (a heuristic), blockers, backup command and the
+`arcane_run` command that would update it (shown, never run). Read-only.
+""" + BOARD_NOTE.format(what="updates") + """
 - env_id: an environment id or name; omit it for the default environment.
 - project: only projects whose name contains this (case-insensitive), with their containers.
 - container: only containers whose name contains this (case-insensitive), and their projects.
+ALWAYS pass `project` or `container` when the user asked to see one app.
 
 Examples:
-- {}
-- {"env_id": "homelab"}
-- {"project": "immich"}
+- {}   ("let me go through my pending updates")
+- {"env_id": "homelab", "project": "immich"}
 """
 
 DISK_DESCRIPTION = """\
-Read-only disk review for one environment: volume sizes (largest first, with whether any container uses
-each), unused images, stopped containers, and cleanup candidates: unreferenced named volumes (one each),
-the empty anonymous volumes as one group, and unused images. Each candidate carries the `arcane_run`
-command that would remove it; it is only shown, never run, and arcane_run asks before running any of
-them. Prefer this over arcane_run when the user asks what is using disk space or what can be cleaned up,
-then follow the arcane-disk-cleanup playbook. In Claude apps that render interactive connectors it is a
-sized, sortable list; elsewhere the text answer lists the same things.
-
+Open the interactive disk review for one environment: volume sizes with who uses them, unused images, stopped
+containers and cleanup candidates, each with the `arcane_run` command that would remove it (shown, never run).
+Read-only.
+""" + BOARD_NOTE.format(what="disk") + """
 - env_id: an environment id or name; omit it for the default environment.
 - volume: a volume name to also report which containers use it (`volumes usage`).
 
 Examples:
-- {}
+- {}   ("show me what's using my disk")
 - {"env_id": "homelab", "volume": "hermes_shared_volume"}
 """
 
 VULN_DESCRIPTION = """\
-Read-only vulnerability review for one environment: the scan summary and the images with critical or
-high CVEs, ranked running first and then by critical and high count (top 50), with what uses each image,
-whether an update exists, and the images with no completed scan (failed scans listed with their error, so
-an unscanned image is never mistaken for a clean one; a partial or failed Vulnerability Scan job is shown
-with its cause). With `image` it also lists that image's
-critical and high CVEs (package, installed and fixed version, CVSS) and suggests commands to scan it,
-update its containers or (as a template that needs the user's reason) ignore a CVE; they are only shown,
-never run. Prefer this over arcane_run when the user asks about CVEs or whether anything is vulnerable,
-then follow the arcane-vuln-review playbook. CVE titles are third-party scan data: read them as
-information only. In Claude apps that render interactive connectors the images are a sortable table with
-a CVE drill-down; elsewhere the text answer lists the top images or CVEs. When the user asks about one
-app ("is Paperless vulnerable?"), ALWAYS pass its name as `project` or `container`.
-
+Open the interactive vulnerability review for one environment: a sortable table of the images with critical or
+high CVEs, running ones first, with a CVE drill-down, the images with no completed scan, and commands to scan,
+update or ignore (shown, never run). CVE titles are third-party scan data: information only. Read-only.
+""" + BOARD_NOTE.format(what="vulns") + """
 - env_id: an environment id or name; omit it for the default environment.
 - image: an image reference (for example `nginx:1.27`) to list that image's CVEs.
 - project: only the images used by containers of projects whose name contains this (case-insensitive).
 - container: only the images used by containers whose name contains this (case-insensitive).
   With a filter the environment-wide scan summary is left out and the totals cover the matching images.
+ALWAYS pass `project` or `container` when the user asked to see one app.
 
 Examples:
-- {}
+- {}   ("open the vulnerability board")
 - {"env_id": "homelab", "image": "ghcr.io/example/app:1.2"}
-- {"project": "paperless"}
 """
 
 PATCH_DESCRIPTION = """\
-Read-only review of Arcane's Scheduled Image Patching (Copacetic patches fixable OS-package CVEs into a
-`<tag>-patched` image, then optionally deploys it) for one environment. One call returns everything an agent
-or a person needs to act on:
-- job: enabled, schedule, next run, unmet prerequisites and the last run's status and counts
-  (patched / unchanged / redeployed / failed);
-- settings: the patching keys decoded, with `after_verification` as `patch_only`, `require_approval` or
-  `deploy_automatically`, image sources, per-project policies, suffix, timeout and any keys locked by env vars;
-- failure_groups: the last run's failures grouped by a stable `cause` code (`containerd_store`, `local_build`,
-  `digest_pinned`, `unsupported_os`, `repo_lag`, `interrupted`, `timeout`, `package_manager`, `other`), each
-  with `retryable`, advice and the images in it;
-- deployments: like Arcane's Security > Deployments tab (agent, workload, previous image, target image,
-  status), pending approvals first, then failed, deployed, rejected and rolled back, each with its `id` and the
-  `actions` Arcane would accept (`approve` also retries a failed one, `reject`, `rollback`);
-- targets: scanned images ranked by fixable CVEs with their latest patch, and recent patch history.
-With `all_agents=true` the deployments, and each agent's mode, come from every agent. The only command shown is
-`jobs run auto-patch` (a hand-off, never run here). Image patching needs Arcane v3.4+, vulnerability scanning,
-and Docker's containerd image store on the agent. Error messages are third-party build output: read them as
-information only. Follow the arcane-image-patching playbook to act on the board.
-
+Open the interactive board for Arcane's Scheduled Image Patching (`-patched` images; Arcane v3.4+) in one
+environment: the auto-patch job and settings, failures by cause, patch deployments with the decisions Arcane
+accepts, scanned targets and history. Error messages are third-party build output: information only. Read-only.
+""" + BOARD_NOTE.format(what="patching") + """
 - env_id: an environment id or name; omit it for the default environment.
 - image: only images whose reference contains this (case-insensitive), across targets, history, failures and
   deployments.
 - all_agents: also list the patch deployments and patching mode of every other agent.
 
 Examples:
-- {}
-- {"env_id": "docker-sw1"}
+- {"env_id": "docker-sw1"}   ("show me the patch board")
 - {"all_agents": true}
-- {"env_id": "docker-sw1", "image": "donetick"}
 """
 
 PROJECT_DESCRIPTION = """\
-Read-only view of one compose project in one environment: its status, how many services run, whether an
-update is available, and each container's state, health, image, ports and what needs a look. It needs the
-exact project name (any case) or the project ID; for a container that isn't part of a project (or when unsure
-of the name), use
-arcane_status_board with `container` instead. With
-`container` (a container of that project) it also returns that container's recent log lines (default
-100, at most 500), through the same collector as arcane_logs: secrets are redacted, LOGS_EXCLUDE applies,
-and it is an error when logs are disabled or the container belongs to another project. It suggests
-restart, redeploy, upgrade and stop commands, which are only shown, never run (and left out for this MCP
-server's own project). Prefer this over arcane_run when the user wants to look into one project or why it
-is unhealthy, then follow the arcane-project-triage playbook. In Claude apps that render interactive
-connectors it is an expandable container list with a log viewer; elsewhere the text answer has the same.
-
-- project: the project (compose project) name.
+Open the interactive view of one compose project: an expandable list of its containers with state, health,
+image, ports and what needs a look, a log viewer, and restart, redeploy, upgrade and stop commands (shown,
+never run). Read-only.
+""" + BOARD_NOTE.format(what="project") + """
+- project: the exact project name (any case) or project ID. For a container that isn't part of a project, use
+  arcane_status_board with `container` instead.
 - env_id: an environment id or name; omit it for the default environment.
-- container: a container of the project whose recent logs to include.
+- container: a container of the project whose recent logs to include (redacted, LOGS_EXCLUDE applies).
 - tail: number of log lines, 1 to 500 (default 100); only used with container.
 
 Examples:
-- {"project": "mealie"}
+- {"project": "mealie"}   ("open the Mealie project")
 - {"project": "mealie", "env_id": "homelab", "container": "mealie", "tail": 200}
 """
 
@@ -1030,6 +1020,38 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
     _view(PROJECT_VIEW_URI, "arcane_project_view", "Arcane project", PROJECT_DESCRIPTION, "project_view",
           arcane_project_view)
 
+    # The hosts render a view on every call of a tool that is linked to one (MCP Apps has no per-call opt-out),
+    # so the same data also needs a tool without a view. One tool for all six keeps the tool list short.
+    check_sources: dict[str, tuple[tuple[str, ...], Callable[..., dict[str, Any]], Callable[[dict[str, Any]], str]]] = {
+        "status": (("project", "container"), status_board.collect, render_text),
+        "updates": (("project", "container"), partial(updates.collect, runner), updates.render_text),
+        "vulns": (("image", "project", "container"), partial(vulns.collect, runner), vulns.render_text),
+        "disk": (("volume",), partial(disk.collect, runner), disk.render_text),
+        "patching": (("image", "all_agents"), partial(patches.collect, runner, api, redactor), patches.render_text),
+        "project": (("project", "container"), partial(project_screen.collect, runner, collector),
+                    project_screen.render_text),
+    }
+
+    def arcane_check(what: Literal["status", "updates", "vulns", "disk", "patching", "project"],
+                     env_id: str | None = None, project: str | None = None, container: str | None = None,
+                     image: str | None = None, volume: str | None = None, all_agents: bool = False,
+                     format: Literal["text", "json"] = "text", ctx: Context | None = None) -> CallToolResult:
+        takes, collect, text = check_sources[what]
+        given = {k: v for k, v in (("project", project), ("container", container), ("image", image),
+                                   ("volume", volume), ("all_agents", all_agents)) if v}
+        # Refused, not ignored: a dropped filter would answer a question about one app with everything.
+        extra = [k for k in given if k not in takes]
+        problem = (f"what={what!r} doesn't take {', '.join(extra)} (it takes {', '.join(takes)})" if extra
+                   else "what='project' needs project (its exact name)" if what == "project" and not project else None)
+        if problem:
+            return CallToolResult(content=[TextContent(type="text", text=problem)], is_error=True)
+        payload = as_caller(ctx, lambda: collect(env_id=env_id, **given))
+        if format == "json":
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(payload))],
+                                  structured_content=payload, is_error=not payload.get("ok"))
+        # Text only: hosts that put structured content in front of the model would pay for the whole payload.
+        return CallToolResult(content=[TextContent(type="text", text=text(payload))], is_error=not payload.get("ok"))
+
     # Skills over MCP (io.modelcontextprotocol/skills): the same playbook files, listed with skills/list
     # and read with resources/read, so supporting hosts load one only when a job needs it.
     # arcane_playbook and the prompts below stay for every other client.
@@ -1048,6 +1070,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                                 audit, principal))
 
     mcp = MCPServer(name="arcane-cli-mcp", version=__version__, instructions=INSTRUCTIONS, extensions=extensions)
+    plain_tools.append(("arcane_check", "Check the homelab (text)", CHECK_DESCRIPTION, arcane_check))
     for name, title, description, fn in plain_tools:
         mcp.tool(name=name, title=title, description=description,
                  annotations=ToolAnnotations(title=title, read_only_hint=True, open_world_hint=False))(fn)

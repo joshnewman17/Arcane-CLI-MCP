@@ -5,7 +5,7 @@ description: Check Docker containers managed by Arcane for newer images and upda
 
 # Safe container updates with Arcane
 
-Tools: `arcane_environments`, `arcane_updates_board`, `arcane_update_sequence`, `arcane_patch_board`, `arcane_run`, `arcane_cli_help`
+Tools: `arcane_environments`, `arcane_check`, `arcane_updates_board`, `arcane_update_sequence`, `arcane_run`, `arcane_cli_help`
 (arcane-cli-mcp server).
 
 ## Ground rules
@@ -24,15 +24,17 @@ Tools: `arcane_environments`, `arcane_updates_board`, `arcane_update_sequence`, 
   actually auto-updates depends on the **Auto Update** job: check `["jobs", "list"]`. If that job is disabled or has
   `unmetPrerequisites`, nothing is updated automatically; say so.
 - **Patched images.** A container on a `<tag>-patched` image (Arcane's Scheduled Image Patching, see the
-  arcane-image-patching playbook) was patched in place from `<tag>`. Before updating it, check its patch record on
-  `arcane_patch_board` (`image` filter): updating to a newer upstream tag replaces the patched image, and the next
+  arcane-image-patching playbook) was patched in place from `<tag>`. Before updating it, check its patch record with
+  `arcane_check {"what": "patching", "image": "<image>"}`: updating to a newer upstream tag replaces the patched image, and the next
   patch run patches the new one if it still has fixable OS CVEs. A pending patch deployment for the same workload
   goes stale once the container changes, so say so. Auto Update exclusions (excluded containers and the
   update-disabled label) and digest-pinned images also keep a workload out of patch deployments.
 
 ## Steps
-Start with `arcane_updates_board` (read-only): every pending update with its current -> latest version, a risk
-level, blockers and the command for each. It covers steps 1 and 2. Note the time you start (for step 4).
+Start with `arcane_check {"what": "updates"}` (read-only): every pending update with its current -> latest version, a
+risk level, blockers and the command for each. It covers steps 1 and 2. If the user wants to go through the list
+themselves ("show me my updates", "let me pick"), open `arcane_updates_board` instead (same data, as a sortable card).
+Check results after an update in text, not with another board. Note the time you start (for step 4).
 
 1. **Find updates.** `arcane_run {"args": ["containers", "updates", "--all"]}`
    (or `{"args": ["containers", "list", "--all"], "filter_has_update": true}`).
@@ -41,7 +43,7 @@ level, blockers and the command for each. It covers steps 1 and 2. Note the time
    Containers with `image_untagged: true` run an image Arcane only knows by its sha256 id, so they have no update
    status at all. Mention them separately rather than reporting them as up to date.
 2. **Summarise** in a short table: item, current -> latest version (or image/tag), project (if any), and the
-   board's risk level and notes. On the board:
+   risk level and notes from the check:
    - `level` comes from the update type: `same tag, new build` (a digest update, e.g. a `postgres:18` rebuild) is
      low; a new tag is medium; a major version bump or a database tag change is high.
    - **Unverified** (`stale`) items were last checked longer ago than UPDATE_STALE_MINUTES. Run their re-check

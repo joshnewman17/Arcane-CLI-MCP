@@ -6,7 +6,7 @@ description: Change a standalone container's settings, create a container from a
 # Containers, project files and inline builds
 
 Tools: `arcane_container_edit`, `arcane_container_create`, `arcane_project_file`, `arcane_image_build`,
-`arcane_project_compose`, `arcane_project_create`, `arcane_status_board`, `arcane_environments`, `arcane_run`.
+`arcane_project_compose`, `arcane_project_create`, `arcane_check`, `arcane_environments`, `arcane_run`.
 
 ## Ground rules
 - Every change previews first. `needs_confirmation: true` means stop, show the user the diff or spec, and ask.
@@ -21,7 +21,7 @@ Tools: `arcane_container_edit`, `arcane_container_create`, `arcane_project_file`
   `tmpfs` size or `ulimits`, so a container that needs them belongs in a project (`arcane_project_create`).
 
 ## Change a standalone container
-1. **Find it.** `arcane_status_board {"container": "<name>"}`. If it belongs to a project, change the
+1. **Find it.** `arcane_check {"what": "status", "container": "<name>"}`. If it belongs to a project, change the
    project's compose file with `arcane_project_compose` instead (an edit here would be undone by the next
    redeploy); `arcane_container_edit` refuses those.
 2. **Read its settings.** `arcane_container_edit {"container": "<name>"}`.
@@ -29,7 +29,7 @@ Tools: `arcane_container_edit`, `arcane_container_create`, `arcane_project_file`
    `capAdd` replace the whole list) and `env_set` / `env_unset` for environment variables.
 4. Tell the user that applying it **recreates** the container: it restarts, gets a new ID, and anything stored
    inside the container rather than in a volume is lost. Then apply with `confirm=true` after their yes.
-5. **Check** with `arcane_status_board {"container": "<name>"}` that it is running (and healthy, if it has a
+5. **Check** with `arcane_check {"what": "status", "container": "<name>"}` that it is running (and healthy, if it has a
    healthcheck).
 
 ## Create a container from a full spec
@@ -48,7 +48,7 @@ Tools: `arcane_container_edit`, `arcane_container_create`, `arcane_project_file`
    A YAML file with `services:` is checked for host-level settings like a compose file.
 3. Show the user the diff, then apply with `confirm=true` after their yes.
 4. Nothing is redeployed. Ask before `["projects", "redeploy", "<project>"]`, then check it with
-   `arcane_project_view`.
+   `arcane_check {"what": "project", "project": "<project>"}`.
 
 ## Build an image from a Dockerfile in chat
 1. **Pick the context.** A Dockerfile that needs no files (or only files already in a project's folder,
