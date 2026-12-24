@@ -1,6 +1,6 @@
 # arcane-cli-mcp
 
-A small, self-hosted **remote MCP server** that lets Claude manage a Docker homelab through
+A self-hosted **remote MCP server** that lets Claude manage a Docker homelab through
 [Arcane](https://getarcane.app). It wraps the official `arcane-cli` (pinned and baked into the
 image) instead of calling the REST API endpoint by endpoint. It exposes a few generic tools, and the
 safe operational workflows ship with it as [playbooks](#skills).
