@@ -55,14 +55,23 @@ def check_public_path(path: str) -> None:
     decoded = path
     for _ in range(3):
         decoded = unquote(decoded)
-    segments = {seg.split(";", 1)[0].lower() for seg in decoded.split("/")}
-    hit = sorted(segments & _PRIVATE_SEGMENTS)
+    parts = [seg.split(";", 1)[0].lower() for seg in decoded.split("/") if seg]
+    if _is_global_env(parts):
+        raise ApiPathError("arcane_api_get can't read an agent's global variables file: it can hold secret values. "
+                           "Use arcane_run with `variables list` or `secrets list`.")
+    hit = sorted(set(parts) & _PRIVATE_SEGMENTS)
     if hit:
         hint = " Use arcane_logs for container logs." if "logs" in hit else ""
         raise ApiPathError(
             f"arcane_api_get can't read {'/'.join(hit)} endpoints: they return logs, files or downloads that "
             f"bypass this server's log and file rules.{hint}"
         )
+
+
+def _is_global_env(segments: list[str]) -> bool:
+    """`/api/agents/<id>/templates/variables`: the agent's global variables file. Before Arcane 3.4.2 it held the
+    secrets' values too, and an agent can be older than the server."""
+    return any(pair == ("templates", "variables") for pair in zip(segments, segments[1:]))
 
 
 def validate_query(query: dict[str, Any] | None) -> dict[str, str | list[str]]:

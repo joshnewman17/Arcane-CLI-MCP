@@ -45,6 +45,18 @@ BLOCKED_CASES = [
     ["podman", "secrets", "create", "s"],
     ["podman", "secrets", "update", "s"],
     # arcane-cli v3.4
+    ["secrets", "create", "--key", "K", "--value", "v"],
+    ["secrets", "create", "--key", "K"],
+    ["secrets", "update", "s1", "--value", "v"],
+    ["secrets", "update", "s1", "--inject"],
+    ["variables", "create", "--key", "K", "--value", "v", "--secret"],
+    ["variables", "create", "--secret=true", "--key", "K", "--value", "v"],
+    ["variables", "create", "--key", "K", "--value", "v", "--secret=1", "--secret=false"],
+    ["variables", "create", "--key", "K", "--value", "v", "--secret", "false"],  # pflag reads this as --secret
+    ["variables", "create", "--key", "DB_PASSWORD", "--value", "v"],
+    ["variables", "create", "--key=api_key", "--value=v"],
+    ["variables", "update", "v1", "--secret"],
+    ["variables", "update", "v1", "--key", "DB_PASSWORD", "--value", "v"],
     ["repos", "credentials", "create"],
     ["repos", "credentials", "update", "c1"],
     ["secrets", "providers", "create", "--name", "x", "--preset", "p", "--credential", "token=t"],
@@ -100,9 +112,12 @@ CONFIRM_CASES = [
     ["projects", "run-job", "web", "migrate"],
     # arcane-cli v3.4
     ["repos", "credentials", "delete", "c1"],
-    ["secrets", "create", "--key", "K", "--value", "v"],
-    ["secrets", "update", "s1", "--value", "v"],
     ["secrets", "delete", "s1"],
+    ["variables", "create", "--key", "APPDATA", "--value", "/mnt/a"],
+    ["variables", "create", "--key", "APPDATA", "--value", "/mnt/a", "--secret=false"],
+    ["variables", "create", "--key", "USE_TOKEN", "--value", "true"],
+    ["variables", "update", "v1", "--value", "/mnt/b"],
+    ["variables", "delete", "v1"],
     ["secrets", "providers", "delete", "p1"],
     ["secrets", "providers", "refresh", "p1"],
 ]
@@ -365,3 +380,16 @@ def test_secrets_never_get_a_root_agent_flag():
     for path in (("secrets", "create"), ("secrets", "list"), ("secrets", "providers", "refresh")):
         assert not policy.env_scoped(path, 3)
     assert policy.env_scoped(("podman", "secrets", "list"), 3)
+
+
+@pytest.mark.parametrize("tail, expected", [
+    (["v1", "--value", "x"], "v1"),
+    (["--value", "x", "--key", "K", "v1"], "v1"),
+    (["--value=x", "--inject", "v1"], "v1"),
+    (["--value", "x"], None),
+    (["v1", "v2"], None),
+    (["--unknown", "v1", "s1"], None),
+    (["--", "s1"], None),
+])
+def test_variable_update_id_is_read_the_way_the_cli_reads_it(tail, expected):
+    assert policy.variable_update_id(["variables", "update", *tail]) == expected

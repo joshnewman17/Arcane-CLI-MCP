@@ -73,7 +73,8 @@ Arcane instance (LAN)
 - **Blocked entirely, even with `confirm=true`:** `auth login/logout/refresh/password/api-keys/federated/oidc`,
   `self-update *`, `system upgrade` (but `--check` / `--status` are allowed), `generate *`,
   `admin users|roles|federated|oidc|api-keys`, `admin backups restore|recovery`, `admin backups s3 create|update`,
-  `environments create|update|switch`, settings and notification-settings writes, `config set|show|init|backup`,
+  `environments create|update|switch`, global secrets (`secrets create|update`, `variables create|update --secret`),
+  secret providers and saved Git credentials, settings and notification-settings writes, `config set|show|init|backup`,
   and commands that read or write the MCP container's own filesystem (`images upload|export`,
   `projects export|import`, `* workspace download|put`, `volumes backups download|upload`, `templates download`).
 - **Host-level container settings are blocked too, even with `confirm=true`:** `containers create` with
@@ -170,7 +171,8 @@ Arcane instance (LAN)
     PEM private keys, and htpasswd hashes (`$apr1$`, bcrypt, ...);
   - values of credential flags in the echoed command and the audit log's `argv` (`--token`, `--password`,
     `--signing-key-passphrase`, `--secret-access-key`, `--recovery-key`, ..., and `--value` with
-    `variables create|update --secret` or `secrets create|update`). The value still reaches Arcane; it just isn't logged.
+    `variables create|update` or `secrets create|update` when they name a secret). An allowed value still
+    reaches Arcane; it just isn't logged.
 
   `${VAR}` placeholders are left alone, so compose files stay readable.
 - **Global cleanup:** every response drops `$schema` (it leaks Arcane's internal URL) and `grandTotalItems: 0`,
@@ -803,9 +805,13 @@ downloads a bare binary name.
 - Podman commands that take a local file (`kube play|down`, `quadlets install`) and podman secret
   create/update are blocked. Use the Arcane UI for those.
 - Saved Git credentials (`repos credentials create|update`) and external secret providers
-  (`secrets providers create|update|test`, Arcane v3.4) are blocked too: they carry credentials. Listing both works, and
-  so do global secrets with your confirmation (`secrets create|update|delete`), though a value given that way passes
-  through the chat. `variables list` no longer shows secrets since CLI v3.4; use `secrets list` (names only).
+  (`secrets providers create|update|test`, Arcane v3.4) are blocked too: they carry credentials. Listing both works.
+- Global secrets can't be created or changed: their values would pass through the chat. That covers `secrets
+  create|update`, `variables create|update --secret`, updating a variable that is already a secret, and giving a
+  value to a credential-named variable (`DB_PASSWORD`, `API_KEY`, ...). Set them in the Arcane UI. `secrets list` shows
+  names only (`variables list` leaves secrets out since CLI v3.4), and `secrets delete` works with your confirmation.
+- A container's environment shows the values it was started with. Credential-named ones are hidden, so give secrets
+  names that say so.
 - Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
   container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
   `projects copy|move` (with `--volumes` for its data), see [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md).

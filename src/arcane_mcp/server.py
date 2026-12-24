@@ -114,7 +114,7 @@ Workflow:
   that exact command. Only after a clear yes, call again with confirm=true. Never set confirm=true
   on your own initiative.
 - Some commands are blocked (auth, users/roles, self-update, Arcane upgrades, backup restore,
-  generate, environment connections), as are privileged containers and mounts of the Docker socket or
+  generate, environment connections, setting global secrets), as are privileged containers and mounts of the Docker socket or
   system paths. Tell the user to do those in the Arcane web UI.
 - self_target=true means the command would restart this MCP server (its own project or containers) and
   the call would drop. Recommend the Arcane UI; never set allow_self=true on your own initiative.

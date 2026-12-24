@@ -76,11 +76,22 @@ SECRET_VALUE_FLAGS = frozenset({
 })
 
 
-def redact_argv(args: list[str]) -> list[str]:
-    """Replace the values of credential flags in an argument list (``--token X`` and ``--token=X``)."""
+def is_secret_var_name(name: str) -> bool:
+    """Whether a variable's name says it holds a credential (``DB_PASSWORD``, ``API_KEY``, ...)."""
+    return bool(_SECRET_VAR_NAME.match(name))
+
+
+def redact_argv(args: list[str], hide_values: bool = False) -> list[str]:
+    """Replace the values of credential flags in an argument list (``--token X`` and ``--token=X``).
+
+    ``hide_values`` also hides ``--value``, for a variable known to be a secret."""
     # `variables create --secret --value X`, and `secrets create --value X`, which has no --secret flag.
-    secret_var = any(a in {"--secret", "secrets"} or (a.startswith("--secret=") and a[9:].lower() not in {"false", "0", "f"})
-                     for a in args)
+    # So does a credential-named variable (`--key DB_PASSWORD --value X`).
+    secret_var = hide_values or any(
+        a in {"--secret", "secrets"} or (a.startswith("--secret=") and a[9:].lower() not in {"false", "0", "f"})
+        or (a.startswith("--key=") and is_secret_var_name(a[6:].strip()))
+        or (a == "--key" and is_secret_var_name("".join(args[i + 1:i + 2]).strip()))
+        for i, a in enumerate(args))
     names = SECRET_VALUE_FLAGS | ({"--value"} if secret_var else set())
     out: list[str] = []
     hide_next = False

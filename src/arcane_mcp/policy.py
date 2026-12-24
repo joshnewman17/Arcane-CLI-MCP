@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import hostsafety
+from .audit import is_non_secret_var, is_secret_var_name
 
 Path = tuple[str, ...]
 
@@ -70,6 +71,7 @@ _GITOPS_RESOLVE = (
     "Settles a sync conflict: use_arcane (the default) pushes Arcane's copies of the files to git, "
     "use_repository overwrites the project's files with the repository's copies."
 )
+GLOBAL_SECRETS = "Global secrets can't be created or changed through MCP, because their values would pass through the chat."
 _LOCAL_FS = (
     "This command reads or writes files on the MCP server's own filesystem, "
     "which holds no user files and does hold credentials. Use the Arcane web UI."
@@ -140,6 +142,10 @@ BLOCKED: tuple[Rule, ...] = (
     # arcane-cli v3.4: saved Git credentials are read as JSON from stdin, which is never connected.
     Rule(_p("repos credentials create"), f"Git credentials can't be passed safely through MCP. {_UI}"),
     Rule(_p("repos credentials update"), f"Git credentials can't be passed safely through MCP. {_UI}"),
+    # Global secrets: the value would pass through the chat. `variables create|update` can set them too, see
+    # `global_secret_write`.
+    Rule(_p("secrets create"), f"{GLOBAL_SECRETS} {_UI}"),
+    Rule(_p("secrets update"), f"{GLOBAL_SECRETS} {_UI}"),
     # External secret providers carry credentials and decide where every agent's secrets come from. `update` and
     # `test --id` can also point a saved provider's stored credentials at another address.
     Rule(_p("secrets providers create"), f"Secret provider connections are out of scope. {_UI}"),
@@ -253,11 +259,7 @@ CONFIRM: tuple[Rule, ...] = (
                                             "templates (third-party compose files) from, or whether it is used."),
     Rule(_p("templates registries delete"), "Removes a template registry and the templates it provides."),
     Rule(_p("templates fetch"), "Makes the Arcane server download a template registry index from the given URL."),
-    # arcane-cli v3.4. Global secrets are global variables with a hidden value (`variables create --secret`).
-    Rule(_p("secrets create"), "Creates a global secret for every agent. Its value passes through this chat; "
-                               "entering it in the Arcane web UI avoids that."),
-    Rule(_p("secrets update"), "Changes a global secret that projects may be using. A new value passes through this "
-                               "chat; entering it in the Arcane web UI avoids that."),
+    # arcane-cli v3.4. No value is involved in these.
     Rule(_p("secrets delete"), "Deletes a global secret. Projects that reference it get an empty value the next time "
                                "they are deployed."),
     Rule(_p("secrets providers delete"), "Removes an external secret provider and every secret it supplies to "
@@ -711,6 +713,49 @@ def env_file_push(path: Path, args: list[str]) -> str | None:
     return None
 
 
+_VARIABLE_WRITES: frozenset[Path] = frozenset({_p("variables create"), _p("variables update")})
+_VARIABLE_VALUE_FLAGS = frozenset({"--key", "--value", "--request-timeout"})
+_VARIABLE_BOOL_FLAGS = frozenset({"--inject", "--secret", "--no-color"})
+
+
+def names_a_credential(key: str, args: list[str]) -> bool:
+    """Whether a `variables create|update` call would put a value in a variable whose name says it's a credential."""
+    return is_secret_var_name(key.strip()) and any(
+        v and not is_non_secret_var(key.strip(), v) for v in _flag_values(args, "--value"))
+
+
+def global_secret_write(path: Path, args: list[str]) -> str | None:
+    """Why a `variables create|update` call would set a global secret, or None.
+
+    `--secret` makes the variable a secret, and a credential-named one is a secret kept as a plain variable. An update
+    names its variable only by id, so ``CliRunner`` also looks the id up (``variable_update_id``)."""
+    if path not in _VARIABLE_WRITES:
+        return None
+    for tok in args[len(path):]:
+        if _flag_name(tok) == "--secret" and (_inline_value(tok) or "true").strip().lower() not in _BOOL_FALSE:
+            return GLOBAL_SECRETS
+    if any(names_a_credential(k, args) for k in _flag_values(args, "--key")):
+        return f"{GLOBAL_SECRETS} This variable's name says it holds a credential."
+    return None
+
+
+def variable_update_id(args: list[str]) -> str | None:
+    """The id in a `variables update` command, or None when it isn't exactly one id and flags this server knows
+    (the caller then refuses: guessing wrong could let a secret through as a plain variable)."""
+    ids: list[str] = []
+    rest = iter(args[len(_p("variables update")):])
+    for tok in rest:
+        name = _flag_name(tok)
+        if not tok.startswith("-"):
+            ids.append(tok)
+        elif name in _VARIABLE_VALUE_FLAGS:
+            if _inline_value(tok) is None:
+                next(rest, None)
+        elif name not in _VARIABLE_BOOL_FLAGS:
+            return None
+    return ids[0] if len(ids) == 1 else None
+
+
 def _confirm_reason(path: Path, args: list[str]) -> str:
     if path == _p("gitops create"):
         modes = [m.strip().lower() for m in _flag_values(args, "--mode")]
@@ -756,6 +801,10 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
             f"`{' '.join(path)}` is blocked for --backup-path {pushed_env}: .env files hold secrets and would be "
             f"pushed to the git repository. Leave them out of the backup paths, or set this up in the Arcane web UI.",
         )
+
+    secret_write = global_secret_write(path, clean)
+    if secret_write:
+        return result(Decision.BLOCK, f"`{' '.join(path)}` is blocked: {secret_write} {_UI}")
 
     takeover = host_takeover(path, clean)
     if takeover:

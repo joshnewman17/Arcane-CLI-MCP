@@ -381,6 +381,30 @@ class CliRunner:
         except FileNotFoundError:
             return 127, "", f"arcane-cli not found at {argv[0]}", False
 
+    def _secret_variable_update(self, args: list[str]) -> str | None:
+        """Why a `variables update` may not run: its id isn't a plain variable's. Anything unclear is refused.
+
+        `variables list` marks secrets, or (arcane-cli 3.4 and later) leaves them out, so only an id it shows as a
+        plain variable passes."""
+        blocked = "`variables update` is blocked: "
+        target = policy.variable_update_id(args)
+        if target is None:
+            return blocked + "give exactly one variable id (from `variables list`), then the flags."
+        code, stdout, _, _ = self.exec(self.base_argv() + ["variables", "list", "--json"],
+                                       self.settings.default_timeout_s)
+        parsed, data = parse_json(stdout)
+        rows = data.get("data") if parsed and isinstance(data, dict) else data
+        if code != 0 or not parsed or not isinstance(rows, list):
+            return blocked + "Arcane's variables couldn't be listed, so this server can't tell whether it is a secret."
+        row = next((r for r in rows if isinstance(r, dict) and str(r.get("id")) == target), None)
+        if row is None or row.get("isSecret"):
+            return (f"{blocked}{target} is not the id of a plain global variable. {policy.GLOBAL_SECRETS} "
+                    "Do this in the Arcane web UI.")
+        if policy.names_a_credential(str(row.get("key") or ""), args):
+            return (f"{blocked}{policy.GLOBAL_SECRETS} This variable's name says it holds a credential. "
+                    "Do this in the Arcane web UI.")
+        return None
+
     def display(self, args: list[str]) -> str:
         return self.redactor.text("arcane-cli " + " ".join(redact_argv(args)))
 
@@ -444,6 +468,15 @@ class CliRunner:
         if decision.decision is policy.Decision.BLOCK:
             self.audit.record(**audit, outcome="blocked", reason=decision.reason, exit_code=None, duration_ms=0)
             return {**base, "ok": False, "blocked": True, "error": decision.reason}
+
+        if decision.command_path == ("variables", "update"):
+            refusal = self._secret_variable_update(decision.args)
+            if refusal:
+                # The value was meant for a secret, so it stays out of the log and the result.
+                hidden = redact_argv(cmd_args, hide_values=True)
+                self.audit.record(**{**audit, "argv": hidden}, outcome="blocked", reason=refusal, exit_code=None,
+                                  duration_ms=0)
+                return {**base, "command": self.display(hidden), "ok": False, "blocked": True, "error": refusal}
 
         hit = self.self_target(decision, env)
         if hit and not (confirm and allow_self):
