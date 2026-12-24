@@ -173,9 +173,10 @@ def test_allowlist_refuses_everything_else(method, path, query, body, why):
         check(method, path, query, body)
 
 
-def test_allowlist_is_three_entries():
+def test_allowlist_is_exactly_the_documented_writes():
     assert [(a.method, a.name) for a in ALLOWLIST] == [
-        ("POST", "patch_image"), ("POST", "decide_deployment"), ("PATCH", "patch_settings")]
+        ("POST", "patch_image"), ("POST", "decide_deployment"), ("PATCH", "patch_settings"),
+        ("POST", "create_secret"), ("PATCH", "replace_secret")]
 
 
 def test_writer_refuses_before_sending_and_audits(settings, fake, cli):  # noqa: F811

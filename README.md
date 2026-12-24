@@ -61,6 +61,7 @@ Arcane instance (LAN)
 | `arcane_container_convert(container, project, service?, env_id?, confirm=false)` | Builds a compose project from a standalone container (for example an Unraid-managed one): image, ports, binds and volumes (reused, so data carries over), networks with static IPs, restart policy, labels, limits; every env variable becomes `${KEY}` and its value goes into the new project's `.env` server-side, and so does any credential-looking command-line argument (`--token <value>`, `--password=<value>`, `API_KEY=<value>`, or a value shaped like a token), which the command then references as `${VAR}`. A static IP keeps its MAC address; `service` defaults to the project name; on Unraid containers the variables Unraid adds itself (`HOST_OS`, `HOST_HOSTNAME`, `HOST_CONTAINERNAME`, `TCP_PORT_<n>`, `UDP_PORT_<n>`) are left out. The preview shows the compose file, the variable names and notes on what Arcane can't see (devices, GPUs, Unraid Extra Parameters). Creates the project without deploying it, returns its `project_id` and leaves the container running. Host-level settings are refused. |
 | `arcane_container_cutover(container, project, env_id?, rollback=false, confirm=false, health_timeout=120)` | The separately confirmed switch after `arcane_container_convert`: stops the old container (never removes it), brings the project up and waits until it is healthy: containers with a healthcheck must turn healthy within `health_timeout` seconds (at most 600), those without one must keep running for 15 s. If one is unhealthy, exits, restarts or times out, it takes the project down and starts the old container again. Reports `health` and `health_wait_seconds`. `rollback=true` goes back. Warns about Unraid autostart and auto-update. |
 | `arcane_env_fill(project, kind="settings", keys?, values?, env_id?, confirm=false)` | Fills a project's unfilled (`CHANGE_ME`) `.env` values with the user typing them. `settings` (ports, `TZ`, tags...): a form on clients with MCP forms (the agent's `values` prefilled), otherwise `values` + preview + `confirm=true`; credential-looking names are refused. `secrets`: never in chat or a form. With URL elicitation and `PUBLIC_URL`, a one-time link (single use, expires after `SECRET_LINK_TTL_S`) to a page on this server that writes straight into the `.env`; otherwise `fill_in_ui`, the project in the Arcane UI. Results show names only. See [approval forms](#approval-forms). |
+| `arcane_global_secret(name, scope?)`, or `(check)` | Creates an Arcane global secret, or replaces one's value, with the user typing the value on the same one-time page as `arcane_env_fill` (needs `PUBLIC_URL`, URL elicitation, Arcane v3). The page names the secret, says whether saving creates or replaces it and for which agents; a plain variable of that name becomes a secret. `scope` is `all` or one agent (default: an existing secret's own, else every agent). If the variable changed after the page was opened, nothing is saved. `check` tells whether it was saved. Without the page: `set_in_ui`, never the chat. |
 
 ### Safety model (enforced in code: [`policy.py`](src/arcane_mcp/policy.py))
 
@@ -216,6 +217,9 @@ let a server ask the user directly. This server uses it so that the **user**, no
   checks `Origin`. In bearer-token mode the token in the path is the credential (a browser can't send the MCP
   token); in Access mode the Access application must cover `/env-entry/` too (it does if it covers the whole
   hostname). **In bearer-token mode a link is not tied to a person:** anyone who sees an unused, unexpired link can submit it once, so prefer Access mode for this page. A requested name that already holds a value is marked on the page (and in the prompt) as one a typed value replaces. The write reads the `.env`, merges the values in and writes the whole file back, so an edit made to the same `.env` in the Arcane UI during that moment can be lost; the result re-reads the file and lists any key it couldn't verify (`not_verified`). Without URL elicitation or `PUBLIC_URL`, the result links the project in the Arcane UI.
+- **Global secrets** (`arcane_global_secret`) use the same page, links and limits. The value goes to Arcane's API in the
+  request body, never as an `arcane-cli` argument, and Arcane's own error text is not passed on. The Arcane API key
+  needs `variables:read`, `variables:create` and `variables:update`.
 
 Some agent clients answer forms automatically; with those, the form is no better than `confirm=true`. See
 [SECURITY.md](SECURITY.md).
@@ -261,7 +265,7 @@ takes `--config <path>`. When an `api_key` is set, the CLI ignores saved session
 | `ENV_COPY_ENABLED` | Offer `arcane_env_copy`, `arcane_container_convert`, `arcane_container_cutover` and `arcane_project_migrate`, which move real env values between projects and containers server-side (the agent sees names only). `false` leaves them out | `true` |
 | `APPROVAL_FORMS` | `auto`: confirm-marked writes are approved in a form where the client supports MCP form elicitation, with `confirm=true` elsewhere. `required`: a form or nothing (clients without forms can preview but not apply). `off`: `confirm=true` everywhere. Defaults to `off` for now because of a known issue (see [Approval forms](#approval-forms)) | `off` |
 | `ENV_FILL_FORMS` | `arcane_env_fill` forms, independent of `APPROVAL_FORMS`: `auto`: non-secret settings in a form and secrets on the one-time `/env-entry/` page (needs `PUBLIC_URL`) where the client supports them. `required`: forms or nothing (settings are refused, fill them in the Arcane UI). `off`: settings are asked in chat and confirmed with `confirm=true`, secrets go to the Arcane UI | `auto` |
-| `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`; not Arcane's own URL, which is `ARCANE_UI_URL`). Turns on the one-time secret-entry pages of `arcane_env_fill` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
+| `PUBLIC_URL` | This server's own public base URL (the tunnel hostname, e.g. `https://arcane-mcp.example.com`; not Arcane's own URL, which is `ARCANE_UI_URL`). Turns on the one-time secret-entry pages of `arcane_env_fill` and `arcane_global_secret` (served at `/env-entry/…`); unset, secrets are filled in the Arcane UI | – |
 | `SECRET_LINK_TTL_S` | How long a one-time secret-entry link stays valid | `600` |
 | `ARCANE_UI_URL` | Where people open Arcane in a browser, for `fill_in_ui` links | `ARCANE_URL` |
 | `DOCS_ENABLED` | Register the `arcane_docs` tool (it contacts only `api.github.com` and `raw.githubusercontent.com`) | `true` |
@@ -724,7 +728,8 @@ Three tools write, each with a dry-run preview first and `confirm=true` (or an a
 | `arcane_patch_deployment` | `POST /api/agents/{id}/updater/patches/{deploymentId}?action=approve\|reject\|rollback` | Only actions valid for the row's state; not for this server's own project |
 | `arcane_patch_settings` | `PATCH /api/agents/{id}/settings` with patching keys only | `env_id` required (Arcane's default is every agent) |
 
-These are the server's only non-GET REST calls. `ArcaneWriter` ([`writer.py`](src/arcane_mcp/writer.py)) checks each
+These and the two calls of `arcane_global_secret` (`POST /api/variables` with a new secret, `PATCH /api/variables/{id}`
+with a secret's new value) are the server's only non-GET REST calls. `ArcaneWriter` ([`writer.py`](src/arcane_mcp/writer.py)) checks each
 request against that allowlist (method, path, query and body keys) before sending it, refuses in read-only mode
 (`ARCANE_MCP_READONLY` or a read-only bearer caller) and audits it with the caller. The settings tool uses the REST
 `PATCH` rather than `arcane-cli settings set`, because one request writes both After verification flags at once
@@ -806,16 +811,17 @@ downloads a bare binary name.
   create/update are blocked. Use the Arcane UI for those.
 - Saved Git credentials (`repos credentials create|update`) and external secret providers
   (`secrets providers create|update|test`, Arcane v3.4) are blocked too: they carry credentials. Listing both works.
-- Global secrets can't be created or changed: their values would pass through the chat. That covers `secrets
+- Global secrets can't be set with `arcane_run`: their values would pass through the chat. That covers `secrets
   create|update`, `variables create|update --secret`, updating a variable that is already a secret, and giving a
-  value to a credential-named variable (`DB_PASSWORD`, `API_KEY`, ...). Set them in the Arcane UI. `secrets list` shows
+  value to a credential-named variable (`DB_PASSWORD`, `API_KEY`, ...). Use `arcane_global_secret`, where the user types the
+  value on a one-time page, or the Arcane UI. `secrets list` shows
   names only (`variables list` leaves secrets out since CLI v3.4), and `secrets delete` works with your confirmation.
 - A container's environment shows the values it was started with. Credential-named ones are hidden, so give secrets
   names that say so.
 - Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
   container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
   `projects copy|move` (with `--volumes` for its data), see [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md).
-- Swarm workflows, webhook creation, and REST writes other than the three image patching calls are out of scope.
+- Swarm workflows, webhook creation, and REST writes other than the image patching and global secret calls are out of scope.
 - Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
 
 ## Security

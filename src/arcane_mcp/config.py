@@ -111,7 +111,8 @@ class Settings:
     # approval_forms so these keep working while approval forms are off: auto, required (forms or nothing) or off.
     env_fill_forms: str = "auto"
     # The MCP's own public base URL (the tunnel hostname, e.g. https://arcane-mcp.example.com). Needed for the
-    # one-time secret-entry links of arcane_env_fill; without it secrets are filled in the Arcane UI.
+    # one-time secret-entry links of arcane_env_fill and arcane_global_secret; without it secrets are filled in
+    # the Arcane UI.
     public_url: str | None = None
     # Where people open Arcane in a browser, for links into its UI (defaults to ARCANE_URL).
     arcane_ui_url: str | None = None

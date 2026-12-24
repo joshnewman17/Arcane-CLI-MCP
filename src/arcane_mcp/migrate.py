@@ -40,6 +40,7 @@ from .audit import AuditLog, Redactor
 from .cli import CliRunner, clean_error, parse_json
 from .compose_edit import MAX_DIFF_CHARS, ComposeEditor, is_secret_name, parse_env
 from .compat import CompatError
+from .globalsecret import api_rows, list_variables
 from .envcopy import _ENV_LINE, _PROJECT, _VAR_KEY, EnvTools, env_line, public_tokens, read_env, sensitive
 from .sequence import UpdateSequence
 
@@ -211,34 +212,18 @@ class ProjectMigrate:
         return code, payload, clean_error(self.runner.redactor.text(stderr))
 
     def _variables(self) -> list[Item]:
-        """Every global variable, secret ones included (Arcane never returns their values).
-
-        Read from the API: since arcane-cli 3.4 `variables list` leaves secrets out, and `secrets list` fails on
-        servers older than 3.4."""
-        try:
-            return self._api_rows("/api/variables")
-        except httpx.HTTPStatusError as exc:
-            raise LookupError(f"could not list Arcane's global variables (HTTP {exc.response.status_code})") from None
-        except (httpx.HTTPError, ValueError) as exc:
-            raise LookupError(f"could not list Arcane's global variables ({type(exc).__name__})") from None
+        return list_variables(self.editor.api)
 
     def _provider_keys(self, dst: str) -> set[str]:
         """Names of the secrets that external providers (Arcane v3.4) supply to ``dst``. Only used for warnings, so
         a server without providers, or a key that may not read them, counts as none."""
         try:
-            rows = self._api_rows("/api/variables/providers")
+            rows = api_rows(self.editor.api, "/api/variables/providers")
         except (httpx.HTTPError, ValueError):
             return set()
         return {str(k) for p in rows if p.get("enabled") and (
                     p.get("allEnvironments") or dst in (p.get("environmentIds") or []))
                 for k in p.get("lastKeys") or []}
-
-    def _api_rows(self, path: str) -> list[Item]:
-        body = self.editor.api.get_private(path)
-        data = body.get("data") if isinstance(body, dict) else body
-        if not isinstance(data, list):
-            raise ValueError(f"unexpected answer from {path}")
-        return [v for v in data if isinstance(v, dict)]
 
     def _project_names(self, env: str) -> set[str]:
         res = self.runner.run(["projects", "list", "--all"], env_id=env, compact=False)

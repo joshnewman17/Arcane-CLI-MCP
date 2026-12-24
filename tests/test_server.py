@@ -73,7 +73,7 @@ async def test_lists_tools_with_examples(e2e):
                           "arcane_project_view", "arcane_template_read", "arcane_template_deploy",
                           "arcane_template_save", "arcane_container_edit", "arcane_container_create",
                           "arcane_project_file", "arcane_image_build", "arcane_update_sequence", "arcane_env_copy",
-                              "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill",
+                              "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill", "arcane_global_secret",
                           "arcane_project_migrate", "arcane_check"}
     assert set(tools["arcane_project_migrate"].input_schema["properties"]) == {
         "projects", "to", "mode", "volumes", "start", "env_set", "env_unset", "compose_replace", "global_vars",

@@ -398,11 +398,9 @@ class CliRunner:
             return blocked + "Arcane's variables couldn't be listed, so this server can't tell whether it is a secret."
         row = next((r for r in rows if isinstance(r, dict) and str(r.get("id")) == target), None)
         if row is None or row.get("isSecret"):
-            return (f"{blocked}{target} is not the id of a plain global variable. {policy.GLOBAL_SECRETS} "
-                    "Do this in the Arcane web UI.")
+            return f"{blocked}{target} is not the id of a plain global variable. {policy.GLOBAL_SECRETS}"
         if policy.names_a_credential(str(row.get("key") or ""), args):
-            return (f"{blocked}{policy.GLOBAL_SECRETS} This variable's name says it holds a credential. "
-                    "Do this in the Arcane web UI.")
+            return f"{blocked}this variable's name says it holds a credential. {policy.GLOBAL_SECRETS}"
         return None
 
     def display(self, args: list[str]) -> str:

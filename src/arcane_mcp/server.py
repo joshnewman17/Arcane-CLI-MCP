@@ -56,6 +56,8 @@ from .envfill import (
     ENTRY_PATH, GONE, MAX_BODY_BYTES, MAX_KEYS, MAX_SETTING_CHARS, PAGE_HEADERS, EnvFill, check_value,
     entry_form, page, same_origin, submitted_values,
 )
+from . import globalsecret
+from .globalsecret import GlobalSecrets
 from .inline import InlineTools
 from .tasks import TaskStore, Tasks
 from .templates import TemplateManager
@@ -114,7 +116,7 @@ Workflow:
   that exact command. Only after a clear yes, call again with confirm=true. Never set confirm=true
   on your own initiative.
 - Some commands are blocked (auth, users/roles, self-update, Arcane upgrades, backup restore,
-  generate, environment connections, setting global secrets), as are privileged containers and mounts of the Docker socket or
+  generate, environment connections, setting global secrets with arcane_run), as are privileged containers and mounts of the Docker socket or
   system paths. Tell the user to do those in the Arcane web UI.
 - self_target=true means the command would restart this MCP server (its own project or containers) and
   the call would drop. Recommend the Arcane UI; never set allow_self=true on your own initiative.
@@ -147,7 +149,8 @@ Workflow:
 - After creating a project (arcane_project_create, arcane_template_deploy, arcane_container_convert), fill its
   CHANGE_ME values with arcane_env_fill: kind="settings" for ports, time zone, tags and other non-secret values,
   kind="secrets" for passwords and keys. Secrets are typed by the user on a one-time page or in the Arcane UI,
-  never in the chat. Read arcane_playbook name="arcane-approvals-and-env-fill".
+  never in the chat. To create or replace a global secret (shared by projects), use arcane_global_secret: the user
+  types the value on the same kind of page. Read arcane_playbook name="arcane-approvals-and-env-fill".
 """
 
 APPROVAL_NOTE = """
@@ -851,6 +854,30 @@ Examples:
 - {"project": "paperless", "kind": "secrets"}
 """
 
+GLOBAL_SECRET_DESCRIPTION = """\
+Create a global secret in Arcane, or replace one's value, with the user typing the value, not you.
+
+Global secrets are shared by projects, which use them as ${NAME}. The user gets a one-time link (it works once and
+expires in about 10 minutes) to a page on this server that names the secret, says whether saving creates or
+replaces it and for which agents, and takes the value straight to Arcane. You only ever see the name.
+
+- NEVER ask the user for the value in chat, never pass it as an argument, and never make one up. arcane_run can't
+  set secrets.
+- `name`: the variable name. If it exists already (also as a plain variable), saving replaces its value and it is
+  a secret from then on.
+- `scope`: "all" (every agent) or one agent's id or name. Left out: an existing secret keeps its scope, a new one is
+  for every agent. Needed only when the name exists more than once.
+- pending=true means the page is open. After the user says they've saved it, call again with only `check` set to
+  the result's `check_id` to see whether it was saved.
+- Without the page (no PUBLIC_URL, or a client that can't open links) the result gives `set_in_ui`: the user sets
+  the secret there. Projects get the value the next time they are deployed: ask before redeploying.
+
+Examples:
+- {"name": "PLEX_TOKEN"}
+- {"name": "BACKUP_KEY", "scope": "nas"}
+- {"check": "3f2a..."}
+"""
+
 ENV_DESCRIPTION = """\
 List Arcane environments (Docker hosts) as a small payload of {id, name, status}, plus the server's
 default env_id. Call this first and pass the chosen id (or the environment's name) as `env_id` to
@@ -914,6 +941,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     approvals = Approvals(settings.approval_forms, audit)
     env_fill = EnvFill(env_tools, redactor, audit)
+    global_secrets = GlobalSecrets(runner, api, ArcaneWriter(api), audit)
 
     def with_fill_hint(result: Any, project: str, ctx: Context | None) -> Any:
         """After a project is created with CHANGE_ME values, point to arcane_env_fill."""
@@ -1471,6 +1499,42 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
             + (f" Already set, so a value typed for it replaces the current one: {', '.join(link.replaces)}."
                if link.replaces else "")))
 
+    def no_page_reason(ctx: Context) -> str | None:
+        """Why this caller can't be sent to the one-time page, or None when they can."""
+        if settings.env_fill_forms == "off":
+            return "the page is turned off (ENV_FILL_FORMS=off)"
+        if not settings.public_url:
+            return "this server has no PUBLIC_URL"
+        # A bearer caller (dual mode) gets no link: /env-entry/ pages need the Access login in that mode, and a
+        # link bound to token:<label> could never be opened by a person signed in through Access.
+        if caller_ctx.current().is_token:
+            return "callers with the bearer token can't open it (it needs the Access login)"
+        return None if url_supported(ctx) else "this client can't show links from a tool"
+
+    async def open_page(ctx: Context, create: Callable[[], tuple[Any, str]], message: str,
+                        report: Callable[[Any, ElicitResult], dict[str, Any]],
+                        ) -> dict[str, Any] | InputRequiredResult | None:
+        """Offer the user a one-time page: ``create`` makes the link, ``report`` turns their answer into the result.
+        None when the client had no way to ask after all. ValueError when too many links are open."""
+        modern = _modern(ctx)
+        if modern:
+            previous = _state(ctx).get("link")
+            answer = (ctx.input_responses or {}).get("secret")
+            if isinstance(previous, str) and isinstance(answer, ElicitResult):
+                return report(env_fill.links.get(previous), answer)
+        link, token = create()
+        request = url_request(message, env_fill.entry_url(token), link.id)
+        del token
+        if modern:
+            return InputRequiredResult(input_requests={"secret": request},
+                                       request_state=json.dumps({"v": 1, "link": link.id}))
+        try:
+            answer = await elicit(ctx, "secret", request)
+        except NoChannel:
+            env_fill.links.revoke(link.id)
+            return None
+        return report(env_fill.links.get(link.id), answer) if isinstance(answer, ElicitResult) else None
+
     async def fill_secrets(ctx: Context | None, plan: dict[str, Any],
                            user: str | None) -> dict[str, Any] | InputRequiredResult:
         project, env, wanted = plan["project"], plan["env_id"], plan["keys"]
@@ -1480,23 +1544,13 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                     if plan.get("unfilled_settings") else "")
             return _plan_out(plan, ok=True, unchanged=True,
                              message=f"No unfilled secrets in project {project}'s .env.{more}")
-        # A bearer caller (dual mode) gets no link: /env-entry/ pages need the Access login in that mode, and a
-        # link bound to token:<label> could never be opened by a person signed in through Access.
-        usable = (settings.env_fill_forms != "off" and ctx is not None and bool(settings.public_url)
-                  and url_supported(ctx) and not caller_ctx.current().is_token)
-        if usable:
-            modern = _modern(ctx)
-            if modern:
-                previous = _state(ctx).get("link")
-                answer = (ctx.input_responses or {}).get("secret")
-                if isinstance(previous, str) and isinstance(answer, ElicitResult):
-                    return _after_link(env_fill.links.get(previous), answer, plan, ui)
-            try:
+        if ctx is not None and no_page_reason(ctx) is None:
+            def create() -> tuple[Any, str]:
                 link, secret = env_fill.links.create(project, env, wanted, user, plan.get("present"))
-            except ValueError as exc:
-                return _plan_out(plan, ok=False, fill_in_ui=ui, error=str(exc))
-            audit.record(tool="arcane_env_fill", action="link", project=project, env_id=env, kind="secrets",
-                         keys=wanted, link=link.short, outcome="created")
+                audit.record(tool="arcane_env_fill", action="link", project=project, env_id=env, kind="secrets",
+                             keys=wanted, link=link.short, outcome="created")
+                return link, secret
+
             message = Ask(f"Enter secrets for project {project}", [
                 f"Opens a one-time page on this MCP server for: {', '.join(wanted)}.",
                 *([f"Already set (a value typed there replaces it): {', '.join(plan['present'])}."]
@@ -1504,18 +1558,13 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                 "What you type there goes straight into the project's .env; the assistant never sees it.",
                 f"The link works once and expires in about {max(1, settings.secret_link_ttl_s // 60)} minute(s)."]
                           ).message()
-            request = url_request(message, env_fill.entry_url(secret), link.id)
-            del secret
-            if modern:
-                return InputRequiredResult(input_requests={"secret": request},
-                                           request_state=json.dumps({"v": 1, "link": link.id}))
             try:
-                answer = await elicit(ctx, "secret", request)
-            except NoChannel:
-                env_fill.links.revoke(link.id)
-            else:
-                if isinstance(answer, ElicitResult):
-                    return _after_link(env_fill.links.get(link.id), answer, plan, ui)
+                opened = await open_page(ctx, create, message, lambda link, answer: _after_link(
+                    link, answer, plan, ui))
+            except ValueError as exc:
+                return _plan_out(plan, ok=False, fill_in_ui=ui, error=str(exc))
+            if opened is not None:
+                return opened
         return _plan_out(plan, ok=False, needs_user=True, keys=wanted, fill_in_ui=ui, message=(
             f"Secrets are typed by the user, not in this chat. Ask them to open {ui} (project {project} in "
             f"the Arcane UI), edit the .env and replace CHANGE_ME for: {', '.join(wanted)}. Then check with "
@@ -1532,13 +1581,94 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
                 "Arcane UI instead. Don't ask them for the values in chat."))
         return _link_report(link, plan, ui)
 
+    @mcp.tool(
+        name=globalsecret.TOOL,
+        description=GLOBAL_SECRET_DESCRIPTION,
+        annotations=ToolAnnotations(title="Set a global secret", destructive_hint=True, open_world_hint=False),
+    )
+    async def arcane_global_secret(name: str | None = None, scope: str | None = None, check: str | None = None,
+                                   ctx: Context | None = None) -> dict[str, Any] | InputRequiredResult:
+        with bound(caller_of(ctx)) as who:
+            if check is not None:
+                link = env_fill.links.get(check) if isinstance(check, str) else None
+                if link is None or link.secret is None or link.user != who.user:
+                    return {"ok": False, "error": "No secret link with this check_id: it is wrong, or too old. "
+                                                  "arcane_run ['secrets', 'list'] shows which secrets exist."}
+                return _secret_report(link)
+            target, refusal = await off_loop(ctx, lambda: global_secrets.plan(name, scope))
+            if target is None:
+                return {**refusal, "set_in_ui": global_secrets.ui_link()}
+            why = no_page_reason(ctx) if ctx is not None else "this client can't show links from a tool"
+            if ctx is not None and why is None:
+                def create() -> tuple[Any, str]:
+                    link, token = env_fill.links.create("", "", [target.name], who.user, secret=target)
+                    audit.record(tool=globalsecret.TOOL, action="link", name=target.name, change=target.action,
+                                 agents=list(target.agents) or globalsecret.ALL, link=link.short, outcome="created")
+                    return link, token
+
+                message = Ask(f"{target.action.capitalize()} global secret {target.name}", [
+                    "Opens a one-time page on this MCP server.", target.describe(),
+                    "What you type there goes straight to Arcane; the assistant never sees it.",
+                    f"The link works once and expires in about {max(1, settings.secret_link_ttl_s // 60)} minute(s)."]
+                              ).message()
+                try:
+                    opened = await open_page(ctx, create, message, _after_secret_link)
+                except ValueError as exc:
+                    return {"ok": False, "name": target.name, "set_in_ui": global_secrets.ui_link(),
+                            "error": str(exc)}
+                if opened is not None:
+                    return opened
+                why = "this client can't show links from a tool"
+            ui = global_secrets.ui_link()
+            return {"ok": False, "needs_user": True, "name": target.name, "change": target.action,
+                    "scope": target.where, "set_in_ui": ui, "message": (
+                        f"Nothing was changed. The one-time page isn't available here: {why}. Ask the user to set "
+                        f"{target.name} in the Arcane UI at {ui}. Never ask them for the value in chat.")}
+
+    def _after_secret_link(link: Any, answer: ElicitResult) -> dict[str, Any]:
+        if answer.action == "accept":
+            return _secret_report(link)
+        if link is not None:
+            env_fill.links.revoke(link.id)
+        audit.record(tool=globalsecret.TOOL, action="link", link=link.short if link else None, outcome="declined",
+                     form=answer.action)
+        return {"ok": False, "declined": True, "set_in_ui": global_secrets.ui_link(), "message": (
+            "The user didn't open the secure page, so nothing was changed. They can set the secret in the Arcane UI "
+            "instead. Don't ask them for the value in chat.")}
+
+    def _secret_report(link: Any) -> dict[str, Any]:
+        """What became of a link of arcane_global_secret. Names only."""
+        ui = global_secrets.ui_link()
+        if link is None or link.secret is None or link.status in ("expired", "revoked"):
+            return {"ok": False, "expired": True, "set_in_ui": ui, "message": (
+                "The secure link expired or was replaced before it was used, so nothing was changed. Call again for "
+                "a new one, or have the user set the secret in the Arcane UI.")}
+        target = link.secret
+        base = {"name": target.name, "change": target.action, "scope": target.where}
+        if link.status == "failed":
+            return {"ok": False, **base, "set_in_ui": ui, "error": link.error or "saving the secret failed"}
+        if link.status == "written" and not link.written:
+            return {"ok": True, **base, "unchanged": True,
+                    "message": "The user saved the page with an empty box, so nothing was changed."}
+        if link.status == "written":
+            return {"ok": True, **base, "saved": True, "message": (
+                f"{target.name} was {'replaced' if target.replaces_id else 'created'} for {target.where}. Projects "
+                "that use it get the value the next time they are deployed: with the user's OK, arcane_run "
+                "['projects', 'up' (or 'redeploy'), <project>].")}
+        minutes = max(1, int((link.expires - env_fill.links.clock()) // 60) + 1)
+        return {"ok": True, **base, "pending": True, "check_id": link.id, "message": (
+            f"The user has a one-time page open for {target.name} (it expires in about {minutes} minute(s)). "
+            f"{target.describe()} When they say they've saved it, call {globalsecret.TOOL} with only "
+            "check=<check_id>. Don't ask them for the value in chat.")}
+
     if settings.public_url:
         @mcp.custom_route(ENTRY_PATH + "{token}", methods=["GET", "POST"], include_in_schema=False)
         async def env_entry(request: Request) -> Response:
             return await secret_page(request)
 
     async def secret_page(request: Request) -> Response:
-        """The one-time page where the user types secrets into a project's .env (see envfill.py)."""
+        """The one-time page where the user types secrets into a project's .env (see envfill.py) or a global
+        secret into Arcane (see globalsecret.py)."""
         secret = request.path_params.get("token", "")
         who = request.headers.get(USER_HEADER) or None
 
@@ -1550,7 +1680,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
             return reply(GONE, 410)
         minutes = max(1, int((link.expires - env_fill.links.clock()) // 60) + 1)
         if request.method == "GET":
-            return reply(entry_form(link, minutes))
+            return reply(secret_form(link, minutes) if link.secret else entry_form(link, minutes))
         if not same_origin(request.headers.get("origin"), settings.public_url):
             return reply(page("Not allowed", "<h1>This form can only be sent from its own page</h1>"), 403)
         if request.headers.get("content-type", "").split(";")[0].strip() != "application/x-www-form-urlencoded":
@@ -1564,6 +1694,8 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
             form = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=MAX_KEYS * 2)
         except (UnicodeDecodeError, ValueError):
             return reply(page("Not allowed", "<h1>The form couldn't be read</h1>"), 400)
+        if link.secret:
+            return await save_global_secret(request, secret, link, form, minutes, reply)
         updates, problems = submitted_values(link, form)
         if problems:
             items = "".join(f"<li>{html.escape(p)}</li>" for p in problems)
@@ -1593,6 +1725,42 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         return reply(page("Saved", f"<h1>Saved to {html.escape(link.project)}'s .env</h1><p>{names}</p><p>You "
                                    "can close this tab and tell the assistant you're done. Redeploy the project "
                                    "for running containers to see the new values.</p>"))
+
+    def secret_form(link: Any, minutes: int, problem: str | None = None) -> str:
+        return page("Set a global secret", globalsecret.form_body(link.secret, minutes, problem))
+
+    async def save_global_secret(request: Request, token: str, link: Any, form: dict[str, list[str]], minutes: int,
+                                 reply: Callable[..., Response]) -> Response:
+        """The page's POST for a global secret; every check on the request itself has passed (secret_page)."""
+        value = (form.pop("value", None) or [""])[0]
+        form.clear()
+        if value and (problem := globalsecret.check_value(value)):
+            return reply(secret_form(link, minutes, problem), 400)
+        link = env_fill.links.consume(token)
+        if link is None:
+            return reply(GONE, 410)
+        name = html.escape(link.secret.name)
+        if not value:
+            link.status = "written"
+            return reply(page("Nothing saved", f"<h1>{name} was not changed</h1><p>The box was empty. You can close "
+                                               "this tab.</p>"))
+        page_caller = Caller.from_headers(request.headers)
+        try:
+            with bound(Caller(page_caller.user or link.user, page_caller.auth, page_caller.readonly)):
+                result = await anyio.to_thread.run_sync(lambda: global_secrets.write(link.secret, value, link.short))
+        except Exception as exc:  # noqa: BLE001 - never let an error page or a log line carry the request
+            log.error("saving a global secret failed: %s", type(exc).__name__)
+            result = {"ok": False, "error": "Unexpected error. Check the secret in the Arcane UI."}
+        if not result.get("ok"):
+            link.status, link.error = "failed", result.get("error")
+            return reply(page("Not saved", f"<h1>{name} was not saved</h1><p>{html.escape(str(link.error or ''))}</p>"
+                                           "<p>This link is used up. Set the secret in the Arcane UI, or ask the "
+                                           "assistant for a new link.</p>"), 502)
+        link.status, link.written = "written", [link.secret.name]
+        done = "replaced" if link.secret.replaces_id else "created"
+        return reply(page("Saved", f"<h1>Global secret {name} was {done}</h1><p>You can close this tab and tell the "
+                                   "assistant you're done. Projects that use it get the value the next time they are "
+                                   "deployed.</p>"))
 
     @mcp.tool(
         name="arcane_environments",

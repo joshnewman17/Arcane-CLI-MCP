@@ -71,7 +71,10 @@ _GITOPS_RESOLVE = (
     "Settles a sync conflict: use_arcane (the default) pushes Arcane's copies of the files to git, "
     "use_repository overwrites the project's files with the repository's copies."
 )
-GLOBAL_SECRETS = "Global secrets can't be created or changed through MCP, because their values would pass through the chat."
+GLOBAL_SECRETS = (
+    "Global secrets can't be set with arcane_run, because the value would pass through the chat. Use "
+    "arcane_global_secret, where the user types the value on a one-time page, or the Arcane web UI."
+)
 _LOCAL_FS = (
     "This command reads or writes files on the MCP server's own filesystem, "
     "which holds no user files and does hold credentials. Use the Arcane web UI."
@@ -144,8 +147,8 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("repos credentials update"), f"Git credentials can't be passed safely through MCP. {_UI}"),
     # Global secrets: the value would pass through the chat. `variables create|update` can set them too, see
     # `global_secret_write`.
-    Rule(_p("secrets create"), f"{GLOBAL_SECRETS} {_UI}"),
-    Rule(_p("secrets update"), f"{GLOBAL_SECRETS} {_UI}"),
+    Rule(_p("secrets create"), GLOBAL_SECRETS),
+    Rule(_p("secrets update"), GLOBAL_SECRETS),
     # External secret providers carry credentials and decide where every agent's secrets come from. `update` and
     # `test --id` can also point a saved provider's stored credentials at another address.
     Rule(_p("secrets providers create"), f"Secret provider connections are out of scope. {_UI}"),
@@ -735,7 +738,7 @@ def global_secret_write(path: Path, args: list[str]) -> str | None:
         if _flag_name(tok) == "--secret" and (_inline_value(tok) or "true").strip().lower() not in _BOOL_FALSE:
             return GLOBAL_SECRETS
     if any(names_a_credential(k, args) for k in _flag_values(args, "--key")):
-        return f"{GLOBAL_SECRETS} This variable's name says it holds a credential."
+        return f"This variable's name says it holds a credential. {GLOBAL_SECRETS}"
     return None
 
 
@@ -804,7 +807,7 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
 
     secret_write = global_secret_write(path, clean)
     if secret_write:
-        return result(Decision.BLOCK, f"`{' '.join(path)}` is blocked: {secret_write} {_UI}")
+        return result(Decision.BLOCK, f"`{' '.join(path)}` is blocked: {secret_write}")
 
     takeover = host_takeover(path, clean)
     if takeover:

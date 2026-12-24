@@ -5,7 +5,7 @@ description: How approval forms work for Arcane changes, and how to fill a new p
 
 # Approval forms, and filling a project's .env
 
-Tools: `arcane_env_fill`, `arcane_project_compose`, `arcane_template_deploy`, `arcane_project_create`,
+Tools: `arcane_env_fill`, `arcane_global_secret`, `arcane_project_compose`, `arcane_template_deploy`, `arcane_project_create`,
 `arcane_run`.
 
 ## Approval forms
@@ -48,6 +48,17 @@ variables left as `CHANGE_ME` and which `arcane_env_fill` kind fits each.
 3. **Check** with `arcane_project_compose {"project": "<name>"}`: `env_unfilled` must be `[]`.
 4. **Deploy** only with the user's OK: `arcane_run ["projects", "up", "<name>"]` (or `redeploy` for a running
    project; running containers only see new `.env` values after that).
+
+## Global secrets
+A value several projects share (`${NAME}` in their compose files) can be an Arcane global secret:
+`arcane_global_secret {"name": "PLEX_TOKEN"}`. The user types the value on the same kind of one-time page, which
+says whether saving creates the secret or replaces it. `arcane_run` refuses to set secrets.
+
+- `pending: true`: tell them the page works once and expires in about 10 minutes. When they say they've saved it,
+  call `arcane_global_secret {"check": "<check_id>"}`: `saved: true` means it's in Arcane.
+- `set_in_ui`: the page isn't available here, or saving failed (`error` says why). Give them that link.
+- `declined: true`: they didn't open the page. Don't ask for the value.
+- Projects get the value at their next deployment: redeploy only with the user's OK.
 
 Results show variable names only. If one says `not_verified`, ask the user to check the `.env` in the Arcane UI.
 This server's own project, and read-only mode, are refused.
