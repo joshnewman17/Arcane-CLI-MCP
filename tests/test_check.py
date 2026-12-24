@@ -119,8 +119,8 @@ def test_a_cut_list_says_how_many_are_left_out():
 
 async def test_one_app_on_another_agent_and_failed_checks_reach_the_text(settings, two_hosts):  # noqa: F811
     r = await call_tool(settings, "arcane_check", {"what": "updates", "project": "directus"})
-    assert "Answered from docker-sw1: it runs there, not on homelab (the default)." in r.content[0].text
+    assert "Answered from nas-2: it runs there, not on homelab (the default)." in r.content[0].text
     r = await call_tool(settings, "arcane_check", {"what": "status"})
     out = r.content[0].text
     assert "update checks: Docker Hub (docker.io) can't be reached over IPv6 on the last check" in out
-    assert "directus (runs on docker-sw1)" in out
+    assert "directus (runs on nas-2)" in out

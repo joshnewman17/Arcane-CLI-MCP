@@ -309,7 +309,7 @@ function filterBanner(payload) {
   return line;
 }
 
-// "Answered from docker-sw1 …" when the server looked up which agent a one-app question is about.
+// "Answered from nas-2 …" when the server looked up which agent a one-app question is about.
 function locatedNote(payload) {
   const loc = payload && payload.located;
   if (!loc) return null;
