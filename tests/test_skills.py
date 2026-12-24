@@ -13,7 +13,7 @@ TOOLS = {"arcane_run", "arcane_cli_help", "arcane_api_get", "arcane_environments
          "arcane_template_read", "arcane_template_deploy", "arcane_template_save",
          "arcane_container_edit", "arcane_container_create", "arcane_project_file", "arcane_image_build", "arcane_update_sequence",
          "arcane_env_copy", "arcane_container_convert", "arcane_container_cutover", "arcane_env_fill", "arcane_project_migrate",
-         "arcane_patch_image", "arcane_patch_deployment", "arcane_patch_settings"}
+         "arcane_patch_image", "arcane_patch_deployment", "arcane_patch_settings", "arcane_check"}
 
 
 def frontmatter(path: Path) -> dict:
@@ -34,6 +34,16 @@ def test_frontmatter(skill):
 def test_only_real_tools_referenced(skill):
     named = set(re.findall(r"\barcane_[a-z_]+\b", (skill / "SKILL.md").read_text()))
     assert named <= TOOLS, named - TOOLS
+
+
+@pytest.mark.parametrize("skill", SKILLS, ids=lambda p: p.name)
+def test_boards_only_on_request(skill):
+    # Every board call puts a card in the chat, so a playbook reads with arcane_check and may name a board only
+    # in its Tools line or next to the condition that the user asked for it.
+    body = (skill / "SKILL.md").read_text()
+    for para in re.split(r"\n\s*\n|\n(?=\s*(?:-|\d+\.) )", body):
+        if re.search(r"\barcane_(\w+_board|project_view)\b", para) and not para.startswith("Tools:"):
+            assert re.search(r"only\s+(if|when)\s+the\s+user|wants\s+to\s+go\s+through", para), para
 
 
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda p: p.name)

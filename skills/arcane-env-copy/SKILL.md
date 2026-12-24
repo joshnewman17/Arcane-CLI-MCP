@@ -5,8 +5,8 @@ description: Copy environment values (passwords, API keys, any setting) between 
 
 # Copy env values, and move a container into a project
 
-Tools: `arcane_env_copy`, `arcane_container_convert`, `arcane_container_cutover`, `arcane_status_board`,
-`arcane_project_compose`, `arcane_project_view`, `arcane_environments`, `arcane_run`.
+Tools: `arcane_env_copy`, `arcane_container_convert`, `arcane_container_cutover`, `arcane_check`,
+`arcane_project_compose`, `arcane_environments`, `arcane_run`.
 
 ## Ground rules
 - **You never see the values.** These tools read and write them on the server. Results show variable names,
@@ -21,7 +21,7 @@ Tools: `arcane_env_copy`, `arcane_container_convert`, `arcane_container_cutover`
 - Resolve `env_id` with `arcane_environments` first when more than one environment exists.
 
 ## Copy env values
-1. **Find both ends.** `arcane_status_board {"container": "<name>"}` tells you whether a container is standalone
+1. **Find both ends.** `arcane_check {"what": "status", "container": "<name>"}` tells you whether a container is standalone
    or part of a project. A project's container is copied into through its project
    (`{"project": "<name>"}`), never directly: a redeploy would undo it.
 2. **Preview.** `arcane_env_copy {"source": {...}, "target": {...}, "keys": ["DB_PASSWORD"]}`, or
@@ -64,7 +64,7 @@ and adjust**, **cutover**.
    MCP; the user creates that project in the Arcane web UI.
 2. **Create.** After their yes, the same call with `confirm=true`. The project now exists with the values in
    its `.env`, **not deployed**; the old container keeps running. The result has `project_id`: pass it as
-   `project` from here on (`arcane_project_compose`, the cutover, `arcane_project_view`). Names work too, but
+   `project` from here on (`arcane_project_compose`, the cutover, `arcane_check` with `what: "project"`). Names work too, but
    only an exact one: a name that's only part of another project's (`mealie` vs `mealie-mcp`) is refused.
 3. **Adjust.** Add what step 1 found (devices, GPU, shm size, ...) with `arcane_project_compose`, one diff at
    a time. Keep the volumes and binds as they are: they point at the same appdata, which is how the data
@@ -84,12 +84,12 @@ and adjust**, **cutover**.
    restarts the old container (`rolled_back: true`, with `health` saying why). Brief downtime; with a static
    IP the project can't start until the old container is stopped.
 6. After their yes, `confirm=true`. Report `health` and `health_wait_seconds`, then check it with
-   `arcane_project_view {"project": "<project_id>"}` and have the user open the app.
+   `arcane_check {"what": "project", "project": "<project_id>"}` and have the user open the app.
 7. **Check what depends on it.** Other apps may reach this one by its old container name (kept as a DNS
    alias), its static IP or a hostname in their settings: companion MCP servers, reverse proxies, apps
-   that use its API or database. Ask the user which ones they have (or look on `arcane_status_board` for
+   that use its API or database. Ask the user which ones they have (or look in `arcane_check {"what": "status", "container": "<app>"}` for
    containers named after it, like `<app>-mcp`) and check each still connects: its logs with
-   `arcane_project_view`, or the user trying it. Don't read their env values to find out.
+   `arcane_logs`, or the user trying it. Don't read their env values to find out.
 8. **Going back:** `arcane_container_cutover {..., "rollback": true}` (project down, old container started),
    confirmed the same way.
 9. **Clean up later.** Once the project has run well for a while, the user removes the old container in

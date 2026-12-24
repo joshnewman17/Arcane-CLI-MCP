@@ -30,7 +30,7 @@ Tools: `arcane_template_read`, `arcane_template_deploy`, `arcane_template_save`,
 5. **Create** with the same arguments plus `"confirm": true`, only after their yes. Nothing is deployed yet.
 6. **Credentials.** If `placeholders` is not empty, ask the user to open Arcane -> Projects -> <project> -> .env and
    replace each `CHANGE_ME`. Check with `arcane_project_compose {"project": ...}` until `env_unfilled` is `[]`.
-7. **Deploy** with the user's OK: `["projects", "up", "<project>"]`. Then check it with `arcane_project_view`
+7. **Deploy** with the user's OK: `["projects", "up", "<project>"]`. Then check it with `arcane_check {"what": "project", "project": "<project>"}`
    (or `["containers", "list", "--all"]`) and the latest activities.
 
 ## Save a template

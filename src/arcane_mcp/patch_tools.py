@@ -175,7 +175,7 @@ class PatchTools:
                            want.removeprefix("sha256:")))]
             if len(matches) != 1:
                 refused.append({"image": raw, "reason": "not a patch target (no completed scan with fixable "
-                                                        "CVEs on this agent; see arcane_patch_board targets)"
+                                                        "CVEs on this agent; see arcane_check what=patching, targets)"
                                 if not matches else "matches more than one image: use the image ID"})
                 continue
             t = matches[0]
@@ -279,7 +279,7 @@ class PatchTools:
             out["message"] = (f"Stopped at {stopped['image']} ({stopped['reason']}); the images after it were not "
                               "patched. Call again with the rest, or with on_failure=\"continue\".")
         elif not wait:
-            out["message"] = "Submitted. Follow the results on arcane_patch_board (history), or call with wait=true."
+            out["message"] = "Submitted. Follow the results with arcane_check what=patching (history), or call with wait=true."
         self.audit.record(tool="arcane_patch_image", env_id=env, images=[i["image"] for i in planned["plan"]],
                           outcome="ok" if out["ok"] else "stopped" if stopped else "failed", wait=wait,
                           on_failure=on_failure, counts=out["counts"])
@@ -304,7 +304,7 @@ class PatchTools:
                 break
             if self.clock() >= deadline:
                 return {**out, "status": "timeout",
-                        "error": "still patching when this call stopped waiting; check arcane_patch_board later"}
+                        "error": "still patching when this call stopped waiting; check arcane_check what=patching later"}
             if tasks_mod.cancel_requested():
                 return {**out, "status": "cancelled",
                         "error": "stopped waiting; Arcane keeps patching on its side"}
@@ -346,7 +346,7 @@ class PatchTools:
             return {"ok": False, "error": f"action must be one of {', '.join(patching.DEPLOYMENT_ACTIONS)} "
                                           "(approve also retries a failed deployment)"}
         if not isinstance(deployment_id, str) or not deployment_id.strip():
-            return {"ok": False, "error": "deployment_id is required (from arcane_patch_board deployments)"}
+            return {"ok": False, "error": "deployment_id is required (from arcane_check what=patching, deployments)"}
         try:
             env, env_name = self._env(env_id)
         except PolicyError as exc:
@@ -359,7 +359,7 @@ class PatchTools:
                    None)
         if row is None:
             return {"ok": False, "env_id": env, "error": "No such patch deployment on this agent (it may have been "
-                                                         "replaced by a newer one): read arcane_patch_board again."}
+                                                         "replaced by a newer one): read arcane_check what=patching again."}
         shown = patching.deployment_row(row)
         base: Item = {"env_id": env, "env_name": env_name, "deployment": shown, "action": action}
         if action not in shown["actions"]:
@@ -394,7 +394,7 @@ class PatchTools:
             return {**base, "ok": False, "error": str(exc)}
         out: Item = {**base, "ok": bool(res.get("ok")), "effect": effect}
         if res.get("ok"):
-            out["message"] = (f"Arcane accepted {action}. Check the workload on arcane_status_board"
+            out["message"] = (f"Arcane accepted {action}. Check the workload with arcane_check what=status"
                               + ("" if action == "reject" else " and that it is healthy") + ".")
         else:
             out["error"] = res.get("error")

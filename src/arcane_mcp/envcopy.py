@@ -766,12 +766,12 @@ class EnvTools:
             ok = str(state.get("status") or "").lower() == "running" and (total is None or up == total)
             if not ok:
                 err = (f"{project} didn't come up fully (status {state.get('status')!r}, "
-                       f"{up}/{total} running): check arcane_project_view for its logs")
+                       f"{up}/{total} running): check arcane_check what=project for its logs")
         if ok and wait:
             health = self._wait_healthy(project, project_id, env, wait)
             ok = health["state"] in ("healthy", "running")
             if not ok:
-                err = f"{project} came up but {health['problem']}: check arcane_project_view for its logs"
+                err = f"{project} came up but {health['problem']}: check arcane_check what=project for its logs"
         rolled_back = False
         if not ok and any(s.startswith("containers stop") for s in done):
             run(["projects", "down", project_id])

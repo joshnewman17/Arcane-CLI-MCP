@@ -269,6 +269,7 @@ def render_text(p: Item) -> str:
         for r in p["images"][:10]:
             who = f" {'running' if r['running'] else 'unused'}" + (f"-by {', '.join(r['usedBy'])}" if r["usedBy"] else "")
             lines.append(f"- {r['image']} {r['critical']}C/{r['high']}H{who}{' update available' if r['hasUpdate'] else ''}")
+        lines += common.more_line(c["affected"], 10)
         if not p["images"]:
             lines.append("- none")
         if p.get("not_scanned"):
@@ -277,6 +278,7 @@ def render_text(p: Item) -> str:
                 why = f"scan {r['scanStatus']}" + (f": {r['scanError']}" if r.get("scanError") else "") \
                     if r.get("scanStatus") else "never scanned"
                 lines.append(f"- {r['image']} {'running' if r['running'] else 'unused'} ({why})")
+            lines += common.more_line(c["not_scanned"], 10)
         lines.append("Drill into one with the image parameter.")
     if p.get("truncated"):
         lines.append("Some items were cut to fit the output limit.")

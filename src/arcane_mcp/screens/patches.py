@@ -414,6 +414,7 @@ def render_text(p: Item) -> str:
                      f"{acts} id={d.get('id')}{err}")
         for prop in d.get("propose") or []:
             lines.append(f"  propose (asks first): {_propose_text(prop)}")
+    lines += common.more_line(c["deployments"], 15)
     if not p["deployments"]:
         lines.append(f"- none. {p.get('deployments_empty', '')}".rstrip())
     if p.get("agents"):
@@ -434,6 +435,7 @@ def render_text(p: Item) -> str:
         lines.append(f"- {t.get('image')} {t.get('fixable')}/{t.get('total')} fixable{local}{tail}{newer}")
         for h in t.get("update_handoffs") or []:
             lines.append(f"  {h['label']} [{h['approval']}]: {common.handoff_text(h)}")
+    lines += common.more_line(c["targets"], 10)
     if not p["targets"]:
         lines.append("- none (no scanned image has a fixable CVE, or scanning is off)")
     if p.get("update_note"):

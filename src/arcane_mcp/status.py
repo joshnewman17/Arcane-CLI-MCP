@@ -157,7 +157,7 @@ def _flagged(project: Item) -> bool:
 def render_text(board: Item) -> str:
     """A complete plain-text version of the board, for text-only clients and the model."""
     if not board.get("ok"):
-        return f"Arcane status board unavailable: {board.get('error')}"
+        return f"Arcane status unavailable: {board.get('error')}"
     envs = board.get("environments") or []
     lines = [f"Arcane status, {len(envs)} environment{'s' if len(envs) != 1 else ''} "
              f"(as of {board.get('generated_at')})"]
