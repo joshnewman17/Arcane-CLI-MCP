@@ -115,10 +115,13 @@ const APP = "arcane-updates-board";
     if (banner) main.append(banner);
     const located = locatedNote(board);
     if (located) main.append(located);
-    const tiles = el("div", "tiles");
-    tiles.append(tile(counts.updates || 0, "updates"), tile(counts.risky || 0, "high risk"),
-      tile(counts.errors || 0, "check errors"), tile(counts.untagged || 0, "untagged"));
-    main.append(tiles);
+    // One app, or a short list: no zero tiles, no sort or filter controls.
+    const narrow = !!board.filter || items.length <= 3;
+    showControls(!narrow);
+    const tiles = tileRow([{ value: counts.updates || 0, label: "updates", keep: true },
+      { value: counts.risky || 0, label: "high risk" }, { value: counts.errors || 0, label: "check errors" },
+      { value: counts.untagged || 0, label: "untagged" }], narrow);
+    if (tiles) main.append(tiles);
     if (board.error) main.append(el("div", "error", board.error));
     // Failed checks are not updates: one line per cause, with what the last check hit.
     for (const g of board.check_failures || []) {
@@ -132,18 +135,20 @@ const APP = "arcane-updates-board";
         : board.filter ? "Everything that matches is up to date." : "Everything is up to date."));
     }
     if (items.length) {
-      table.setRows(items.filter(visible));
+      table.setRows(narrow ? items : items.filter(visible));
       main.append(table.node);
-      main.append(el("div", "note",
-        "Risk levels are heuristics from the safe-updates playbook (update type, database, core infra, moving tag), "
-        + "not a compatibility or security check."));
+      if (!narrow || items.some((r) => r.level !== "low")) {
+        main.append(el("div", "note",
+          "Risk levels are heuristics from the safe-updates playbook (update type, database, core infra, moving tag), "
+          + "not a compatibility or security check."));
+      }
     }
     const untagged = board.untagged || [];
     if (untagged.length) {
       const list = el("div", "note", untagged.map((u) => u.name + " (" + u.image + ")").join(", "));
       main.append(expandable("Untagged images: Arcane can't check these for updates (" + untagged.length + ")", list));
     }
-    if (board.auto_update) {
+    if (board.auto_update && (!narrow || !board.auto_update.enabled || (board.auto_update.unmet || []).length)) {
       const a = board.auto_update;
       let line = "Auto-update job: " + (a.enabled ? "on" : "off");
       if ((a.unmet || []).length) line += " (needs: " + a.unmet.join(", ") + ")";

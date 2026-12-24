@@ -509,9 +509,11 @@ def render_text(p: Item) -> str:
         lines.append("Untagged images (Arcane can't check them for updates): "
                      + ", ".join(f"{u['name']} ({u['image']})" for u in p["untagged"]))
     auto = p.get("auto_update")
-    if auto:
+    narrow = bool(p.get("filter"))  # a one-app answer: only the lines that bear on it
+    if auto and (not narrow or not auto["enabled"] or auto["unmet"]):
         unmet = f" (needs: {', '.join(auto['unmet'])})" if auto["unmet"] else ""
         lines.append(f"Auto-update job: {'on' if auto['enabled'] else 'off'}{unmet}")
-    lines.append("Risk levels are heuristics (update type, database, core infra, moving tag); follow the "
-                 "arcane-safe-updates playbook before running anything.")
+    if p.get("items"):
+        lines.append("Risk levels are heuristics (update type, database, core infra, moving tag); follow the "
+                     "arcane-safe-updates playbook before running anything.")
     return "\n".join(lines)

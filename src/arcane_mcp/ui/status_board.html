@@ -115,18 +115,16 @@ const APP = "arcane-status-board";
     title.append(el("span", "sub", env.status || ""));
     summary.append(title);
     if (counts) {
-      const tiles = el("div", "tiles");
       const down = counts.projects_down || 0;
-      const look = tile(attention, "need a look");
-      if (attention) look.classList.add(counts.unhealthy || counts.stopped || down ? "alert" : "heads");
-      tiles.append(
-        look,
-        tile(counts.running + "/" + counts.containers, "running"),
-        tile(counts.unhealthy, "unhealthy"),
-        tile(counts.stopped + down, down ? "stopped (" + down + " project" + (down === 1 ? ")" : "s)") : "stopped"),
-        tile(counts.updates, "updates"),
-      );
-      summary.append(tiles);
+      // Asked about one app: only the tiles that say something (running is always shown).
+      const tiles = tileRow([
+        { value: attention, label: "need a look", cls: attention ? (counts.unhealthy || counts.stopped || down ? "alert" : "heads") : "" },
+        { value: counts.running + "/" + counts.containers, label: "running", keep: true },
+        { value: counts.unhealthy, label: "unhealthy" },
+        { value: counts.stopped + down, label: down ? "stopped (" + down + " project" + (down === 1 ? ")" : "s)") : "stopped" },
+        { value: counts.updates, label: "updates" },
+      ], filtered);
+      if (tiles) summary.append(tiles);
       if (!attention && !env.error) summary.append(el("div", "note", "Everything " + (filtered ? "that matches " : "")
         + "is running, healthy and up to date."));
     }
@@ -200,7 +198,9 @@ const APP = "arcane-status-board";
         : "Nothing matches the filter in " + missed.join(", ")) + "."));
     }
     // First time only: lead with what needs a look when anything does (the toggle is the user's after that).
-    // A filtered board is about one app, so it always shows every match.
+    // A filtered board is about one app, so it always shows every match, without the list controls.
+    showControls(!filtered);
+    only.closest("label").hidden = filtered;
     if (filtered && !touched) setOnly(false, true);
     else if (!touched) {
       const anything = envs.some((e) => e.counts && (e.counts.attention !== undefined ? e.counts.attention

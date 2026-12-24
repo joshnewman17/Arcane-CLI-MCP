@@ -147,16 +147,19 @@ const APP = "arcane-vuln-board";
     if (banner) main.append(banner);
     const located = locatedNote(board);
     if (located) main.append(located);
-    const tiles = el("div", "tiles");
+    // One app: no zero tiles and no environment-wide notes.
+    const narrow = !!board.filter;
+    showControls(!narrow && (board.images || []).length > 3);
     // Lead with running images: that is what is exposed now.
-    const crit = tile(rt.critical || 0, "critical, running");
-    if (rt.critical) crit.classList.add("alert");
-    tiles.append(crit, tile(rt.high || 0, "high, running"),
-      tile(c.running_affected || 0, "running images affected"),
-      tile(c.not_scanned || 0, "not scanned"));
-    main.append(tiles);
-    main.append(el("div", "note", (board.filter ? "All matching images" : "All images") + ", unused ones included: "
-      + allCrit + " critical, " + allHigh + " high in " + (c.affected || 0) + " images."));
+    const tiles = tileRow([{ value: rt.critical || 0, label: "critical, running", keep: true, cls: rt.critical ? "alert" : "" },
+      { value: rt.high || 0, label: "high, running", keep: true },
+      { value: c.running_affected || 0, label: "running images affected" },
+      { value: c.not_scanned || 0, label: "not scanned" }], narrow);
+    if (tiles) main.append(tiles);
+    if (!narrow || allCrit + allHigh > (rt.critical || 0) + (rt.high || 0)) {
+      main.append(el("div", "note", (board.filter ? "All matching images" : "All images") + ", unused ones included: "
+        + allCrit + " critical, " + allHigh + " high in " + (c.affected || 0) + " images."));
+    }
     const unusedAffected = (c.affected || 0) - (c.running_affected || 0);
     if (unusedAffected > 0) {
       main.append(el("div", "note", unusedAffected + " affected image" + (unusedAffected === 1 ? " isn't" : "s aren't")
