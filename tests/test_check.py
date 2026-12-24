@@ -13,7 +13,7 @@ from arcane_mcp.screens import vulns
 from .conftest import API_KEY, make_settings
 from .test_screens import call_tool, project_cli, update_cli  # noqa: F401
 from .test_shaping import cli  # noqa: F401
-from .test_status import scripted  # noqa: F401
+from .test_status import scripted, two_hosts  # noqa: F401
 
 pytestmark = pytest.mark.anyio
 
@@ -115,3 +115,12 @@ def test_a_cut_list_says_how_many_are_left_out():
                "counts": {"running_affected": 70, "affected": 70, "images": 80, "not_scanned": 0}}
     # The real total, not just what's left of the payload's own cap of 50 rows.
     assert "- ... and 60 more" in vulns.render_text(payload)
+
+
+async def test_one_app_on_another_agent_and_failed_checks_reach_the_text(settings, two_hosts):  # noqa: F811
+    r = await call_tool(settings, "arcane_check", {"what": "updates", "project": "directus"})
+    assert "Answered from docker-sw1: it runs there, not on homelab (the default)." in r.content[0].text
+    r = await call_tool(settings, "arcane_check", {"what": "status"})
+    out = r.content[0].text
+    assert "update checks: Docker Hub (docker.io) can't be reached over IPv6 on the last check" in out
+    assert "directus (runs on docker-sw1)" in out

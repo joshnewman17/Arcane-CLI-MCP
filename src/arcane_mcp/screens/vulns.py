@@ -115,9 +115,20 @@ def _find(images: list[Item], ref: str) -> Item | None:
 
 def collect(runner: CliRunner, env_id: str | None = None, image: str | None = None,
             project: str | None = None, container: str | None = None) -> Item:
+    located = None
+    if env_id in (None, "") and (project or container) and not image:
+        try:
+            located = common.find_home(runner, lambda ps, cs: common.name_hits(common.NameFilter(project, container),
+                                                                               ps, cs))
+        except policy.PolicyError:
+            located = None  # the filter is reported below
+        if located and located.get("found"):
+            env_id = located["env_id"]
     payload, env = common.envelope(runner, env_id)
     if env is None:
         return payload
+    if located:
+        payload["located"] = located
     try:
         names = common.NameFilter(project, container)
     except policy.PolicyError as exc:
@@ -244,6 +255,7 @@ def render_text(p: Item) -> str:
              + (f" ({c['scan_failed']} failed)" if c.get("scan_failed") else "")]
     if common.filter_line(p):
         lines.append(common.filter_line(p))
+    lines += common.located_lines(p)
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for w in p.get("warnings") or []:

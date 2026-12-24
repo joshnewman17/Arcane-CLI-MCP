@@ -287,6 +287,19 @@ function filterBanner(payload) {
   return line;
 }
 
+// "Answered from docker-sw1 …" when the server looked up which agent a one-app question is about.
+function locatedNote(payload) {
+  const loc = payload && payload.located;
+  if (!loc) return null;
+  if (!loc.found) return el("div", "note", "Nothing by that name on any agent (looked on " + (loc.searched || []).join(", ") + ").");
+  let text = "Answered from " + loc.env_name + ": it " + (loc.running ? "runs" : "is") + " there, not on "
+    + loc.from_env_name + " (the default).";
+  if ((loc.also_on || []).length) {
+    text += " Also on " + loc.also_on.map((a) => a.env_name + " (" + (a.running ? "running" : "stopped") + ")").join(", ") + ".";
+  }
+  return el("div", "note", text);
+}
+
 // A text box that calls onInput(lower-cased, trimmed text) as the user types.
 function filterBox(onInput, placeholder) {
   const input = el("input", "filter");

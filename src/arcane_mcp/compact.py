@@ -43,6 +43,54 @@ def _drop_empty(item: Item) -> Item:
     return {k: v for k, v in item.items() if v not in (None, "", [], {})}
 
 
+_CHECK_REGISTRY = re.compile(r"distribution inspect of ([^\s/]+)/")
+_CHECK_HOST = re.compile(r'Get \\?"https?://([^/"\\]+)')
+_DIAL_V6 = re.compile(r"dial tcp \[[0-9a-fA-F:]+\]")
+# (cause, words in the error, what it means). First match wins; the words are lower-case.
+_CHECK_CAUSES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("not_found", ("pull access denied", "repository does not exist", "manifest unknown", "no such image"),
+     "doesn't have the image or tag (or it was built locally)"),
+    ("network_unreachable", ("network is unreachable", "no route to host"), "can't be reached"),
+    ("dns", ("no such host", "server misbehaving", "temporary failure in name resolution"),
+     "can't be resolved (DNS)"),
+    ("rate_limit", ("toomanyrequests", "too many requests", "rate limit"), "is rate-limiting the checks"),
+    ("auth", ("unauthorized", "authentication required", "denied", "forbidden"), "refused the credentials"),
+    ("timeout", ("timeout", "deadline exceeded", "timed out"), "timed out"),
+    ("refused", ("connection refused", "connection reset"), "refused the connection"),
+    ("not_found", ("not found",), "doesn't have the image or tag (or it was built locally)"),
+)
+_REGISTRY_NAMES = {"docker.io": "Docker Hub (docker.io)", "registry-1.docker.io": "Docker Hub (docker.io)",
+                   "index.docker.io": "Docker Hub (docker.io)"}
+
+
+def check_failure(error: Any) -> Item:
+    """Why an image update check failed: ``{cause, registry, label}`` from Arcane's error text.
+
+    ``cause`` is a stable code (network_unreachable, dns, rate_limit, auth, timeout, refused, not_found,
+    other), ``registry`` the registry it was talking to (when the error names one) and ``label`` one line
+    for people ("Docker Hub (docker.io) can't be reached over IPv6"). The screens group failed checks by it.
+    """
+    text = str(error or "")
+    low = text.lower()
+    m = _CHECK_REGISTRY.search(text) or _CHECK_HOST.search(text)
+    registry = m.group(1).lower() if m else None
+    if registry and "." not in registry and registry != "localhost":
+        registry = "docker.io"  # "library/x" style references belong to Docker Hub
+    cause, meaning = "other", "failed"
+    for code, words, what in _CHECK_CAUSES:
+        if any(w in low for w in words):
+            cause, meaning = code, what
+            break
+    who = _REGISTRY_NAMES.get(registry or "", registry or "the registry")
+    if cause == "other":
+        return {"cause": cause, "registry": registry,
+                "label": f"update check at {who} failed" if registry else "update check failed"}
+    label = f"{who} {meaning}"
+    if cause in ("network_unreachable", "timeout", "refused") and _DIAL_V6.search(text):
+        label += " over IPv6"
+    return {"cause": cause, "registry": registry, "label": label}
+
+
 def _update(info: Any) -> Item:
     if not isinstance(info, dict):
         return {}
@@ -59,6 +107,8 @@ def _update(info: Any) -> Item:
             out["checkedAt"] = info["checkTime"]
     if info.get("error"):
         out["updateError"] = _clip(info["error"])
+        failure = check_failure(info["error"])  # read before clipping: the cause is at the end
+        out["updateErrorCause"], out["updateErrorLabel"] = failure["cause"], failure["label"]
     return out
 
 
@@ -154,12 +204,23 @@ def project(p: Item) -> Item:
         "hasUpdate": info.get("hasUpdate"),
         "imagesWithUpdates": info.get("imagesWithUpdates") or None,
         "updateErrors": info.get("errorCount") or None,
+        **_project_check_error(info),
         "checkedAt": info.get("lastCheckedAt") if info.get("hasUpdate") else None,
         "serviceUpdates": _service_updates(info) if info.get("hasUpdate") else None,
         "services": services,
         "archived": p.get("isArchived") or None,
         "tags": p.get("tags"),
     })
+
+
+def _project_check_error(info: Item) -> Item:
+    """The project's last update-check error (Arcane keeps one message) and its cause."""
+    message = info.get("errorMessage") if info.get("errorCount") else None
+    if not message:
+        return {}
+    failure = check_failure(message)
+    return {"updateError": _clip(message), "updateErrorCause": failure["cause"],
+            "updateErrorLabel": failure["label"]}
 
 
 def _scan_state(scan: Any) -> Item:

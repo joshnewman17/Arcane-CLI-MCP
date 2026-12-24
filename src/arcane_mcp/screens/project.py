@@ -49,6 +49,15 @@ def collect(runner: CliRunner, collector: LogCollector, project: str, env_id: st
         want_tail = DEFAULT_TAIL if tail is None else tail
         if not isinstance(want_tail, int) or isinstance(want_tail, bool) or not 1 <= want_tail <= MAX_TAIL:
             return common.failure(payload, f"tail must be an integer between 1 and {MAX_TAIL}")
+    if env_id in (None, ""):
+        # A project that moved: the stopped copy on the default agent isn't the one the user means.
+        located = common.find_home(runner, common.project_hits(project))
+        if located and located.get("found"):  # not found: `projects get` below says so in its own words
+            payload, env = common.envelope(runner, located["env_id"])
+            if env is None:
+                return payload
+            payload["logs_available"] = bool(settings.logs_enabled)
+            payload["located"] = located
 
     project_r = common.run_ro(runner, ["projects", "get", project], env)
     target = project  # what hand-offs name: the ID when the name alone is ambiguous to arcane-cli
@@ -114,7 +123,8 @@ def collect(runner: CliRunner, collector: LogCollector, project: str, env_id: st
 
 def render_text(p: Item) -> str:
     if "project" not in p:
-        return f"Project view unavailable: {p.get('error')}"
+        where = " ".join(common.located_lines(p))
+        return f"Project view unavailable: {p.get('error')}" + (f" {where}" if where else "")
     info, n = p["project"], p["counts"]
     head = f"Project {info.get('name')} in {p.get('env_name')}: {info.get('status', '?')} {info.get('running', '')}".rstrip()
     if info.get("hasUpdate"):
@@ -122,6 +132,7 @@ def render_text(p: Item) -> str:
     if info.get("updateErrors"):
         head += ", update check failed"
     lines = [head + f" ({n['containers']} containers, {n['issues']} need a look)"]
+    lines += common.located_lines(p)
     if p.get("error"):
         lines.append(f"Problem: {p['error']}")
     for c in p["containers"]:

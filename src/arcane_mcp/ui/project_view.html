@@ -131,6 +131,8 @@ const APP = "arcane-project-view";
     tiles.append(tile(p.status || "?", "status"), tile(p.running || "?", "services running"),
       tile(c.issues || 0, "need a look"), tile(p.hasUpdate ? "yes" : "no", "update available"));
     main.append(tiles);
+    const located = locatedNote(board);
+    if (located) main.append(located);
     if (board.error) main.append(el("div", "error", board.error));
     if (board.truncated) main.append(el("div", "note", "Some containers were cut to fit the server's limit."));
     if (board.logs) main.append(logsPanel(board.logs));

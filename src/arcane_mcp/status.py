@@ -14,13 +14,14 @@ from typing import Any
 
 from . import policy
 from .cli import CliRunner
-from .screens._common import NameFilter, _items, _pick  # noqa: F401 - shared with the screens, re-exported here
+from .screens._common import NameFilter, _items, _pick, group_check_failures  # noqa: F401 - re-exported here
 from .screens.updates import is_moving_tag
 
 Item = dict[str, Any]
 
 CONTAINER_FIELDS = ("name", "image", "image_untagged", "state", "status", "health", "hasUpdate")
-PROJECT_FIELDS = ("name", "status", "running", "hasUpdate", "imagesWithUpdates", "updateErrors")
+PROJECT_FIELDS = ("name", "status", "running", "hasUpdate", "imagesWithUpdates", "updateErrors", "updateError",
+                  "updateErrorCause", "updateErrorLabel")
 MAX_ATTENTION_LINES = 15
 MAX_MATCH_LINES = 30  # with a filter, each matching container gets a line (state, health, image)
 
@@ -43,8 +44,8 @@ def project_issues(p: Item) -> list[str]:
         issues.append(str(p["status"]))
     if p.get("hasUpdate"):
         issues.append("update available")
-    if p.get("updateErrors"):
-        issues.append("update check failed")
+    # A failed update check is reported once per cause for the whole environment (check_failures), not as an
+    # issue on every project it touched: one registry outage would otherwise flag half the board.
     return issues
 
 
@@ -74,6 +75,7 @@ class StatusBoard:
                 return {**board, "ok": False, "error": str(exc), "environments": []}
             known = [e for e in known if str(e.get("id")) == wanted] or [{"id": wanted, "name": wanted}]
         board["environments"] = [self._environment(e, names) for e in known]
+        _mark_moves(board["environments"])
         return board
 
     def _environment(self, env: Item, names: NameFilter | None = None) -> Item:
@@ -99,11 +101,9 @@ class StatusBoard:
         containers = [c for c in _items(containers_result) if names.container_ok(c.get("name"), c.get("project"))]
         by_project: dict[str, list[Item]] = {}
         loose: list[Item] = []
-        flagged_containers = 0
         for c in containers:
             row = _pick(c, CONTAINER_FIELDS)
             row["issues"] = container_issues(row)
-            flagged_containers += bool(row["issues"])
             if c.get("project"):
                 by_project.setdefault(str(c["project"]), []).append(row)
             else:
@@ -125,25 +125,73 @@ class StatusBoard:
                              "containers": sorted(rows, key=_name_key)})
         projects.sort(key=lambda p: (not _flagged(p), _name_key(p)))
 
-        managed = [p for p in projects if not p.get("external")]
-        # A project's update counts on its own only when none of its containers already shows it
-        # (a stopped project has no containers, so its update would otherwise be missed).
-        project_updates = sum(1 for p in managed
-                              if p.get("hasUpdate") and not any(c.get("hasUpdate") for c in p["containers"]))
-        out["counts"] = {
-            "projects": len(projects),
-            "containers": len(containers),
-            "running": sum(1 for c in containers if c.get("state") == "running"),
-            "stopped": sum(1 for c in containers if c.get("state") and c.get("state") != "running"),
-            "projects_down": sum(1 for p in managed if p.get("status") and p.get("status") != "running"),
-            "unhealthy": sum(1 for c in containers if c.get("health") == "unhealthy"),
-            "updates": sum(1 for c in containers if c.get("hasUpdate")) + project_updates,
-            # Same items as the "Needs a look" list: projects with their own issues, then containers.
-            "attention": sum(1 for p in projects if p["issues"]) + flagged_containers,
-        }
         out["projects"] = projects
         out["containers"] = sorted(loose, key=lambda c: (not c["issues"], _name_key(c)))
+        out["check_failures"] = [{k: g[k] for k in ("cause", "label", "advice", "count", "names")}
+                                 for g in group_check_failures([p for p in projects if p.get("updateErrors")])]
+        out["counts"] = _counts(out)
         return out
+
+
+def _counts(env: Item) -> Item:
+    """The tiles: computed from the rows, so later passes (moves) only have to change the rows."""
+    projects, loose = env.get("projects") or [], env.get("containers") or []
+    containers = [c for p in projects for c in p.get("containers") or []] + loose
+    managed = [p for p in projects if not p.get("external")]
+    here = [p for p in managed if not p.get("runs_on")]  # a stopped copy of a project running elsewhere isn't down
+    # A project's update counts on its own only when none of its containers already shows it
+    # (a stopped project has no containers, so its update would otherwise be missed).
+    project_updates = sum(1 for p in here
+                          if p.get("hasUpdate") and not any(c.get("hasUpdate") for c in p["containers"]))
+    counts = {
+        "projects": len(projects),
+        "containers": len(containers),
+        "running": sum(1 for c in containers if c.get("state") == "running"),
+        "stopped": sum(1 for c in containers if c.get("state") and c.get("state") != "running"),
+        "projects_down": sum(1 for p in here if p.get("status") and p.get("status") != "running"),
+        "unhealthy": sum(1 for c in containers if c.get("health") == "unhealthy"),
+        "updates": sum(1 for c in containers if c.get("hasUpdate")) + project_updates,
+        # Same items as the "Needs a look" list: projects with their own issues, containers, then one per
+        # failed-check cause.
+        "attention": sum(1 for p in projects if p["issues"]) + sum(1 for c in containers if c.get("issues"))
+        + len(env.get("check_failures") or []),
+    }
+    if env.get("elsewhere"):
+        counts["elsewhere"] = len(env["elsewhere"])
+    return counts
+
+
+def _mark_moves(envs: list[Item]) -> None:
+    """A stopped project whose namesake runs on another agent: a copy left after a move, or one not started yet.
+
+    Its row gets ``runs_on`` (the other agents' names) and loses its issues, so it doesn't count as down or
+    as needing a look; the environment lists them in ``elsewhere``. Only a *running* namesake counts, and the
+    pair is always shown, so a name clash can't hide an outage silently.
+    """
+    running: dict[str, list[tuple[str, str]]] = {}
+    for env in envs:
+        for p in env.get("projects") or []:
+            if not p.get("external") and p.get("status") == "running":
+                running.setdefault(str(p.get("name")).lower(), []).append((str(env.get("id")), str(env.get("name"))))
+    for env in envs:
+        if "counts" not in env:
+            continue
+        moved = []
+        for p in env.get("projects") or []:
+            if p.get("external") or not p.get("status") or p.get("status") == "running":
+                continue
+            others = [name for eid, name in running.get(str(p.get("name")).lower(), []) if eid != str(env.get("id"))]
+            if not others:
+                continue
+            p["runs_on"] = others
+            p["issues"] = []
+            for c in p.get("containers") or []:
+                c["issues"] = [i for i in c.get("issues") or [] if i == "unhealthy"]
+            moved.append({"name": p.get("name"), "runs_on": others})
+        if moved:
+            env["elsewhere"] = sorted(moved, key=lambda m: str(m["name"]).lower())
+            env["projects"].sort(key=lambda p: (not _flagged(p), bool(p.get("runs_on")), _name_key(p)))
+            env["counts"] = _counts(env)
 
 
 def _name_key(row: Item) -> str:
@@ -184,7 +232,10 @@ def render_text(board: Item) -> str:
         if env.get("truncated"):
             lines.append("  Some items were cut to fit the output limit (MAX_OUTPUT_CHARS).")
 
-        attention = []
+        attention = [f"update checks: {g['label']} on the last check ({g['count']} project"
+                     f"{'s' if g['count'] != 1 else ''}: {', '.join(g['names'][:8])}"
+                     f"{' and more' if g['count'] > 8 else ''}). {g['advice']}"
+                     for g in env.get("check_failures") or []]
         for p in env.get("projects") or []:
             if p.get("issues"):
                 attention.append(f"project {p.get('name')}: {', '.join(p['issues'])}")
@@ -203,6 +254,11 @@ def render_text(board: Item) -> str:
             lines.append("  Everything " + ("that matches " if names else "")
                          + "is running, healthy and up to date.")
 
+        if env.get("elsewhere"):
+            lines.append("  Stopped here but running on another agent (a copy left after a move, or one not started "
+                         "yet; review before removing either): "
+                         + ", ".join(f"{m['name']} (runs on {', '.join(m['runs_on'])})" for m in env["elsewhere"]))
+
         if names:
             # A question about one app ("what version of Frigate?") needs each match's image, not just counts.
             matches = _match_lines(env)
@@ -215,7 +271,8 @@ def render_text(board: Item) -> str:
         projects = sorted((p for p in env.get("projects") or [] if not p.get("external")), key=_name_key)
         if projects:
             lines.append("  Projects: " + ", ".join(
-                f"{p.get('name')} {p.get('status', '?')} {p.get('running', '')}".rstrip() for p in projects))
+                f"{p.get('name')} {p.get('status', '?')} {p.get('running', '')}".rstrip()
+                + (f" (runs on {', '.join(p['runs_on'])})" if p.get("runs_on") else "") for p in projects))
     if no_match:
         lines += ["", "No match in " + ", ".join(no_match) + "."]
         if len(no_match) == len(envs):
