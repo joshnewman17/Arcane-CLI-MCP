@@ -105,7 +105,7 @@ Arcane instance (LAN)
   archive|build`, plus `system containers stop` and `updater run`. They only run with `confirm=true` **and**
   `allow_self=true`.
 - **Rejected flags:** `--config`/`-c` (the server owns the CLI config), `--env` (use `env_id`), and
-  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, `--ssh-key`, `--signing-key`, ...), in every spelling (`-f path`,
+  local-file flags (`--file`/`-f`, `--env-file`, `--dockerfile-inline`, `--ssh-key`, `--signing-key`, `--credentials-file`, ...), in every spelling (`-f path`,
   `-f=path`, `-fpath`). Bundled short flags (`-yf`) and control characters are rejected too.
 - **Compose edits** go through `arcane_project_compose` instead of `projects update -f`. The caller sends
   content, and the server writes it to its own private temp file and uploads exactly that. A local-file flag
@@ -170,7 +170,7 @@ Arcane instance (LAN)
     PEM private keys, and htpasswd hashes (`$apr1$`, bcrypt, ...);
   - values of credential flags in the echoed command and the audit log's `argv` (`--token`, `--password`,
     `--signing-key-passphrase`, `--secret-access-key`, `--recovery-key`, ..., and `--value` with
-    `variables create|update --secret`). The value still reaches Arcane; it just isn't logged.
+    `variables create|update --secret` or `secrets create|update`). The value still reaches Arcane; it just isn't logged.
 
   `${VAR}` placeholders are left alone, so compose files stay readable.
 - **Global cleanup:** every response drops `$schema` (it leaks Arcane's internal URL) and `grandTotalItems: 0`,
@@ -735,7 +735,7 @@ outside the patching keys. The API key needs `images:patch` (patch now), `image-
 limits it), so leave it off the key if you'd rather change patching settings only in the UI. The board reads with
 `vulnerabilities:list`, `images:list`, `image-updates:read` and `environment-settings:read`.
 
-arcane-cli has no patching commands (checked on v3.3.0 and on Arcane main in December 2026), so the board reads the
+arcane-cli has no patching commands (checked on v3.4.2 in December 2026), so the board reads the
 REST API. On each CLI bump, check for native patch commands and prefer them over the REST calls when they appear.
 
 ## Arcane v2 and v3
@@ -802,6 +802,10 @@ downloads a bare binary name.
 
 - Podman commands that take a local file (`kube play|down`, `quadlets install`) and podman secret
   create/update are blocked. Use the Arcane UI for those.
+- Saved Git credentials (`repos credentials create|update`) and external secret providers
+  (`secrets providers create|update|test`, Arcane v3.4) are blocked too: they carry credentials. Listing both works, and
+  so do global secrets with your confirmation (`secrets create|update|delete`), though a value given that way passes
+  through the chat. `variables list` no longer shows secrets since CLI v3.4; use `secrets list` (names only).
 - Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
   container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
   `projects copy|move` (with `--volumes` for its data), see [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md).

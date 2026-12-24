@@ -72,12 +72,14 @@ def _env_line(m: re.Match[str]) -> str:
 SECRET_VALUE_FLAGS = frozenset({
     "--token", "--password", "--passphrase", "--signing-key-passphrase", "--secret-access-key",
     "--aws-secret-access-key", "--recovery-key", "--refresh-token", "--jwt-token",
+    "--credential",  # `secrets providers create --credential key=value`
 })
 
 
 def redact_argv(args: list[str]) -> list[str]:
     """Replace the values of credential flags in an argument list (``--token X`` and ``--token=X``)."""
-    secret_var = any(a == "--secret" or (a.startswith("--secret=") and a[9:].lower() not in {"false", "0", "f"})
+    # `variables create --secret --value X`, and `secrets create --value X`, which has no --secret flag.
+    secret_var = any(a in {"--secret", "secrets"} or (a.startswith("--secret=") and a[9:].lower() not in {"false", "0", "f"})
                      for a in args)
     names = SECRET_VALUE_FLAGS | ({"--value"} if secret_var else set())
     out: list[str] = []

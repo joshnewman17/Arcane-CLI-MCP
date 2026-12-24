@@ -185,6 +185,8 @@ PASSPHRASE = "correct horse"
     ["repos", "update", "r1", f"--token={GIT_TOKEN}", "--signing-key-passphrase", PASSPHRASE],
     ["registries", "update", "reg1", "--password", GIT_TOKEN],
     ["variables", "create", "--key", "K", "--value", GIT_TOKEN, "--secret"],
+    ["secrets", "create", "--key", "K", "--value", GIT_TOKEN],
+    ["secrets", "update", "s1", f"--value={GIT_TOKEN}"],
 ])
 def test_credential_flag_values_stay_out_of_command_and_audit(runner, args):
     r = runner.run(args)
@@ -193,6 +195,13 @@ def test_credential_flag_values_stay_out_of_command_and_audit(runner, args):
     for blob in (r["command"], json.dumps(entry)):
         assert GIT_TOKEN not in blob and PASSPHRASE not in blob
         assert REDACTED in blob
+
+
+@pytest.mark.parametrize("credential", [["--credential", f"token={GIT_TOKEN}"], [f"--credential=token={GIT_TOKEN}"]])
+def test_blocked_provider_credentials_stay_out_of_result_and_audit(runner, credential):
+    r = runner.run(["secrets", "providers", "create", "--name", "x", *credential])
+    assert r["ok"] is False
+    assert GIT_TOKEN not in json.dumps(r) and GIT_TOKEN not in runner.audit._stream.getvalue()
 
 
 def test_plain_variable_values_and_flag_lookalikes_are_kept():

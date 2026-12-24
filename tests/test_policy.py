@@ -44,6 +44,13 @@ BLOCKED_CASES = [
     ["podman", "quadlets", "install", "/data/app.container"],
     ["podman", "secrets", "create", "s"],
     ["podman", "secrets", "update", "s"],
+    # arcane-cli v3.4
+    ["repos", "credentials", "create"],
+    ["repos", "credentials", "update", "c1"],
+    ["secrets", "providers", "create", "--name", "x", "--preset", "p", "--credential", "token=t"],
+    ["secrets", "providers", "update", "p1", "--input", "url=https://other.example.com"],
+    ["secrets", "providers", "test", "--id", "p1", "--input", "url=https://other.example.com"],
+    ["secrets", "providers", "test", "--id", "p1"],
 ]
 
 
@@ -91,6 +98,13 @@ CONFIRM_CASES = [
     ["projects", "copy", "web", "--to", "2"],
     ["projects", "copy", "web", "--to", "2", "--volumes"],
     ["projects", "run-job", "web", "migrate"],
+    # arcane-cli v3.4
+    ["repos", "credentials", "delete", "c1"],
+    ["secrets", "create", "--key", "K", "--value", "v"],
+    ["secrets", "update", "s1", "--value", "v"],
+    ["secrets", "delete", "s1"],
+    ["secrets", "providers", "delete", "p1"],
+    ["secrets", "providers", "refresh", "p1"],
 ]
 
 
@@ -140,6 +154,11 @@ READONLY_OK = [
     ["podman", "quadlets", "list", "--status", "active"],
     ["podman", "secrets", "inspect", "s"],
     ["podman", "autoupdate", "--dry-run"],
+    ["gitops", "status", "s1", "--check-drift"],
+    ["repos", "credentials", "list"],
+    ["secrets", "list"],
+    ["secrets", "providers", "list"],
+    ["secrets", "providers", "presets"],
 ]
 
 READONLY_DENY = [
@@ -323,3 +342,26 @@ def test_cli_v3_1_project_commands():
         assert r.long_running is True
     assert {("projects", "copy"), ("projects", "move")} <= policy.SELF_MUTATING
     assert ("projects", "run-job") not in policy.SELF_MUTATING
+
+
+# --- arcane-cli v3.4: global secrets, secret providers, saved Git credentials ------------
+
+@pytest.mark.parametrize("args", [["secrets", "delete", "s1"], ["secrets", "providers", "delete", "p1"],
+                                  ["repos", "credentials", "delete", "c1"]], ids=lambda a: " ".join(a))
+def test_v34_deletes_strip_the_short_force_flag(args):
+    r = ev(*args, "-f")
+    assert r.decision is Decision.NEEDS_CONFIRM and "-f" in r.stripped and "-f" not in r.args
+
+
+@pytest.mark.parametrize("flag", ["--credentials-file", "--definition-file"])
+def test_secret_provider_file_flags_are_rejected(flag):
+    for tail in ([flag, "/data/arcanecli.yml"], [f"{flag}=/data/arcanecli.yml"]):
+        with pytest.raises(PolicyError, match="filesystem"):
+            ev("secrets", "providers", "create", "--name", "x", *tail, confirm=True)
+
+
+def test_secrets_never_get_a_root_agent_flag():
+    # `secrets create --agent` is the secret's scope, so a filled-in root flag would change where it applies.
+    for path in (("secrets", "create"), ("secrets", "list"), ("secrets", "providers", "refresh")):
+        assert not policy.env_scoped(path, 3)
+    assert policy.env_scoped(("podman", "secrets", "list"), 3)

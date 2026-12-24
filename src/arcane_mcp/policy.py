@@ -18,7 +18,7 @@ Evaluation order (first match wins):
    command needs ``confirm=true`` (default deny); ``CONFIRM`` only supplies a
    more specific reason for some of them.
 
-Verified against ``arcane-cli`` v2.17.x and v3.0.0 ``--help`` (see ``compat.py``: the MCP server drives
+Verified against ``arcane-cli`` v2.17.x and v3.4.x ``--help`` (see ``compat.py``: the MCP server drives
 whichever matches the Arcane server, so the tables below hold both generations' commands). Re-check this file
 when you bump either pinned CLI version; ``tests/test_policy.py`` covers every rule.
 """
@@ -137,6 +137,15 @@ BLOCKED: tuple[Rule, ...] = (
     # so through MCP these could only create empty secrets.
     Rule(_p("podman secrets create"), f"Secret values can't be passed safely through MCP. {_UI}"),
     Rule(_p("podman secrets update"), f"Secret values can't be passed safely through MCP. {_UI}"),
+    # arcane-cli v3.4: saved Git credentials are read as JSON from stdin, which is never connected.
+    Rule(_p("repos credentials create"), f"Git credentials can't be passed safely through MCP. {_UI}"),
+    Rule(_p("repos credentials update"), f"Git credentials can't be passed safely through MCP. {_UI}"),
+    # External secret providers carry credentials and decide where every agent's secrets come from. `update` and
+    # `test --id` can also point a saved provider's stored credentials at another address.
+    Rule(_p("secrets providers create"), f"Secret provider connections are out of scope. {_UI}"),
+    Rule(_p("secrets providers update"), f"Secret provider connections are out of scope. {_UI}"),
+    Rule(_p("secrets providers test"), f"Secret provider connections are out of scope. {_UI} "
+                                       "`secrets providers list` shows each provider's last fetch and error."),
 )
 
 # --- 3. Read-only allowlist (default deny in read-only mode) -------------------
@@ -164,7 +173,9 @@ READONLY: tuple[Rule, ...] = tuple(
         "projects counts", "projects get", "projects list", "projects tags", "projects updates",
         "projects workspace cat",
         "registries get", "registries list", "registries test", "registries usage",
-        "repos branches", "repos files", "repos get", "repos list", "repos test",
+        "repos branches", "repos credentials list", "repos files", "repos get", "repos list", "repos test",
+        # Names, scopes and fetch status only: Arcane never returns the values or the providers' credentials.
+        "secrets list", "secrets providers list", "secrets providers presets",
         "settings list", "settings public",
         "system info",
         "templates content", "templates default", "templates get", "templates list",
@@ -242,6 +253,18 @@ CONFIRM: tuple[Rule, ...] = (
                                             "templates (third-party compose files) from, or whether it is used."),
     Rule(_p("templates registries delete"), "Removes a template registry and the templates it provides."),
     Rule(_p("templates fetch"), "Makes the Arcane server download a template registry index from the given URL."),
+    # arcane-cli v3.4. Global secrets are global variables with a hidden value (`variables create --secret`).
+    Rule(_p("secrets create"), "Creates a global secret for every agent. Its value passes through this chat; "
+                               "entering it in the Arcane web UI avoids that."),
+    Rule(_p("secrets update"), "Changes a global secret that projects may be using. A new value passes through this "
+                               "chat; entering it in the Arcane web UI avoids that."),
+    Rule(_p("secrets delete"), "Deletes a global secret. Projects that reference it get an empty value the next time "
+                               "they are deployed."),
+    Rule(_p("secrets providers delete"), "Removes an external secret provider and every secret it supplies to "
+                                         "projects."),
+    Rule(_p("secrets providers refresh"), "Fetches the provider's secrets now and sends them to every agent, "
+                                          "replacing the current values."),
+    Rule(_p("repos credentials delete"), "Deletes a saved Git credential."),
     Rule(_p("gitops sync"), _GITOPS_SYNC),
     Rule(_p("gitops create"), _GITOPS),
     Rule(_p("gitops import"), _GITOPS),
@@ -283,9 +306,10 @@ SELF_MUTATING_ALL: frozenset[Path] = frozenset({_p("system containers stop"), _p
 NON_ENV_GROUPS = frozenset({"auth", "config", "version", "completion", "self-update", "generate", "doctor", "help"})
 # Arcane v3's CLI marks more groups as global. `admin` must not get a root `--agent`: `admin oidc`/`admin federated`
 # have their own `--agent` flag (the role-assignment scope) that the root one would silently fill in.
-NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "templates", "variables"}
+NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "secrets", "templates",
+                                       "variables"}
 
-# Every command path in arcane-cli v2.17.x and v3.1.x (tests/fixtures/cli-commands-v{2,3}.txt).
+# Every command path in arcane-cli v2.17.x and v3.4.x (tests/fixtures/cli-commands-v{2,3}.txt).
 # Used to work out where the command path ends and positional arguments begin.
 KNOWN_COMMANDS: frozenset[Path] = frozenset(
     _p(s)
@@ -329,7 +353,11 @@ projects run-job;projects tag;projects tags;
 projects unarchive;projects up;projects update;projects updates;projects upgrade;projects workspace;
 projects workspace cat;projects workspace download;projects workspace update;registries;registries create;
 registries delete;registries get;registries list;registries test;registries update;registries usage;repos;
-repos branches;repos create;repos delete;repos files;repos get;repos list;repos test;repos update;
+repos branches;repos create;repos credentials;repos credentials create;repos credentials delete;
+repos credentials list;repos credentials update;repos delete;repos files;repos get;repos list;repos test;repos update;
+secrets;secrets create;secrets delete;secrets list;secrets providers;secrets providers create;
+secrets providers delete;secrets providers list;secrets providers presets;secrets providers refresh;
+secrets providers test;secrets providers update;secrets update;
 self-update;self-update channel;self-update channel next;self-update channel stable;self-update run;
 settings;settings list;settings public;settings update;system;system containers;system containers start;
 system containers stop;system convert;system info;system prune;system upgrade;templates;templates content;
@@ -383,6 +411,7 @@ FORCE_SHORT_F: frozenset[Path] = frozenset(
         "agents delete", "gitops resolve",
         "volumes backups delete", "admin backups delete", "admin backups s3 delete",
         "templates registries delete", "projects move",
+        "repos credentials delete", "secrets delete", "secrets providers delete",
     )
 )
 # Where a dedicated tool replaces a command's local-file flags.
@@ -410,7 +439,9 @@ REJECT_FLAGS: dict[str, str] = {
 LOCAL_FILE_FLAGS = frozenset(
     {"--file", "-f", "--env-file", "--dockerfile-inline", "--token-file", "--extra-file", "--provider-config",
      # `repos create/update`: paths of SSH and OpenPGP key files the CLI reads and uploads.
-     "--ssh-key", "--signing-key"}
+     "--ssh-key", "--signing-key",
+     # `secrets providers create/update/test`.
+     "--credentials-file", "--definition-file"}
 )
 
 MAX_ARGS = 64
