@@ -92,6 +92,8 @@ const APP = "arcane-status-board";
     head.append(el("span", "name", p.name || "?"));
     if (p.external) head.append(el("span", "sub", "not managed by Arcane"));
     else head.append(el("span", "sub", [p.status, p.running].filter(Boolean).join(" ")));
+    // A stopped copy of a project that runs on another agent (left after a move, or not started yet).
+    if ((p.runs_on || []).length) head.append(chip("runs on " + p.runs_on.join(", "), "info"));
     for (const issue of p.issues || []) head.append(chip(issue, issueKind(issue)));
     block.append(head);
     for (const c of containers) block.append(containerRow(c));
@@ -132,6 +134,11 @@ const APP = "arcane-status-board";
 
     const body = el("div", "body");
     if (env.error) body.append(el("div", "error", env.error));
+    // Failed update checks: one line per cause for the whole environment, not a chip on every project.
+    for (const g of env.check_failures || []) {
+      body.append(el("div", "error", "Update checks: " + g.label + " on the last check (" + g.count + " project"
+        + (g.count === 1 ? "" : "s") + ": " + g.names.slice(0, 6).join(", ") + (g.count > 6 ? " and more" : "") + ")."));
+    }
     if (env.truncated) body.append(el("div", "note", "Some items were cut to fit the server's output limit."));
     for (const p of env.projects || []) body.append(projectBlock(p));
     const loose = env.containers || [];
@@ -147,13 +154,15 @@ const APP = "arcane-status-board";
       body.append(el("div", "note", "No projects or containers."));
     }
     // With "Needs a look only" on, say what is hidden and offer to show it.
-    const fineProjects = (env.projects || []).filter((p) => !flaggedProject(p)).length;
+    const fineProjects = (env.projects || []).filter((p) => !flaggedProject(p) && !(p.runs_on || []).length).length;
+    const copies = (env.projects || []).filter((p) => (p.runs_on || []).length).length;
     const fineLoose = loose.filter((c) => !(c.issues || []).length).length;
-    if (fineProjects || fineLoose) {
+    if (fineProjects || fineLoose || copies) {
       const line = el("div", "summary-line hidden-note");
       const parts = [];
       if (fineProjects) parts.push(fineProjects + " healthy project" + (fineProjects === 1 ? "" : "s"));
       if (fineLoose) parts.push(fineLoose + " other container" + (fineLoose === 1 ? "" : "s") + " running fine");
+      if (copies) parts.push(copies + " stopped cop" + (copies === 1 ? "y" : "ies") + " of projects running on another agent");
       const show = el("button", null, "Show all");
       show.type = "button";
       show.addEventListener("click", () => setOnly(false));

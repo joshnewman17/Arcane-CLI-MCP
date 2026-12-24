@@ -150,7 +150,9 @@ def test_updates_items_risk_and_order(runner, update_cli):
     assert p["ok"] and p["env_id"] == "0" and p["env_name"] == "homelab"
     by_name = {i["name"]: i for i in p["items"]}
     # Leaf items first; databases, then core infrastructure last.
-    assert [i["name"] for i in p["items"]] == ["arcane-cli-mcp", "flaky", "mealie", "paperless", "traefik"]
+    # flaky's check failed and no update is known: it is listed as unchecked, not as an update.
+    assert [i["name"] for i in p["items"]] == ["arcane-cli-mcp", "mealie", "paperless", "traefik"]
+    assert [u["name"] for u in p["unchecked"]] == ["flaky"] and "handoff" not in p["unchecked"][0]
     assert by_name["mealie"]["risk"] == ["major version 1 -> 2"] and by_name["mealie"]["level"] == "high"
     assert by_name["traefik"]["risk"] == ["core infra"] and by_name["traefik"]["level"] == "high"
     # postgres:latest in the project: a database on a moving tag can jump major versions.
@@ -163,8 +165,8 @@ def test_updates_items_risk_and_order(runner, update_cli):
     # Containers that are just in a flagged project aren't listed twice.
     assert "db" not in by_name and "paperless-web" not in by_name
     # 4 things to update: arcane-cli-mcp and paperless (projects), mealie and traefik; flaky only failed.
-    assert p["counts"] == {"updates": 4, "containers": 5, "risky": 3, "errors": 1, "untagged": 1, "stale": 0,
-                           "blocked": 0, "by_level": {"low": 0, "medium": 2, "high": 3}}
+    assert p["counts"] == {"updates": 4, "containers": 5, "risky": 3, "errors": 1, "unchecked": 1, "untagged": 1,
+                           "stale": 0, "blocked": 0, "by_level": {"low": 0, "medium": 1, "high": 3}}
     assert p["untagged"] == [{"name": "tunnel", "image": "b" * 12}]
 
 
@@ -290,7 +292,8 @@ def test_updates_filter_by_project_and_container(runner, update_cli):
     p = updates.collect(runner, container="traef")
     assert [i["name"] for i in p["items"]] == ["traefik"] and p["counts"]["updates"] == 1
     p = updates.collect(runner, container="nothing-like-this")
-    assert p["items"] == [] and "Everything that matches is up to date." in updates.render_text(p)
+    assert p["items"] == [] and p["matched"] is False
+    assert "Nothing matches the filter on homelab." in updates.render_text(p)
 
 
 def test_updates_filter_is_validated(runner, update_cli):
@@ -339,8 +342,10 @@ def test_updates_auto_update_from_jobs(runner, update_cli):
 
 def test_updates_text(runner, update_cli):
     text = updates.render_text(updates.collect(runner))
-    assert text.splitlines()[0] == ("Updates in homelab: 4 to update (5 containers), 3 high risk (2 medium, 0 low), "
+    assert text.splitlines()[0] == ("Updates in homelab: 4 to update (5 containers), 3 high risk (1 medium, 0 low), "
                                     "1 check errors")
+    assert "Update checks that failed (what the last check hit;" in text
+    assert "- update check failed: 1 (flaky)." in text and "flaky (" not in text.split("Update checks")[0]
     assert ('- mealie: ghcr.io/mealie-recipes/mealie:v1.0.0 current -> v2.0.0 [high: major version 1 -> 2] | run: '
             'arcane_run {"args":["containers","update","mealie"],"env_id":"0"}') in text
     assert "- paperless (project): postgres:latest, ghcr.io/paperless-ngx/paperless-ngx:2.1 current -> 2.2 " \
@@ -351,8 +356,9 @@ def test_updates_text(runner, update_cli):
 
 def test_updates_check_error_is_counted_and_redacted(runner, update_cli):
     p = updates.collect(runner)
-    flaky = next(i for i in p["items"] if i["name"] == "flaky")
+    flaky = next(i for i in p["unchecked"] if i["name"] == "flaky")
     assert p["counts"]["errors"] == 1 and "registry said no" in flaky["updateError"]
+    assert p["check_failures"][0]["names"] == ["flaky"] and p["check_failures"][0]["cause"] == "other"
     secret_free(p, updates.render_text(p))
 
 
@@ -956,3 +962,34 @@ async def test_project_tool_returns_text_and_structured_content(settings, projec
     off = await call_tool(type(settings)(**{**settings.__dict__, "logs_enabled": False}), "arcane_project_view",
                           {"project": "shop", "container": "web"})
     assert off.is_error and "LOGS_ENABLED=false" in off.content[0].text
+
+
+def test_updates_group_failed_checks_by_cause(runner, cli):  # noqa: F811
+    """15 failed checks with one cause are one line, not 15 update rows with an Upgrade button."""
+    v6 = ('distribution inspect of docker.io/{} failed: Error response from daemon: Get "https://registry-1.docker.io/'
+          'v2/": dial tcp [2600:1f18:2148:bc01:8c88:3466:5e61:e7b1]:443: connect: network is unreachable')
+    gate = {**ctr("app-gate", "nginxinc/nginx-unprivileged:alpine-slim", project="app",
+                  error=v6.format("nginxinc/nginx-unprivileged:alpine-slim"))}
+    tunnel = ctr("app-tunnel", "cloudflare/cloudflared:latest", project="app", error=v6.format("cloudflare/cloudflared"))
+    real = ctr("web", "ghcr.io/x/web:1.0", project="both", update=True)
+    real_tunnel = ctr("both-tunnel", "cloudflare/cloudflared:latest", project="both",
+                      error=v6.format("cloudflare/cloudflared"))
+    stopped = {**proj("idle", running=0), "status": "stopped",
+               "updateInfo": {"hasUpdate": False, "errorCount": 1, "errorMessage": v6.format("cloudflare/cloudflared")}}
+    app = {**proj("app"), "updateInfo": {"hasUpdate": False, "errorCount": 2, "errorMessage": v6.format("x")}}
+    both = {**proj("both", update=True), "updateInfo": {"hasUpdate": True, "errorCount": 1,
+                                                        "errorMessage": v6.format("cloudflare/cloudflared")}}
+    cli(responses={("containers", "list"): (0, {"data": [gate, tunnel, real, real_tunnel]}, ""),
+                   ("projects", "list"): (0, {"data": [app, both, stopped]}, ""), ("jobs", "list"): (0, {"data": {}}, "")},
+        envs=[{"id": "0", "name": "homelab", "status": "online"}])
+    p = updates.collect(runner)
+    # "both" has a real update and a failed check: it keeps its update (and its Upgrade hand-off).
+    assert [i["name"] for i in p["items"]] == ["both"] and p["items"][0]["handoff"]
+    assert sorted(u["name"] for u in p["unchecked"]) == ["app", "idle"]
+    assert p["counts"]["updates"] == 1 and p["counts"]["unchecked"] == 2 and p["counts"]["errors"] == 3
+    [g] = p["check_failures"]
+    assert g["cause"] == "network_unreachable" and g["label"] == "Docker Hub (docker.io) can't be reached over IPv6"
+    assert g["names"] == ["app", "both", "idle"] and g["recheck"]["args"][:3] == ["images", "updates", "check"]
+    text = updates.render_text(p)
+    assert "- Docker Hub (docker.io) can't be reached over IPv6: 3 (app, both, idle). The Docker host couldn't" in text
+    assert "Upgrade app" not in text and "Upgrade idle" not in text

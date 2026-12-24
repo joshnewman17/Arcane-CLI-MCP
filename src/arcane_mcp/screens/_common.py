@@ -181,3 +181,118 @@ def envelope(runner: CliRunner, env_id: str | None) -> tuple[Item, str | None]:
 
 def failure(payload: Item, error: str) -> Item:
     return {**payload, "ok": False, "error": error}
+
+
+# -- failed update checks ------------------------------------------------------------------------------
+
+CHECK_ADVICE = {
+    "network_unreachable": "The Docker host couldn't reach the registry on its last check. If it keeps happening, "
+                           "check the host's network (over IPv6, a missing route; the Docker daemon can be set to "
+                           "prefer IPv4).",
+    "dns": "The Docker host couldn't resolve the registry's name on its last check; check its DNS.",
+    "rate_limit": "The registry is limiting anonymous checks; add registry credentials in Arcane or check less often.",
+    "auth": "The registry refused the credentials; check the registry credentials in Arcane.",
+    "timeout": "The registry was too slow to answer on the last check; it often clears by itself.",
+    "refused": "The registry refused the connection on the last check; it often clears by itself.",
+    "not_found": "The registry doesn't have that image or tag, or the image was built locally and can't be checked.",
+    "other": "Arcane's error is shown as is.",
+}
+
+
+def group_check_failures(rows: list[Item]) -> list[Item]:
+    """Failed update checks grouped by cause, largest first: one line per cause instead of one per item.
+
+    Each row needs ``name`` and ``updateError``; ``updateErrorCause`` / ``updateErrorLabel`` come from
+    compact.check_failure (a row without them, such as a stopped project that only has an error count, is
+    grouped as ``other``). The label says what the last check hit, not that it always fails.
+    """
+    groups: dict[str, Item] = {}
+    for r in rows:
+        if not r.get("updateError"):
+            continue
+        cause = str(r.get("updateErrorCause") or "other")
+        label = str(r.get("updateErrorLabel") or "update check failed")
+        g = groups.setdefault(f"{cause}|{label}", {
+            "cause": cause, "label": label, "advice": CHECK_ADVICE.get(cause, CHECK_ADVICE["other"]),
+            "names": [], "example": r.get("updateError")})
+        g["names"].append(str(r.get("name")))
+    out = sorted(groups.values(), key=lambda g: (-len(g["names"]), g["label"]))
+    for g in out:
+        g["count"] = len(g["names"])
+        g["names"] = sorted(g["names"], key=str.lower)
+    return out
+
+
+# -- which agent an app lives on ----------------------------------------------------------------------------
+
+def name_hits(names: NameFilter, projects: list[Item], containers: list[Item]) -> tuple[int, int]:
+    """``(matches, running matches)`` of a name filter in one agent's lists."""
+    ctrs = [c for c in containers if names.container_ok(c.get("name"), c.get("project"))]
+    with_ctr = {str(c.get("project")) for c in ctrs if c.get("project")}
+    projs = [p for p in projects if names.project_ok(p.get("name"))
+             and (not names.container or str(p.get("name")) in with_ctr)]
+    running = sum(1 for c in ctrs if c.get("state") == "running") + \
+        sum(1 for p in projs if p.get("status") == "running")
+    return len(ctrs) + len(projs), running
+
+
+def project_hits(project: str) -> Any:
+    """A matcher for one compose project by its exact name (any case) or ID, as the project view takes it."""
+    want = project.lower()
+
+    def match(projects: list[Item], containers: list[Item]) -> tuple[int, int]:
+        mine = [p for p in projects if str(p.get("name") or "").lower() == want or str(p.get("id")) == project]
+        return len(mine), sum(1 for p in mine if p.get("status") == "running")
+    return match
+
+
+def find_home(runner: CliRunner, match: Any) -> Item | None:
+    """Where an app lives, for a one-app question asked without an environment.
+
+    The one-environment boards default to DEFAULT_ENV. When the app doesn't run there, answering from it
+    would be wrong ("everything that matches is up to date" about a host the app has left), so the other
+    online agents are asked too. Returns None to stay on the default (the app runs there, or a stopped copy
+    there is the only match), ``{"found": False, "searched": [...]}`` when nothing matches anywhere, or
+    ``{"found": True, "env_id", "env_name", "from_env_name", "also_on"}`` for the agent where it runs (or
+    where it is, when it runs nowhere). Only read-only list commands run.
+    """
+    try:
+        default = runner.resolve_env(None)
+    except policy.PolicyError:
+        return None
+    listed = runner.environments()
+    envs = [e for e in listed.get("environments") or [] if isinstance(e, dict)] if listed.get("ok") else []
+    label = {str(e.get("id")): str(e.get("name") or e.get("id")) for e in envs}
+    order = [default] + [str(e.get("id")) for e in envs
+                         if str(e.get("id")) != default and e.get("status") in (None, "online")]
+    seen: list[tuple[str, int, int]] = []
+    for env in order:
+        projects_r = run_ro(runner, ["projects", "list", "--all"], env)
+        containers_r = run_ro(runner, ["containers", "list", "--all"], env)
+        hits, running = match(_items(projects_r), _items(containers_r))
+        if env == default and running:
+            return None
+        seen.append((env, hits, running))
+    best = next((x for x in seen if x[2]), None) or next((x for x in seen if x[1]), None)
+    if best is None:
+        return {"found": False, "searched": [label.get(e, e) for e, _, _ in seen]}
+    if best[0] == default:
+        return None
+    also = [{"env_name": label.get(e, e), "running": bool(r)} for e, h, r in seen if h and e != best[0]]
+    return {"found": True, "env_id": best[0], "env_name": label.get(best[0], best[0]),
+            "from_env_name": label.get(default, default), "running": bool(best[2]), "also_on": also}
+
+
+def located_lines(p: Item) -> list[str]:
+    """render_text lines for a payload that find_home moved to another agent (or found nowhere)."""
+    loc = p.get("located")
+    if not loc:
+        return []
+    if not loc.get("found"):
+        return [f"Nothing by that name on any agent (looked on {', '.join(loc.get('searched') or [])})."]
+    how = "runs" if loc.get("running") else "is"
+    out = [f"Answered from {loc['env_name']}: it {how} there, not on {loc['from_env_name']} (the default)."]
+    if loc.get("also_on"):
+        out.append("Also on: " + ", ".join(f"{a['env_name']} ({'running' if a['running'] else 'stopped'})"
+                                           for a in loc["also_on"]) + ".")
+    return out

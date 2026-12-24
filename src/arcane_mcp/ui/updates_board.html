@@ -113,14 +113,23 @@ const APP = "arcane-updates-board";
     const counts = board.counts || {};
     const banner = filterBanner(board);
     if (banner) main.append(banner);
+    const located = locatedNote(board);
+    if (located) main.append(located);
     const tiles = el("div", "tiles");
     tiles.append(tile(counts.updates || 0, "updates"), tile(counts.risky || 0, "high risk"),
       tile(counts.errors || 0, "check errors"), tile(counts.untagged || 0, "untagged"));
     main.append(tiles);
     if (board.error) main.append(el("div", "error", board.error));
+    // Failed checks are not updates: one line per cause, with what the last check hit.
+    for (const g of board.check_failures || []) {
+      main.append(el("div", "error", "Update checks: " + g.label + " on the last check (" + g.count + ": "
+        + g.names.slice(0, 6).join(", ") + (g.count > 6 ? " and more" : "") + "). " + g.advice));
+    }
     if (board.truncated) main.append(el("div", "note", "Some items were cut to fit the server's limit."));
     if (!items.length && !board.error) {
-      main.append(el("div", "empty", board.filter ? "Everything that matches is up to date." : "Everything is up to date."));
+      main.append(el("div", "empty", board.filter && board.matched === false ? "Nothing matches the filter here."
+        : (board.unchecked || []).length ? "No update is known, but " + board.unchecked.length + " couldn't be checked."
+        : board.filter ? "Everything that matches is up to date." : "Everything is up to date."));
     }
     if (items.length) {
       table.setRows(items.filter(visible));

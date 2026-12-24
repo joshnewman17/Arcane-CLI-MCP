@@ -145,6 +145,8 @@ const APP = "arcane-vuln-board";
     const allHigh = s.high !== undefined ? s.high : (t.high || 0);
     const banner = filterBanner(board);
     if (banner) main.append(banner);
+    const located = locatedNote(board);
+    if (located) main.append(located);
     const tiles = el("div", "tiles");
     // Lead with running images: that is what is exposed now.
     const crit = tile(rt.critical || 0, "critical, running");

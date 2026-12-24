@@ -296,3 +296,128 @@ def test_boards_are_described_as_on_request_only():
     text = server.INSTRUCTIONS
     assert "arcane_check" in text[:600]  # hosts may cut long instructions, so the rule has to come first
     assert text.index("arcane_check") < text.index("arcane_status_board")
+
+
+# -- moves between agents and failed update checks ----------------------------------------------------
+
+V6 = ('distribution inspect of docker.io/{} failed: Error response from daemon: Get "https://registry-1.docker.io/v2/": '
+      'dial tcp [2600:1f18:2148:bc01:8c88:3466:5e61:e7b1]:443: connect: network is unreachable')
+
+
+class EnvCli:
+    """subprocess.run stand-in that answers per environment (the value after --env / --agent)."""
+
+    def __init__(self, envs, by_env):
+        self.envs, self.by_env, self.calls = envs, by_env, []
+
+    def __call__(self, argv, **kw):
+        from types import SimpleNamespace
+        args = argv[4:]
+        self.calls.append(args)
+        if args[:2] == ["environments", "list"]:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"data": self.envs}))
+        env = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--env", "--agent")), None)
+        for key, out in self.by_env.get(env, {}).items():
+            if tuple(args[: len(key)]) == key:
+                return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(out))
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"data": []}))
+
+
+TWO_HOSTS = [{"id": "0", "name": "homelab", "status": "online"}, {"id": "sw1", "name": "docker-sw1", "status": "online"}]
+
+
+@pytest.fixture
+def two_hosts(monkeypatch):
+    from arcane_mcp import cli as cli_mod
+    old_box = {"projects": [project("directus", status="stopped", running=0, total=2),
+                            project("runner"), project("termix", status="stopped", running=0)],
+               "containers": [container("runner", "runner")]}
+    new_box = {"projects": [project("directus", running=2, total=2), project("runner", status="stopped", running=0),
+                            project("termix", status="stopped", running=0),
+                            {**project("donetick"), "updateInfo": {"hasUpdate": False, "errorCount": 2,
+                                                                   "errorMessage": V6.format("donetick/donetick")}},
+                            {**project("bambu", status="stopped", running=0),
+                             "updateInfo": {"hasUpdate": False, "errorCount": 1,
+                                            "errorMessage": V6.format("cloudflare/cloudflared")}}],
+               "containers": [container("directus-1", "directus"), container("directus-db", "directus"),
+                              container("donetick-1", "donetick")]}
+    fake = EnvCli(TWO_HOSTS, {
+        "0": {("projects", "list"): {"data": old_box["projects"]}, ("containers", "list"): {"data": old_box["containers"]}},
+        "sw1": {("projects", "list"): {"data": new_box["projects"]}, ("containers", "list"): {"data": new_box["containers"]}},
+    })
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake)
+    return fake
+
+
+def test_stopped_copy_of_a_project_running_elsewhere_is_not_down(runner, two_hosts):
+    board = StatusBoard(runner).collect()
+    home, sw1 = board["environments"]
+    directus = next(p for p in home["projects"] if p["name"] == "directus")
+    assert directus["runs_on"] == ["docker-sw1"] and directus["issues"] == []
+    # termix is stopped on both, so it is still down on both; runner runs on homelab, so sw1's copy is "elsewhere".
+    assert home["elsewhere"] == [{"name": "directus", "runs_on": ["docker-sw1"]}]
+    assert sw1["elsewhere"] == [{"name": "runner", "runs_on": ["homelab"]}]
+    assert home["counts"]["projects_down"] == 1 and home["counts"]["elsewhere"] == 1  # termix only
+    assert home["counts"]["attention"] == 1
+    text = render_text(board)
+    assert "Stopped here but running on another agent" in text and "directus (runs on docker-sw1)" in text
+    assert "directus stopped 0/2 (runs on docker-sw1)" in text
+    # The copies sit after the projects that need a look.
+    assert [p["name"] for p in home["projects"]][-1] == "directus"
+
+
+def test_failed_update_checks_are_one_line_per_cause(runner, two_hosts):
+    sw1 = StatusBoard(runner).collect("docker-sw1")["environments"][0]
+    [g] = sw1["check_failures"]
+    assert g["cause"] == "network_unreachable" and g["names"] == ["bambu", "donetick"] and g["count"] == 2
+    assert g["label"] == "Docker Hub (docker.io) can't be reached over IPv6"
+    # No project carries "update check failed" as its own issue; the cause counts once.
+    assert all("update check failed" not in p["issues"] for p in sw1["projects"])
+    # One environment only (env_id given): no other agent to compare, so bambu is plainly stopped.
+    assert sw1["counts"]["attention"] == 1 + 3  # the check-failure group; bambu, runner and termix stopped
+    text = render_text(StatusBoard(runner).collect("docker-sw1"))
+    assert "- update checks: Docker Hub (docker.io) can't be reached over IPv6 on the last check (2 projects: bambu, " \
+           "donetick)." in text
+
+
+def test_one_app_question_is_answered_from_the_agent_it_runs_on(runner, two_hosts):
+    """No env_id: a filter that only matches a stopped copy on the default agent moves to where the app runs."""
+    from arcane_mcp.screens import updates, vulns
+    p = updates.collect(runner, project="directus")
+    assert p["env_id"] == "sw1" and p["located"]["env_name"] == "docker-sw1"
+    assert p["located"]["also_on"] == [{"env_name": "homelab", "running": False}]
+    text = updates.render_text(p)
+    assert "Answered from docker-sw1: it runs there, not on homelab (the default)." in text
+    assert "Also on: homelab (stopped)." in text
+    # Runs on the default agent: stays there, no extra lines.
+    p = updates.collect(runner, project="runner")
+    assert p["env_id"] == "0" and "located" not in p
+    # Nowhere at all: says where it looked instead of "everything that matches is up to date".
+    p = updates.collect(runner, project="nope")
+    text = updates.render_text(p)
+    assert p["env_id"] == "0" and p["located"]["found"] is False
+    assert "Nothing by that name on any agent (looked on homelab, docker-sw1)." in text
+    assert "up to date" not in text
+    # An explicit env_id is never second-guessed.
+    assert "located" not in updates.collect(runner, env_id="homelab", project="directus")
+    v = vulns.collect(runner, project="directus")
+    assert v["env_id"] == "sw1" and "Answered from docker-sw1" in vulns.render_text(v)
+    # Only read-only commands ran.
+    assert all(a[:2] in (["projects", "list"], ["containers", "list"], ["environments", "list"], ["jobs", "list"],
+                         ["activities", "list"], ["images", "list"], ["images", "vulnerabilities"])
+               for a in two_hosts.calls)
+
+
+def test_project_view_follows_a_moved_project(runner, two_hosts, tmp_path, audit_stream):
+    from arcane_mcp.screens import project as project_screen
+
+    from .test_logs import make as make_collector
+    two_hosts.by_env["sw1"][("projects", "get")] = {"data": {**project("directus", running=2, total=2)}}
+    two_hosts.by_env["0"][("projects", "get")] = {"data": {**project("directus", status="stopped", running=0,
+                                                                     total=2)}}
+    p = project_screen.collect(runner, make_collector(tmp_path, runner, audit_stream), "directus")
+    assert p["env_id"] == "sw1" and p["located"]["from_env_name"] == "homelab"
+    assert "Answered from docker-sw1" in project_screen.render_text(p)
+    # Pinned to an environment, it shows that one.
+    p = project_screen.collect(runner, make_collector(tmp_path, runner, audit_stream), "directus", env_id="0")
+    assert p["env_id"] == "0" and "located" not in p

@@ -187,9 +187,20 @@ def _failures(result: Item) -> dict[str, Item]:
 def collect(runner: CliRunner, env_id: str | None = None, project: str | None = None,
             container: str | None = None) -> Item:
     settings: Settings = runner.settings
+    located = None
+    if env_id in (None, "") and (project or container):
+        try:
+            located = common.find_home(runner, lambda ps, cs: common.name_hits(common.NameFilter(project, container),
+                                                                               ps, cs))
+        except policy.PolicyError:
+            located = None  # the filter is reported below
+        if located and located.get("found"):
+            env_id = located["env_id"]
     payload, env = common.envelope(runner, env_id)
     if env is None:
         return payload
+    if located:
+        payload["located"] = located
     try:
         names = common.NameFilter(project, container)
     except policy.PolicyError as exc:
@@ -212,6 +223,9 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
 
     items: list[Item] = []
     untagged: list[Item] = []
+    # A failed check is not an update: with no update known it goes to `unchecked`, grouped by cause,
+    # never to `items` with an Upgrade hand-off.
+    unchecked: list[Item] = []
     by_project: dict[str, list[Item]] = {}
     for c in containers:
         name, project = str(c.get("name") or "?"), c.get("project")
@@ -222,10 +236,19 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
         if project and str(project) in flagged_projects:
             by_project.setdefault(str(project), []).append(c)
             continue
-        items.append(_container_item(ctx, c))
+        if c.get("hasUpdate"):
+            items.append(_container_item(ctx, c))
+        else:
+            unchecked.append(_unchecked(c, "container", name, [str(c.get("image") or "")]))
 
     for name in sorted(flagged_projects):
-        items.append(_project_item(ctx, name, managed[name], by_project.get(name, [])))
+        p, updating = managed[name], by_project.get(name, [])
+        if p.get("hasUpdate") or any(c.get("hasUpdate") for c in updating):
+            items.append(_project_item(ctx, name, p, updating))
+        else:
+            source = next((c for c in updating if c.get("updateError")), p)
+            unchecked.append(_unchecked(source, "project", name, [str(c.get("image") or "") for c in updating],
+                                        stopped=_is_stopped(p), errors=p.get("updateErrors")))
 
     _link_shared_images(items)
     items.sort(key=lambda i: (_rank(i), i["name"].lower()))
@@ -238,18 +261,50 @@ def collect(runner: CliRunner, env_id: str | None = None, project: str | None = 
               "containers": sum(1 for c in containers if c.get("hasUpdate")),
               "risky": sum(1 for i in items if i["level"] == "high"),
               "by_level": {lvl: sum(1 for i in items if i["level"] == lvl) for lvl in LEVELS},
-              "errors": sum(1 for i in items if i.get("updateError")),
+              "errors": sum(1 for i in items if i.get("updateError")) + len(unchecked),
+              "unchecked": len(unchecked),
               "stale": sum(1 for i in items if i.get("stale")),
               "blocked": sum(1 for i in items if i.get("blockers")),
               "untagged": len(untagged)}
+    failures = common.group_check_failures([*items, *unchecked])
+    for g in failures:
+        images = sorted({img for r in [*items, *unchecked] if r["name"] in g["names"]
+                         for img in r.get("check_images") or [] if img})
+        if images:
+            g["recheck"] = common.handoff("Re-check these", ["images", "updates", "check", *images[:3]], env)
+    for r in unchecked:
+        r.pop("check_images", None)
     payload.update(items=items[:MAX_UPDATE_ROWS], untagged=untagged[:MAX_UPDATE_ROWS], counts=counts,
+                   unchecked=unchecked[:MAX_UPDATE_ROWS], check_failures=failures,
+                   matched=bool(containers or projects),
                    auto_update=_auto_update(jobs_r) if jobs_r.get("ok") else None,
                    stale_after_minutes=settings.update_stale_minutes)
-    if len(items) > MAX_UPDATE_ROWS or any(r.get("truncated") for r in (containers_r, projects_r)):
+    if len(items) > MAX_UPDATE_ROWS or len(unchecked) > MAX_UPDATE_ROWS or any(r.get("truncated") for r in (containers_r, projects_r)):
         payload["truncated"] = True
     if errors:
         payload.update(ok=False, error="; ".join(errors))
     return payload
+
+
+def _is_stopped(p: Item) -> bool:
+    return str(p.get("status") or "").lower() not in ("running", "") and str(p.get("running", "")).startswith("0/")
+
+
+def _unchecked(source: Item, kind: str, name: str, images: list[str], *, stopped: bool = False,
+               errors: Any = None) -> Item:
+    """An item whose update check failed and that has no known update: what failed, never a hand-off."""
+    error = source.get("updateError") or (f"{errors} image update check(s) failed" if errors else "update check failed")
+    row: Item = {"kind": kind, "name": name, "updateError": error,
+                 "updateErrorCause": source.get("updateErrorCause") or "other",
+                 "updateErrorLabel": source.get("updateErrorLabel") or "update check failed",
+                 "check_images": [i for i in images if i]}
+    if kind == "container" and source.get("project"):
+        row["project"] = source["project"]
+    if images and any(images):
+        row["image"] = ", ".join(i for i in images[:3] if i)
+    if stopped:
+        row["stopped"] = True
+    return row
 
 
 class _Context:
@@ -282,7 +337,8 @@ def _container_item(ctx: _Context, c: Item) -> Item:
                   "risk": risk["notes"], "self": is_self,
                   "handoff": common.handoff(f"Update {name}", ["containers", "update", name], ctx.env,
                                             self_target=is_self)}
-    for key in ("project", "updateType", "currentVersion", "latestVersion", "updateError", "autoUpdate"):
+    for key in ("project", "updateType", "currentVersion", "latestVersion", "updateError", "updateErrorCause",
+                "updateErrorLabel", "autoUpdate"):
         if c.get(key) not in (None, "", [], {}):
             item[key] = c[key]
     _finish(ctx, item, risk, [(name, image)], c.get("checkedAt"), [image] if image else [])
@@ -303,7 +359,6 @@ def _project_item(ctx: _Context, name: str, p: Item, updating: list[Item]) -> It
         migration = migration or risk.get("migration")
     if not sources:
         level = 1  # nothing known about what changes
-    errors = [str(c["updateError"]) for c in updating if c.get("updateError")]
     is_self = common.is_self_project(ctx.settings, name) or any(
         common.is_self_container(ctx.settings, str(c.get("name") or ""), name) for c in updating)
     item: Item = {"kind": "project", "name": name, "project": name, "image": ", ".join(images[:3]),
@@ -316,11 +371,15 @@ def _project_item(ctx: _Context, name: str, p: Item, updating: list[Item]) -> It
         item["latestVersion"] = first["latestVersion"]
         if first.get("currentVersion"):
             item["currentVersion"] = first["currentVersion"]
-    if errors:
-        item["updateError"] = errors[0]
+    erred = next((c for c in updating if c.get("updateError")), None) or (p if p.get("updateError") else None)
+    if erred:
+        item["updateError"] = str(erred["updateError"])
+        for key in ("updateErrorCause", "updateErrorLabel"):
+            if erred.get(key):
+                item[key] = erred[key]
     elif p.get("updateErrors"):
         item["updateError"] = f"{p['updateErrors']} image update check(s) failed"
-    if str(p.get("status") or "").lower() not in ("running", "") and str(p.get("running", "")).startswith("0/"):
+    if _is_stopped(p):
         item["stopped"] = True
         item["risk"] = [*item["risk"], "stopped: upgrade will start it"]
     conflicts = _name_conflicts(ctx, name, p)
@@ -401,13 +460,15 @@ def render_text(p: Item) -> str:
                      f"(unverified), {n.get('blocked', 0)} blocked")
     if common.filter_line(p):
         lines.append(common.filter_line(p))
+    lines += common.located_lines(p)
     if p.get("error"):
         lines.append(f"Partial data: {p['error']}")
     for i in p.get("items") or []:
         where = f" ({i['project']})" if i.get("project") and i["kind"] == "container" else \
             " (project)" if i["kind"] == "project" else ""
         notes = f" [{i['level']}: {', '.join(i['risk'])}]" if i["risk"] else f" [{i['level']}]"
-        err = f" (check failed: {i['updateError']})" if i.get("updateError") else ""
+        err = f" (another image's check failed: {i.get('updateErrorLabel') or i['updateError']})" \
+            if i.get("updateError") else ""
         image = i["image"] or ("its images" if i["kind"] == "project" else "?")
         line = f"- {i['name']}{where}: {image} {_versions(i)}{notes}{err}"
         if i.get("stale"):
@@ -427,8 +488,21 @@ def render_text(p: Item) -> str:
             lines.append(f"    re-check first: {common.handoff_text(i['recheck'])}")
         for b in i.get("backup") or []:
             lines.append(f"    back up first (on the Docker host): {b}")
+    if p.get("check_failures"):
+        lines.append("Update checks that failed (what the last check hit; no update is known for these unless "
+                     "listed above):")
+        for g in p["check_failures"]:
+            names = ", ".join(g["names"][:12]) + (f" and {len(g['names']) - 12} more" if len(g["names"]) > 12 else "")
+            lines.append(f"- {g['label']}: {g['count']} ({names}). {g['advice']}")
+            if g.get("recheck"):
+                lines.append(f"    re-check: {common.handoff_text(g['recheck'])}")
     if not p.get("items"):
-        lines.append("Everything that matches is up to date." if p.get("filter") else "Everything is up to date.")
+        if p.get("filter") and p.get("matched") is False:
+            lines.append(f"Nothing matches the filter on {p.get('env_name')}.")
+        elif p.get("unchecked"):
+            lines.append(f"No update is known, but {len(p['unchecked'])} couldn't be checked (above).")
+        else:
+            lines.append("Everything that matches is up to date." if p.get("filter") else "Everything is up to date.")
     if p.get("truncated"):
         lines.append("Some items were cut to fit the output limit.")
     if p.get("untagged"):
