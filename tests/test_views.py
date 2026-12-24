@@ -71,3 +71,15 @@ def test_send_to_chat_is_the_only_message_and_only_from_handoffs():
     # No view writes its own message: the shared bridge is the only place that talks to the host.
     for name in VIEWS:
         assert "sendToChat" not in ui._read(f"{name}.html")
+
+
+def test_narrow_answers_drop_empty_tiles_and_list_controls():
+    """A card about one app or one project shows only the tiles that say something, and no sort/filter controls."""
+    from arcane_mcp.ui import load_view
+    shared = load_view("status_board")
+    assert "function tileRow(" in shared and "function showControls(" in shared
+    for name in ("status_board", "updates_board", "vuln_board", "project_view", "patch_board"):
+        html = load_view(name)
+        assert "tileRow([" in html, name
+    for name in ("status_board", "updates_board", "vuln_board"):
+        assert "showControls(" in load_view(name).split("function showControls(")[1], name

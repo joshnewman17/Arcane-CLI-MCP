@@ -127,10 +127,11 @@ const APP = "arcane-project-view";
     const p = board.project;
     document.getElementById("title").textContent = "Project " + p.name;
     const c = board.counts || {};
-    const tiles = el("div", "tiles");
-    tiles.append(tile(p.status || "?", "status"), tile(p.running || "?", "services running"),
-      tile(c.issues || 0, "need a look"), tile(p.hasUpdate ? "yes" : "no", "update available"));
-    main.append(tiles);
+    // One project: status and services always; "need a look" and "update available" only when they apply.
+    const tiles = tileRow([{ value: p.status || "?", label: "status", keep: true },
+      { value: p.running || "?", label: "services running", keep: true },
+      { value: c.issues || 0, label: "need a look" }, { value: p.hasUpdate ? "yes" : "no", label: "update available" }], true);
+    if (tiles) main.append(tiles);
     const located = locatedNote(board);
     if (located) main.append(located);
     if (board.error) main.append(el("div", "error", board.error));

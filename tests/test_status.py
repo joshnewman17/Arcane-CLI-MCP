@@ -323,7 +323,7 @@ class EnvCli:
         return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"data": []}))
 
 
-TWO_HOSTS = [{"id": "0", "name": "homelab", "status": "online"}, {"id": "sw1", "name": "docker-sw1", "status": "online"}]
+TWO_HOSTS = [{"id": "0", "name": "homelab", "status": "online"}, {"id": "sw1", "name": "nas-2", "status": "online"}]
 
 
 @pytest.fixture
@@ -353,21 +353,21 @@ def test_stopped_copy_of_a_project_running_elsewhere_is_not_down(runner, two_hos
     board = StatusBoard(runner).collect()
     home, sw1 = board["environments"]
     directus = next(p for p in home["projects"] if p["name"] == "directus")
-    assert directus["runs_on"] == ["docker-sw1"] and directus["issues"] == []
+    assert directus["runs_on"] == ["nas-2"] and directus["issues"] == []
     # termix is stopped on both, so it is still down on both; runner runs on homelab, so sw1's copy is "elsewhere".
-    assert home["elsewhere"] == [{"name": "directus", "runs_on": ["docker-sw1"]}]
+    assert home["elsewhere"] == [{"name": "directus", "runs_on": ["nas-2"]}]
     assert sw1["elsewhere"] == [{"name": "runner", "runs_on": ["homelab"]}]
     assert home["counts"]["projects_down"] == 1 and home["counts"]["elsewhere"] == 1  # termix only
     assert home["counts"]["attention"] == 1
     text = render_text(board)
-    assert "Stopped here but running on another agent" in text and "directus (runs on docker-sw1)" in text
-    assert "directus stopped 0/2 (runs on docker-sw1)" in text
+    assert "Stopped here but running on another agent" in text and "directus (runs on nas-2)" in text
+    assert "directus stopped 0/2 (runs on nas-2)" in text
     # The copies sit after the projects that need a look.
     assert [p["name"] for p in home["projects"]][-1] == "directus"
 
 
 def test_failed_update_checks_are_one_line_per_cause(runner, two_hosts):
-    sw1 = StatusBoard(runner).collect("docker-sw1")["environments"][0]
+    sw1 = StatusBoard(runner).collect("nas-2")["environments"][0]
     [g] = sw1["check_failures"]
     assert g["cause"] == "network_unreachable" and g["names"] == ["bambu", "donetick"] and g["count"] == 2
     assert g["label"] == "Docker Hub (docker.io) can't be reached over IPv6"
@@ -375,7 +375,7 @@ def test_failed_update_checks_are_one_line_per_cause(runner, two_hosts):
     assert all("update check failed" not in p["issues"] for p in sw1["projects"])
     # One environment only (env_id given): no other agent to compare, so bambu is plainly stopped.
     assert sw1["counts"]["attention"] == 1 + 3  # the check-failure group; bambu, runner and termix stopped
-    text = render_text(StatusBoard(runner).collect("docker-sw1"))
+    text = render_text(StatusBoard(runner).collect("nas-2"))
     assert "- update checks: Docker Hub (docker.io) can't be reached over IPv6 on the last check (2 projects: bambu, " \
            "donetick)." in text
 
@@ -384,10 +384,10 @@ def test_one_app_question_is_answered_from_the_agent_it_runs_on(runner, two_host
     """No env_id: a filter that only matches a stopped copy on the default agent moves to where the app runs."""
     from arcane_mcp.screens import updates, vulns
     p = updates.collect(runner, project="directus")
-    assert p["env_id"] == "sw1" and p["located"]["env_name"] == "docker-sw1"
+    assert p["env_id"] == "sw1" and p["located"]["env_name"] == "nas-2"
     assert p["located"]["also_on"] == [{"env_name": "homelab", "running": False}]
     text = updates.render_text(p)
-    assert "Answered from docker-sw1: it runs there, not on homelab (the default)." in text
+    assert "Answered from nas-2: it runs there, not on homelab (the default)." in text
     assert "Also on: homelab (stopped)." in text
     # Runs on the default agent: stays there, no extra lines.
     p = updates.collect(runner, project="runner")
@@ -396,12 +396,12 @@ def test_one_app_question_is_answered_from_the_agent_it_runs_on(runner, two_host
     p = updates.collect(runner, project="nope")
     text = updates.render_text(p)
     assert p["env_id"] == "0" and p["located"]["found"] is False
-    assert "Nothing by that name on any agent (looked on homelab, docker-sw1)." in text
+    assert "Nothing by that name on any agent (looked on homelab, nas-2)." in text
     assert "up to date" not in text
     # An explicit env_id is never second-guessed.
     assert "located" not in updates.collect(runner, env_id="homelab", project="directus")
     v = vulns.collect(runner, project="directus")
-    assert v["env_id"] == "sw1" and "Answered from docker-sw1" in vulns.render_text(v)
+    assert v["env_id"] == "sw1" and "Answered from nas-2" in vulns.render_text(v)
     # Only read-only commands ran.
     assert all(a[:2] in (["projects", "list"], ["containers", "list"], ["environments", "list"], ["jobs", "list"],
                          ["activities", "list"], ["images", "list"], ["images", "vulnerabilities"])
@@ -417,7 +417,7 @@ def test_project_view_follows_a_moved_project(runner, two_hosts, tmp_path, audit
                                                                      total=2)}}
     p = project_screen.collect(runner, make_collector(tmp_path, runner, audit_stream), "directus")
     assert p["env_id"] == "sw1" and p["located"]["from_env_name"] == "homelab"
-    assert "Answered from docker-sw1" in project_screen.render_text(p)
+    assert "Answered from nas-2" in project_screen.render_text(p)
     # Pinned to an environment, it shows that one.
     p = project_screen.collect(runner, make_collector(tmp_path, runner, audit_stream), "directus", env_id="0")
     assert p["env_id"] == "0" and "located" not in p
