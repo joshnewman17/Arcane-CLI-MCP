@@ -1,10 +1,11 @@
-# arcane-cli v3.5.0 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
+# arcane-cli v3.6.0 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
 # see README > Upgrading the pinned CLI.
 activities
 activities cancel
 activities clear
 activities get
 activities list
+activities watch
 admin
 admin api-keys
 admin api-keys create
@@ -13,35 +14,106 @@ admin api-keys get
 admin api-keys list
 admin api-keys update
 admin backups
+admin backups browse
 admin backups create
 admin backups delete
+admin backups destinations
+admin backups destinations create
+admin backups destinations delete
+admin backups destinations get
+admin backups destinations list
+admin backups destinations test
+admin backups destinations update
 admin backups discover
+admin backups get
+admin backups history
 admin backups list
+admin backups options
 admin backups policies
+admin backups policies create
+admin backups policies delete
+admin backups policies list
 admin backups policies update
+admin backups projects
+admin backups projects discover
+admin backups projects options
+admin backups projects policies
+admin backups projects policies create
+admin backups projects policies delete
+admin backups projects policies list
+admin backups projects policies update
+admin backups projects run
 admin backups recovery
 admin backups recovery generate
 admin backups recovery set
+admin backups recovery verify
 admin backups restore
-admin backups s3
-admin backups s3 create
-admin backups s3 delete
-admin backups s3 get
-admin backups s3 list
-admin backups s3 test
-admin backups s3 update
+admin backups stats
 admin backups upload
+admin backups volumes
+admin backups volumes options
+admin backups volumes policies
+admin backups volumes policies create
+admin backups volumes policies delete
+admin backups volumes policies list
+admin backups volumes policies update
+admin backups volumes run
+admin branding
+admin branding get
+admin branding list
+admin branding remove
+admin branding set
+admin diagnostics
+admin diagnostics actors
+admin diagnostics cmdline
+admin diagnostics connections
+admin diagnostics database
+admin diagnostics goroutines
+admin diagnostics leaks
+admin diagnostics logs
+admin diagnostics profile
+admin diagnostics runtime
 admin events
+admin events clear
 admin events delete
 admin events list
+admin events recent
 admin events stats
+admin events watch
 admin federated
 admin federated create
 admin federated delete
 admin federated get
 admin federated list
 admin federated update
+admin groups
+admin groups create
+admin groups delete
+admin groups get
+admin groups list
+admin groups mappings
+admin groups mappings create
+admin groups mappings delete
+admin groups mappings list
+admin groups members
+admin groups members add
+admin groups members list
+admin groups members remove
+admin groups roles
+admin groups roles add
+admin groups roles list
+admin groups roles remove
+admin groups update
+admin ldap
+admin ldap sync
 admin notifications
+admin notifications email
+admin notifications email default
+admin notifications email preview
+admin notifications push
+admin notifications push delete
+admin notifications push status
+admin notifications push test
 admin notifications settings
 admin notifications settings delete
 admin notifications settings get
@@ -61,17 +133,34 @@ admin roles get
 admin roles list
 admin roles permissions
 admin roles update
+admin scim
+admin scim revoke
+admin scim rotate
+admin scim status
 admin users
+admin users avatar
 admin users create
 admin users delete
 admin users get
 admin users list
+admin users password
 admin users update
 agents
 agents create
 agents delete
+agents enrollment
+agents enrollment create
+agents enrollment delete
+agents enrollment list
+agents enrollment reveal
 agents get
 agents list
+agents mtls
+agents mtls bundle
+agents mtls ca
+agents mtls file
+agents snippets
+agents sync
 agents test
 agents tunnel
 agents tunnel restart
@@ -82,12 +171,34 @@ auth api-keys
 auth api-keys create
 auth api-keys delete
 auth api-keys list
+auth avatar
+auth avatar delete
+auth avatar download
+auth avatar upload
+auth backdrop
+auth backdrop delete
+auth backdrop download
+auth backdrop upload
 auth federated
 auth login
 auth logout
 auth me
+auth mfa
+auth mfa disable
+auth mfa enable
+auth mfa recovery
+auth mfa status
 auth oidc
+auth oidc config
+auth passkeys
+auth passkeys delete
+auth passkeys list
+auth passkeys rename
+auth passkeys status
 auth password
+auth profile
+auth profile get
+auth profile update
 auth refresh
 config
 config backup
@@ -97,20 +208,27 @@ config set
 config show
 config test
 containers
+containers attach
 containers auto-update
 containers commit
+containers compose
 containers counts
 containers create
 containers delete
 containers edit
+containers exec
 containers get
 containers kill
 containers list
+containers logs
+containers metrics
 containers pause
 containers redeploy
 containers restart
 containers start
+containers stats
 containers stop
+containers top
 containers unpause
 containers update
 containers updates
@@ -130,6 +248,7 @@ gitops import
 gitops list
 gitops preview
 gitops resolve
+gitops revision
 gitops status
 gitops sync
 gitops update
@@ -138,32 +257,65 @@ images attestations
 images build
 images builds
 images builds get
+images builds workspace
+images builds workspace cat
+images builds workspace delete
+images builds workspace download
+images builds workspace list
+images builds workspace mkdir
+images builds workspace move
+images builds workspace put
+images builds workspace rename
+images builds workspace upload
 images counts
 images export
 images get
 images history
 images list
+images patch
+images patches
+images patches list
+images patches targets
 images prune
 images pull
 images remove
 images search
 images tag
+images untag
 images updates
 images updates check
+images updates get
+images updates notes
 images updates summary
 images upload
 images vulnerabilities
+images vulnerabilities bulk
+images vulnerabilities bulk ignore
+images vulnerabilities bulk unignore
+images vulnerabilities export
+images vulnerabilities get
 images vulnerabilities ignore
 images vulnerabilities ignored
 images vulnerabilities image
+images vulnerabilities images
 images vulnerabilities list
+images vulnerabilities overview
 images vulnerabilities scan
+images vulnerabilities scans
 images vulnerabilities status
 images vulnerabilities summary
 images vulnerabilities unignore
 jobs
+jobs get
 jobs list
+jobs restart
 jobs run
+jobs runs
+jobs runs acknowledge
+jobs runs cancel
+jobs runs get
+jobs runs list
+jobs runs retry
 jobs schedules
 jobs schedules get
 jobs schedules update
@@ -179,8 +331,24 @@ networks prune
 networks topology
 plugin
 plugin build
+plugin call
+plugin get
+plugin import
+plugin install
+plugin list
+plugin page
+plugin registries
+plugin registries add
+plugin registries disable
+plugin registries enable
+plugin registries list
+plugin registries remove
+plugin signin
+plugin store
+plugin uninstall
 podman
 podman autoupdate
+podman info
 podman kube
 podman kube down
 podman kube generate
@@ -189,18 +357,28 @@ podman pods
 podman pods create
 podman pods delete
 podman pods inspect
+podman pods kill
 podman pods list
+podman pods pause
+podman pods prune
 podman pods restart
 podman pods start
+podman pods stats
 podman pods stop
+podman pods top
+podman pods unpause
 podman quadlets
 podman quadlets delete
+podman quadlets file
 podman quadlets get
 podman quadlets install
+podman quadlets journal
 podman quadlets list
+podman quadlets preview
 podman quadlets restart
 podman quadlets start
 podman quadlets stop
+podman quadlets update
 podman secrets
 podman secrets create
 podman secrets delete
@@ -208,40 +386,79 @@ podman secrets inspect
 podman secrets list
 podman secrets update
 podman status
+ports
+ports list
 projects
 projects archive
+projects backups
+projects backups clone
+projects backups create
+projects backups delete
+projects backups get
+projects backups list
+projects backups options
+projects backups policies
+projects backups policies create
+projects backups policies delete
+projects backups policies list
+projects backups policies update
+projects backups restore
 projects build
+projects compose
 projects copy
 projects counts
 projects create
 projects destroy
+projects directories
 projects down
 projects export
 projects get
 projects import
+projects jobs
 projects list
+projects logs
+projects metrics
 projects move
 projects pull
 projects redeploy
+projects references
 projects restart
+projects revisions
+projects revisions get
+projects revisions list
+projects revisions restore
 projects run-job
+projects services
 projects tag
 projects tags
 projects unarchive
 projects up
 projects update
 projects updates
+projects updates get
 projects upgrade
 projects workspace
 projects workspace cat
+projects workspace delete
 projects workspace download
+projects workspace list
+projects workspace mkdir
+projects workspace move
+projects workspace put
+projects workspace rename
 projects workspace update
 registries
 registries create
 registries delete
 registries get
 registries list
+registries repositories
+registries repositories list
+registries tags
+registries tags delete
+registries tags list
 registries test
+registries tools
 registries update
 registries usage
 repos
@@ -259,6 +476,7 @@ repos get
 repos list
 repos test
 repos update
+search
 secrets
 secrets create
 secrets delete
@@ -266,11 +484,13 @@ secrets list
 secrets providers
 secrets providers create
 secrets providers delete
+secrets providers get
 secrets providers list
 secrets providers presets
 secrets providers refresh
 secrets providers test
 secrets providers update
+secrets providers validate
 secrets update
 self-update
 self-update channel
@@ -278,18 +498,97 @@ self-update channel next
 self-update channel stable
 self-update run
 settings
+settings categories
 settings list
 settings public
+settings search
 settings set
 settings update
+swarm
+swarm agents
+swarm agents join
+swarm agents list
+swarm configs
+swarm configs create
+swarm configs delete
+swarm configs get
+swarm configs list
+swarm configs update
+swarm info
+swarm init
+swarm join
+swarm key
+swarm key get
+swarm key rotate
+swarm leave
+swarm nodes
+swarm nodes activate
+swarm nodes agents
+swarm nodes agents attach
+swarm nodes agents delete
+swarm nodes agents deploy
+swarm nodes agents detach
+swarm nodes agents reconcile
+swarm nodes delete
+swarm nodes demote
+swarm nodes drain
+swarm nodes get
+swarm nodes list
+swarm nodes pause
+swarm nodes promote
+swarm nodes tasks
+swarm nodes update
+swarm secrets
+swarm secrets create
+swarm secrets delete
+swarm secrets get
+swarm secrets list
+swarm secrets update
+swarm services
+swarm services create
+swarm services delete
+swarm services get
+swarm services list
+swarm services logs
+swarm services redeploy
+swarm services rollback
+swarm services scale
+swarm services tasks
+swarm services update
+swarm stacks
+swarm stacks delete
+swarm stacks deploy
+swarm stacks down
+swarm stacks get
+swarm stacks list
+swarm stacks redeploy
+swarm stacks render
+swarm stacks services
+swarm stacks source
+swarm stacks tasks
+swarm stacks up
+swarm stacks update
+swarm status
+swarm tasks
+swarm tasks list
+swarm tokens
+swarm tokens get
+swarm tokens rotate
+swarm unlock
+swarm update
 system
 system containers
 system containers start
 system containers stop
 system convert
+system df
 system info
+system metrics
 system prune
+system stats
+system temperatures
 system upgrade
+system upgrade progress
 templates
 templates content
 templates create
@@ -301,11 +600,18 @@ templates fetch
 templates get
 templates list
 templates registries
+templates registries create
 templates registries delete
 templates registries update
 templates update
 updater
 updater history
+updater overview
+updater patches
+updater patches approve
+updater patches list
+updater patches reject
+updater patches rollback
 updater run
 updater status
 variables
@@ -317,18 +623,25 @@ variables update
 version
 volumes
 volumes backups
+volumes backups browse
+volumes backups contains
 volumes backups create
 volumes backups delete
+volumes backups discover
 volumes backups download
 volumes backups files
+volumes backups get
 volumes backups list
 volumes backups policy
+volumes backups policy create
+volumes backups policy delete
 volumes backups policy update
 volumes backups restore
 volumes backups upload
 volumes counts
 volumes create
 volumes delete
+volumes export
 volumes get
 volumes list
 volumes prune
@@ -337,8 +650,13 @@ volumes sizes
 volumes usage
 volumes workspace
 volumes workspace cat
+volumes workspace delete
 volumes workspace download
+volumes workspace mkdir
+volumes workspace move
 volumes workspace put
+volumes workspace rename
+volumes workspace restore
 webhooks
 webhooks create
 webhooks delete
