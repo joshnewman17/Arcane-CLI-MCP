@@ -518,14 +518,27 @@ class PatchTools:
                               + (f" ({'; '.join(notes)})" if notes else "") + ".",
                     "message": "Nothing was changed. Show the user this diff and call again with confirm=true only "
                                "after they approve it."}
+        # The schedule has its own endpoint. It goes first: on its own it is the harmless half if the other fails.
+        env = planned["env_id"]
+        settings = {k: v for k, v in changed.items() if k != patching.SCHEDULE_KEY}
+        applied: list[str] = []
         try:
-            res = self.writer.patch_settings(planned["env_id"], changed)
+            res: Item = {"ok": True}
+            if patching.SCHEDULE_KEY in changed:
+                res = self.writer.patch_schedule(env, changed[patching.SCHEDULE_KEY])
+                if res.get("ok"):
+                    applied.append(patching.SCHEDULE_KEY)
+            if res.get("ok") and settings:
+                res = self.writer.patch_settings(env, settings)
         except WriteRefused as exc:
-            return {**planned, "ok": False, "error": str(exc)}
+            res = {"ok": False, "error": str(exc)}
         out = {**planned, "ok": bool(res.get("ok"))}
         if not res.get("ok"):
             out["error"] = res.get("error")
             out.pop("after", None)
+            if applied:
+                out["applied"] = applied
+                out["message"] = "Only the schedule was changed; the other settings in this request were not."
         self.audit.record(tool="arcane_patch_settings", env_id=planned["env_id"], keys=sorted(changed),
                           outcome="ok" if out["ok"] else "error")
         return out

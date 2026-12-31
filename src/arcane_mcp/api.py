@@ -59,6 +59,9 @@ def check_public_path(path: str) -> None:
     if _is_global_env(parts):
         raise ApiPathError("arcane_api_get can't read an agent's global variables file: it can hold secret values. "
                            "Use arcane_run with `variables list` or `secrets list`.")
+    if _is_plugin_route(parts):
+        raise ApiPathError("arcane_api_get can't call an Arcane plugin's own pages and routes: they run the plugin's "
+                           "code, so a GET there isn't known to be read-only.")
     hit = sorted(set(parts) & _PRIVATE_SEGMENTS)
     if hit:
         hint = " Use arcane_logs for container logs." if "logs" in hit else ""
@@ -72,6 +75,14 @@ def _is_global_env(segments: list[str]) -> bool:
     """`/api/agents/<id>/templates/variables`: the agent's global variables file. Before Arcane 3.4.2 it held the
     secrets' values too, and an agent can be older than the server."""
     return any(pair == ("templates", "variables") for pair in zip(segments, segments[1:]))
+
+
+def _is_plugin_route(segments: list[str]) -> bool:
+    """`/api/plugins/<id>/...` (Arcane 3.5) is forwarded to the plugin's own HTTP server, and
+    `/api/agents/<id>/plugins/<plugin>/...` serves its page and methods. The plugin lists and the store are Arcane's."""
+    if segments[:2] == ["api", "plugins"]:
+        return len(segments) > 2 and segments[2] != "store"
+    return len(segments) > 4 and segments[3] == "plugins"
 
 
 def validate_query(query: dict[str, Any] | None) -> dict[str, str | list[str]]:

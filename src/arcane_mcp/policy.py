@@ -18,7 +18,7 @@ Evaluation order (first match wins):
    command needs ``confirm=true`` (default deny); ``CONFIRM`` only supplies a
    more specific reason for some of them.
 
-Verified against ``arcane-cli`` v2.17.x and v3.4.x ``--help`` (see ``compat.py``: the MCP server drives
+Verified against ``arcane-cli`` v2.17.x and v3.5.x ``--help`` (see ``compat.py``: the MCP server drives
 whichever matches the Arcane server, so the tables below hold both generations' commands). Re-check this file
 when you bump either pinned CLI version; ``tests/test_policy.py`` covers every rule.
 """
@@ -135,6 +135,9 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("volumes backups download"), _LOCAL_FS),
     Rule(_p("volumes backups upload"), _LOCAL_FS),
     Rule(_p("templates download"), _LOCAL_FS),
+    # arcane-cli v3.5: compiles a local directory of Go code, runs it here and writes a zip.
+    Rule(_p("plugin"), "Building Arcane plugins compiles and runs local code, which this server never does. "
+                       "Run `arcane-cli plugin build` on your own machine."),
     Rule(_p("podman kube play"), _LOCAL_FS),
     Rule(_p("podman kube down"), _LOCAL_FS),
     Rule(_p("podman quadlets install"), _LOCAL_FS),
@@ -182,7 +185,8 @@ READONLY: tuple[Rule, ...] = tuple(
         "projects counts", "projects get", "projects list", "projects tags", "projects updates",
         "projects workspace cat",
         "registries get", "registries list", "registries test", "registries usage",
-        "repos branches", "repos credentials list", "repos files", "repos get", "repos list", "repos test",
+        "repos branches", "repos credentials list", "repos credentials public-key", "repos files", "repos get",
+        "repos list", "repos test",
         # Names, scopes and fetch status only: Arcane never returns the values or the providers' credentials.
         "secrets list", "secrets providers list", "secrets providers presets",
         "settings list", "settings public",
@@ -250,6 +254,9 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("jobs run"), "Runs an Arcane job now, outside its schedule. Image Auto Patch (auto-patch) builds patched "
                          "images and, when After verification is set to deploy automatically, recreates the "
                          "workloads using them; Auto Update (auto-update) applies pending updates."),
+    # arcane-cli v3.5 added the auto-update, prune, auto-patch and auto-heal schedules.
+    Rule(_p("jobs schedules update"), "Changes when Arcane's background jobs run, including the ones that apply "
+                                      "updates, prune, patch images and restart unhealthy containers."),
     Rule(_p("volumes workspace cat"), "Prints a file from inside a volume, which can hold credentials (keys, "
                                       "databases, app secrets) that redaction may not recognise."),
     # GitOps deploys a compose file from git that this server never sees, so its host-level checks can't apply.
@@ -314,7 +321,7 @@ NON_ENV_GROUPS = frozenset({"auth", "config", "version", "completion", "self-upd
 NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "secrets", "templates",
                                        "variables"}
 
-# Every command path in arcane-cli v2.17.x and v3.4.x (tests/fixtures/cli-commands-v{2,3}.txt).
+# Every command path in arcane-cli v2.17.x and v3.5.x (tests/fixtures/cli-commands-v{2,3}.txt).
 # Used to work out where the command path ends and positional arguments begin.
 KNOWN_COMMANDS: frozenset[Path] = frozenset(
     _p(s)
@@ -359,7 +366,8 @@ projects unarchive;projects up;projects update;projects updates;projects upgrade
 projects workspace cat;projects workspace download;projects workspace update;registries;registries create;
 registries delete;registries get;registries list;registries test;registries update;registries usage;repos;
 repos branches;repos create;repos credentials;repos credentials create;repos credentials delete;
-repos credentials list;repos credentials update;repos delete;repos files;repos get;repos list;repos test;repos update;
+repos credentials list;repos credentials public-key;repos credentials update;
+repos delete;repos files;repos get;repos list;repos test;repos update;
 secrets;secrets create;secrets delete;secrets list;secrets providers;secrets providers create;
 secrets providers delete;secrets providers list;secrets providers presets;secrets providers refresh;
 secrets providers test;secrets providers update;secrets update;
@@ -376,6 +384,7 @@ volumes backups restore;volumes backups upload;volumes counts;volumes create;vol
 volumes list;volumes prune;volumes rename;volumes sizes;volumes usage;volumes workspace;
 volumes workspace cat;volumes workspace download;volumes workspace put;webhooks;webhooks create;
 webhooks delete;webhooks list;webhooks trigger;webhooks update;
+plugin;plugin build;
 podman;podman autoupdate;podman kube;podman kube down;podman kube generate;podman kube play;podman pods;
 podman pods create;podman pods delete;podman pods inspect;podman pods list;podman pods restart;podman pods start;
 podman pods stop;podman quadlets;podman quadlets delete;podman quadlets get;podman quadlets install;

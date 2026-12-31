@@ -63,6 +63,7 @@ class FakeArcane:
         self.polls = 0
         self.settings = json.loads(json.dumps(SETTINGS))
         self.decide_status = 200
+        self.settings_status = 200
 
     def writes(self):
         return [r for r in self.requests if r[0] != "GET"]
@@ -99,7 +100,12 @@ class FakeArcane:
         if request.method == "POST" and "/updater/patches/" in path:
             return httpx.Response(self.decide_status, json={"success": self.decide_status == 200,
                                                             "detail": "patch action no longer applies"})
+        if request.method == "PATCH" and path.endswith("/jobs/schedules"):
+            return httpx.Response(200, json={"success": True, "data": body})
         if request.method == "PATCH" and path.endswith("/settings"):
+            if self.settings_status != 200 or "imageAutoPatchInterval" in body:  # Arcane 3.5 refuses the schedule here
+                return httpx.Response(400 if self.settings_status == 200 else self.settings_status,
+                                      json={"detail": "settings refused"})
             return httpx.Response(200, json={"settings": [{"key": k, "value": v} for k, v in body.items()]})
         return httpx.Response(405)
 
@@ -141,8 +147,9 @@ ENV = "c7860cdc-226b-41f3-8890-9c52628c4bfb"
     ("POST", f"/api/agents/{ENV}/updater/patches/0193f0c2-7b1e", {"action": "approve"}, None),
     ("POST", "/api/agents/0/updater/patches/d1", {"action": "rollback"}, None),
     ("PATCH", f"/api/agents/{ENV}/settings", None, {"imageAutoPatchDeploy": "true", "imageAutoPatchApproval": "true"}),
+    ("PATCH", f"/api/agents/{ENV}/jobs/schedules", None, {"imageAutoPatchInterval": "0 3 * * *"}),
 ])
-def test_allowlist_accepts_exactly_the_three_writes(method, path, query, body):
+def test_allowlist_accepts_exactly_the_patching_writes(method, path, query, body):
     assert check(method, path, query, body).method == method
 
 
@@ -167,6 +174,12 @@ def test_allowlist_accepts_exactly_the_three_writes(method, path, query, body):
     ("PATCH", "/api/agents/0/settings", None, {"imageAutoPatchEnabled": "true", "autoUpdate": "true"}, "body"),
     ("PATCH", "/api/agents/0/settings", None, {}, "body"),
     ("PATCH", "/api/agents/0/settings", None, {"imageAutoPatchEnabled": True}, "body"),
+    ("PATCH", "/api/agents/0/settings", None, {"imageAutoPatchInterval": "0 3 * * *"}, "body"),
+    ("PATCH", "/api/agents/0/jobs/schedules", None, {"autoUpdateInterval": "0 3 * * *"}, "body"),
+    ("PATCH", "/api/agents/0/jobs/schedules", None,
+     {"imageAutoPatchInterval": "0 3 * * *", "scheduledPruneInterval": "* * * * *"}, "body"),
+    ("PATCH", "/api/agents/0/jobs/schedules", None, {"imageAutoPatchInterval": ""}, "body"),
+    ("POST", "/api/agents/0/jobs/schedules", None, {"imageAutoPatchInterval": "0 3 * * *"}, "not one of"),
 ])
 def test_allowlist_refuses_everything_else(method, path, query, body, why):
     with pytest.raises(WriteRefused, match=why):
@@ -176,6 +189,7 @@ def test_allowlist_refuses_everything_else(method, path, query, body, why):
 def test_allowlist_is_exactly_the_documented_writes():
     assert [(a.method, a.name) for a in ALLOWLIST] == [
         ("POST", "patch_image"), ("POST", "decide_deployment"), ("PATCH", "patch_settings"),
+        ("PATCH", "patch_schedule"),
         ("POST", "create_secret"), ("PATCH", "replace_secret")]
 
 
@@ -366,6 +380,27 @@ def test_settings_preview_is_a_diff_and_sends_nothing(tools, fake):
     assert r["needs_confirmation"] is True and fake.writes() == []
     assert {d["key"] for d in r["diff"]} == {"imageAutoPatchDeploy", "imageAutoPatchApproval", "imageAutoPatchInterval"}
     assert "deployment becomes automatic" in r["reason"]
+
+
+def test_settings_schedule_goes_to_the_job_schedules_endpoint(tools, fake):
+    r = tools.change_settings("0", {"schedule": "30 2 * * *"}, confirm=True)
+    assert r["ok"] is True and r["after"]["schedule"] == "30 2 * * *"
+    assert [(w[0], w[1].split("/0/")[1], w[3]) for w in fake.writes()] == [
+        ("PATCH", "jobs/schedules", {"imageAutoPatchInterval": "30 2 * * *"})]
+
+
+def test_settings_schedule_with_other_changes_is_two_writes(tools, fake):
+    r = tools.change_settings("0", {"schedule": "30 2 * * *", "enabled": False}, confirm=True)
+    assert r["ok"] is True and "applied" not in r
+    assert [(w[1].split("/0/")[1], w[3]) for w in fake.writes()] == [
+        ("jobs/schedules", {"imageAutoPatchInterval": "30 2 * * *"}), ("settings", {"imageAutoPatchEnabled": "false"})]
+
+
+def test_settings_reports_when_only_the_schedule_was_applied(tools, fake):
+    fake.settings_status = 403
+    r = tools.change_settings("0", {"schedule": "30 2 * * *", "enabled": False}, confirm=True)
+    assert r["ok"] is False and r["applied"] == ["imageAutoPatchInterval"] and "after" not in r
+    assert "Only the schedule was changed" in r["message"]
 
 
 def test_settings_project_policies_merge_or_replace(tools, fake):

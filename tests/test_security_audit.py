@@ -157,6 +157,11 @@ def test_gitops_deploys_ask_first(args):
     "/api/agents/0/volumes/backups/b1/files/browse",
     "/api/agents/0/deployment/mtls/client.key",
     "/api/agents/0/ws/containers/abc/terminal",
+    # Arcane 3.5: forwarded to a plugin's own code
+    "/api/plugins/acme",
+    "/api/plugins/acme/run",
+    "/api//plugins/acme%2Frun",
+    "/api/agents/0/plugins/acme/page",
 ])
 def test_api_tool_refuses_logs_and_files(settings, audit_stream, path):
     calls = []
@@ -173,6 +178,9 @@ def test_api_internal_callers_still_reach_logs(settings, audit_stream):
                   transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": 1})))
     assert c.get("/api/environments/0/containers/abc/logs/download")["ok"] is True
     assert c.get("/api/environments/0/projects", public=True)["ok"] is True
+    for path in ("/api/plugins/store", "/api/plugins/store/acme", "/api/agents/0/plugins",
+                 "/api/agents/0/projects/plugins"):
+        assert c.get(path, public=True)["ok"] is True
 
 
 # --- redaction ---------------------------------------------------------------------------------------

@@ -726,7 +726,7 @@ Three tools write, each with a dry-run preview first and `confirm=true` (or an a
 | --- | --- | --- |
 | `arcane_patch_image` | `POST /api/agents/{id}/images/{sha256}/patch` with `{"scanId": <id>}` | Up to 10 images; only scanned targets; `wait`, `on_failure` |
 | `arcane_patch_deployment` | `POST /api/agents/{id}/updater/patches/{deploymentId}?action=approve\|reject\|rollback` | Only actions valid for the row's state; not for this server's own project |
-| `arcane_patch_settings` | `PATCH /api/agents/{id}/settings` with patching keys only | `env_id` required (Arcane's default is every agent) |
+| `arcane_patch_settings` | `PATCH /api/agents/{id}/settings` with patching keys only, and `PATCH /api/agents/{id}/jobs/schedules` with `imageAutoPatchInterval` for `schedule` | `env_id` required (Arcane's default is every agent) |
 
 These and the two calls of `arcane_global_secret` (`POST /api/variables` with a new secret, `PATCH /api/variables/{id}`
 with a secret's new value) are the server's only non-GET REST calls. `ArcaneWriter` ([`writer.py`](src/arcane_mcp/writer.py)) checks each
@@ -737,13 +737,15 @@ and `settings set` / `settings update` stay blocked in `policy.py` for every key
 `jobs run auto-patch`, "patch now on the schedule's terms") needs confirm: with automatic deployment it recreates
 workloads. What stays UI-only: Docker's containerd image store, vulnerability scanning settings, and everything
 outside the patching keys. The API key needs `images:patch` (patch now), `image-updates:apply` (deployments) and
-`environment-settings:update` (settings) for these tools; without them Arcane answers 403 and nothing changes.
+`environment-settings:update` (settings; `schedule` needs `jobs:update`) for these tools; without them Arcane answers 403 and refuses that request.
 `environment-settings:update` is not limited to the patching keys on Arcane's side (this server's allowlist is what
 limits it), so leave it off the key if you'd rather change patching settings only in the UI. The board reads with
 `vulnerabilities:list`, `images:list`, `image-updates:read` and `environment-settings:read`.
 
-arcane-cli has no patching commands (checked on v3.4.2 in December 2026), so the board reads the
-REST API. On each CLI bump, check for native patch commands and prefer them over the REST calls when they appear.
+arcane-cli has no patching commands (checked on v3.5.0 in December 2026), so the board reads the
+REST API. v3.5 can set the auto-patch schedule (`jobs schedules update --image-auto-patch-interval`);
+`arcane_patch_settings` sends the same request itself. On each CLI bump, check
+for native patch commands and prefer them over the REST calls when they appear.
 
 ## Arcane v2 and v3
 
@@ -809,6 +811,8 @@ downloads a bare binary name.
 
 - Podman commands that take a local file (`kube play|down`, `quadlets install`) and podman secret
   create/update are blocked. Use the Arcane UI for those.
+- `plugin build` (Arcane v3.5) is blocked: it compiles and runs local code. `arcane_api_get` also refuses plugins' own
+  pages and routes (`/api/plugins/<id>/...`).
 - Saved Git credentials (`repos credentials create|update`) and external secret providers
   (`secrets providers create|update|test`, Arcane v3.4) are blocked too: they carry credentials. Listing both works.
 - Global secrets can't be set with `arcane_run`: their values would pass through the chat. That covers `secrets
