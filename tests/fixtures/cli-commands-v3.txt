@@ -1,4 +1,4 @@
-# arcane-cli v3.4.2 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
+# arcane-cli v3.5.0 command paths (one per line). Regenerate when bumping ARCANE_CLI_V<major>_VERSION:
 # see README > Upgrading the pinned CLI.
 activities
 activities cancel
@@ -177,6 +177,8 @@ networks get
 networks list
 networks prune
 networks topology
+plugin
+plugin build
 podman
 podman autoupdate
 podman kube
@@ -249,6 +251,7 @@ repos credentials
 repos credentials create
 repos credentials delete
 repos credentials list
+repos credentials public-key
 repos credentials update
 repos delete
 repos files

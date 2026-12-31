@@ -36,6 +36,9 @@ SETTING_DEFAULTS: dict[str, str] = {
     "imagePatchAllPlatforms": "false",
 }
 SETTING_KEYS = frozenset(SETTING_DEFAULTS)
+# Read with the other settings but written through the job schedules endpoint: Arcane 3.5 refuses a settings
+# request that contains it, and 3.4 takes it on both.
+SCHEDULE_KEY = "imageAutoPatchInterval"
 
 # "After verification" in the UI is two flags. Writing both from one mode keeps them consistent.
 AFTER_VERIFICATION: dict[str, dict[str, str]] = {

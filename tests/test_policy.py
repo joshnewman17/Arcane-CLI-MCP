@@ -44,6 +44,10 @@ BLOCKED_CASES = [
     ["podman", "quadlets", "install", "/data/app.container"],
     ["podman", "secrets", "create", "s"],
     ["podman", "secrets", "update", "s"],
+    # arcane-cli v3.5
+    ["plugin"],
+    ["plugin", "build"],
+    ["plugin", "build", "/data", "--archive", "/data/x.zip"],
     # arcane-cli v3.4
     ["secrets", "create", "--key", "K", "--value", "v"],
     ["secrets", "create", "--key", "K"],
@@ -110,6 +114,8 @@ CONFIRM_CASES = [
     ["projects", "copy", "web", "--to", "2"],
     ["projects", "copy", "web", "--to", "2", "--volumes"],
     ["projects", "run-job", "web", "migrate"],
+    # arcane-cli v3.5
+    ["jobs", "schedules", "update", "--auto-update-interval", "0 4 * * *"],
     # arcane-cli v3.4
     ["repos", "credentials", "delete", "c1"],
     ["secrets", "delete", "s1"],
@@ -373,6 +379,13 @@ def test_secret_provider_file_flags_are_rejected(flag):
     for tail in ([flag, "/data/arcanecli.yml"], [f"{flag}=/data/arcanecli.yml"]):
         with pytest.raises(PolicyError, match="filesystem"):
             ev("secrets", "providers", "create", "--name", "x", *tail, confirm=True)
+
+
+def test_v35_git_public_key_is_read_only():
+    args = ["repos", "credentials", "public-key", "c1"]
+    assert ev(*args).decision is Decision.ALLOW
+    assert ev(*args, readonly=True).decision is Decision.ALLOW
+    assert not policy.env_scoped(("repos", "credentials", "public-key"), 3)
 
 
 def test_secrets_never_get_a_root_agent_flag():
