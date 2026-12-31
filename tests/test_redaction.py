@@ -214,6 +214,9 @@ def test_plain_variable_values_and_flag_lookalikes_are_kept():
     assert redact_argv(["variables", "create", "--key", "K", "--value", "v1"]) == \
         ["variables", "create", "--key", "K", "--value", "v1"]
     assert redact_argv(["admin", "federated", "create", "--token-ttl", "600"])[-1] == "600"
+    # Blocked, but the refused command is still echoed and audited.
+    assert redact_argv(["swarm", "unlock", "--key", "SWMKEY-1-x"])[-1] == "[REDACTED]"
+    assert redact_argv(["auth", "password", "--new=x"])[-1] == "--new=[REDACTED]"
     assert redact_argv(["variables", "create", "--value", "v", "--secret=false"])[-2] == "v"
 
 

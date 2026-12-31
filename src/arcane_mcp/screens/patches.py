@@ -1,10 +1,10 @@
 """Image patching review: Arcane's Scheduled Image Patching for one agent, read-only.
 
-Fed by five REST ``GET``s through ``ApiClient.get_private``: the agent's jobs (what ``jobs list`` shows, read in full
-so every failed target of the ``auto-patch`` job's last run is kept), its settings (only the patching keys are
-kept), ``images/patches/targets`` (scanned images with fixable counts and their latest patch),
-``images/patches`` (patch history, newest first) and ``updater/patches`` (patch deployments). Everything read
-over REST passes through the shared ``Redactor`` before it is shaped, and every list is capped.
+Fed by five read-only commands through ``PatchCli.read``: ``jobs list`` (in full, so every failed target of the
+``auto-patch`` job's last run is kept), ``settings list`` (only the patching keys are kept), ``images patches targets``
+(scanned images with fixable counts and their latest patch), ``images patches list`` (patch history, newest first)
+and ``updater patches list`` (patch deployments). Everything read passes through the shared ``Redactor`` before it is
+shaped, and every list is capped.
 
 Failures are grouped by a stable cause code (``patching.classify``) with advice per group, deployments come
 pending first, and each deployment lists the decisions Arcane would accept. ``images list --all`` marks targets that
@@ -19,12 +19,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import httpx
-
 from .. import patching, policy
-from ..api import ApiClient, ApiPathError
-from ..audit import Redactor
 from ..cli import CliRunner
+from ..patch_cli import PatchCli, PatchCliError, rows as list_rows
 from . import _common as common
 from ._common import MAX_ROWS, Item
 
@@ -35,35 +32,38 @@ MAX_FAILURES = 200
 MAX_AGENTS = 20
 
 
-class _Fetch:
-    """Read-only REST reads for one board: redacted, paged, capped, errors collected instead of raised."""
+def explain(exc: PatchCliError) -> str:
+    """The error of a failed read, with what a 404 or 403 means here."""
+    if exc.status == 404:
+        return "HTTP 404 (Arcane older than v3.4 has no image patching)"
+    if exc.status == 403:
+        return "HTTP 403 (the API key lacks this permission)"
+    return str(exc)
 
-    def __init__(self, api: ApiClient, redactor: Redactor) -> None:
-        self.api = api
-        self.redactor = redactor
+
+class _Fetch:
+    """Read-only commands for one board: redacted, paged, capped, errors collected instead of raised."""
+
+    def __init__(self, runner: CliRunner) -> None:
+        self.cli = PatchCli(runner)
         self.warnings: list[str] = []
 
-    def get(self, path: str, query: dict[str, Any] | None, what: str) -> Any:
+    def get(self, args: list[str], env: str, what: str) -> Any:
         try:
-            return self.redactor.obj(self.api.get_private(path, query))
-        except httpx.HTTPStatusError as exc:
-            code = exc.response.status_code
-            hint = (" (Arcane older than v3.4 has no image patching)" if code == 404
-                    else " (the API key lacks this permission)" if code == 403 else "")
-            self.warnings.append(f"{what} unavailable: HTTP {code}{hint}")
-        except (httpx.HTTPError, ApiPathError, ValueError) as exc:
-            self.warnings.append(f"{what} unavailable: {self.redactor.text(type(exc).__name__ + ': ' + str(exc))}")
+            return self.cli.read(args, env)
+        except PatchCliError as exc:
+            self.warnings.append(f"{what} unavailable: {explain(exc)}")
         return None
 
-    def pages(self, path: str, query: dict[str, Any], what: str, limit: int) -> tuple[list[Item], bool]:
+    def pages(self, args: list[str], env: str, what: str, limit: int) -> tuple[list[Item], bool]:
         """Up to ``limit`` items of a paginated list, and whether more exist."""
         out: list[Item] = []
         start = 0
         for _ in range(MAX_PAGES):
-            data = self.get(path, {**query, "start": start, "limit": PAGE}, what)
+            data = self.get([*args, "--start", str(start), "--limit", str(PAGE)], env, what)
             if not isinstance(data, dict):
                 return out, False
-            page = [i for i in data.get("data") or [] if isinstance(i, dict)]
+            page = list_rows(data)
             out.extend(page)
             pg = data.get("pagination") or {}
             total = pg.get("totalItems")
@@ -74,11 +74,6 @@ class _Fetch:
             if not page or not more:
                 return out, False
         return out, True
-
-
-def _env_path(env: str, rest: str) -> str:
-    # /api/environments/... is rewritten to /api/agents/... on Arcane v3 (compat.py).
-    return f"/api/environments/{env}/{rest}"
 
 
 # -- the job -----------------------------------------------------------------------------------------------
@@ -193,16 +188,15 @@ class _Needle:
 
 def _agent_patching(fetch: _Fetch, env: str) -> tuple[Item, list[Item] | None]:
     """``(settings, deployments)`` of one agent. ``deployments`` is None when it couldn't be read."""
-    values, locked = patching.setting_values(fetch.get(_env_path(env, "settings"), None, "patching settings"))
-    deployments = fetch.get(_env_path(env, "updater/patches"), None, "patch deployments")
+    values, locked = patching.setting_values(fetch.get(["settings", "list"], env, "patching settings"))
+    deployments = fetch.get(["updater", "patches", "list"], env, "patch deployments")
     rows = None
-    if isinstance(deployments, dict):
-        rows = [patching.deployment_row(d) for d in deployments.get("data") or [] if isinstance(d, dict)]
+    if isinstance(deployments, (dict, list)):
+        rows = [patching.deployment_row(d) for d in list_rows(deployments)]
     return patching.describe_settings(values, locked), rows
 
 
-def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str | None = None,
-            image: str | None = None, all_agents: bool = False) -> Item:
+def collect(runner: CliRunner, env_id: str | None = None, image: str | None = None, all_agents: bool = False) -> Item:
     payload, env = common.envelope(runner, env_id)
     if env is None:
         return payload
@@ -212,19 +206,18 @@ def collect(runner: CliRunner, api: ApiClient, redactor: Redactor, env_id: str |
         return common.failure(payload, str(exc))
     if needle.value:
         payload["filter"] = {"image": needle.value}
-    fetch = _Fetch(api, redactor)
+    fetch = _Fetch(runner)
 
-    # The jobs endpoint behind `jobs list`, read in full: the CLI's compact summary keeps only five failures.
-    jobs = fetch.get(_env_path(env, "jobs"), None, "job state")
+    # Read in full: the compact summary `jobs list` gets through arcane_run keeps only five failures.
+    jobs = fetch.get(["jobs", "list"], env, "job state")
     job, failures = _job({"data": jobs}) if isinstance(jobs, dict) else (None, [])
     if isinstance(jobs, dict) and job is None:
         fetch.warnings.append("this Arcane has no Image Auto Patch job (image patching needs Arcane v3.4 or newer)")
 
     settings, deployments = _agent_patching(fetch, env)
-    targets_raw, targets_more = fetch.pages(_env_path(env, "images/patches/targets"), {}, "patch targets",
-                                            MAX_PAGES * PAGE)
-    history_raw, history_more = fetch.pages(_env_path(env, "images/patches"),
-                                            {"sort": "createdAt", "order": "desc"}, "patch history", PAGE)
+    targets_raw, targets_more = fetch.pages(["images", "patches", "targets"], env, "patch targets", MAX_PAGES * PAGE)
+    history_raw, history_more = fetch.pages(["images", "patches", "list", "--sort", "createdAt", "--order", "desc"],
+                                            env, "patch history", PAGE)
 
     images_r = common.run_ro(runner, ["images", "list", "--all"], env)
     if not images_r.get("ok"):

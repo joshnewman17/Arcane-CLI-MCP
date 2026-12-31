@@ -1,6 +1,6 @@
 """Settings that give a container control of its Docker host.
 
-Shared by the ``arcane_run`` flag checks (``containers create``) and the compose lint used by
+Shared by the ``arcane_run`` flag checks (``containers create|edit`` and the like) and the compose lint used by
 ``arcane_project_compose`` and ``arcane_project_create``. The list is deliberately short: it covers
 settings that hand a container root on the host or control of Docker itself, not every setting that
 widens a container's reach. Ordinary bind mounts (appdata folders, media shares, ``/etc/localtime``),
@@ -162,6 +162,11 @@ def dangerous_device(entry: str) -> str | None:
 
 def dangerous_cap(cap: str) -> bool:
     return cap.strip().upper().removeprefix("CAP_") in DANGEROUS_CAPS
+
+
+def unconfined(option: str) -> bool:
+    """Whether a security option turns off seccomp, AppArmor, masked system paths or SELinux labels."""
+    return bool(_UNCONFINED.match(option.strip()))
 
 
 def _truthy(value: Any, env: Mapping[str, str] | None) -> bool | None:

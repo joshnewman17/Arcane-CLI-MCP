@@ -923,7 +923,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     playbooks = playbooks if playbooks is not None else Playbooks()
     status_board = StatusBoard(runner)
-    patch_tools = PatchTools(runner, api, ArcaneWriter(api), redactor, audit)
+    patch_tools = PatchTools(runner)
 
     def caller_of(ctx: Context | None) -> Caller:
         """The verified caller of this request, from the headers AuthMiddleware set (see caller.py)."""
@@ -1034,7 +1034,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
 
     def arcane_patch_board(env_id: str | None = None, image: str | None = None, all_agents: bool = False,
                            ctx: Context | None = None) -> CallToolResult:
-        return _screen(ctx, lambda: patches.collect(runner, api, redactor, env_id, image, bool(all_agents)),
+        return _screen(ctx, lambda: patches.collect(runner, env_id, image, bool(all_agents)),
                        patches.render_text)
 
     _view(PATCH_BOARD_URI, "arcane_patch_board", "Arcane image patching", PATCH_DESCRIPTION, "patch_board",
@@ -1055,7 +1055,7 @@ def build_server(settings: Settings, runner: CliRunner | None = None, api: ApiCl
         "updates": (("project", "container"), partial(updates.collect, runner), updates.render_text),
         "vulns": (("image", "project", "container"), partial(vulns.collect, runner), vulns.render_text),
         "disk": (("volume",), partial(disk.collect, runner), disk.render_text),
-        "patching": (("image", "all_agents"), partial(patches.collect, runner, api, redactor), patches.render_text),
+        "patching": (("image", "all_agents"), partial(patches.collect, runner), patches.render_text),
         "project": (("project", "container"), partial(project_screen.collect, runner, collector),
                     project_screen.render_text),
     }

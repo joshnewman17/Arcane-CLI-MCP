@@ -5,7 +5,7 @@ ARG PYTHON_VERSION=3.12
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>2)\.(?<minor>\d+)\.(?<patch>\d+)$
 ARG ARCANE_CLI_V2_VERSION=2.17.3
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>3)\.(?<minor>\d+)\.(?<patch>\d+)$
-ARG ARCANE_CLI_V3_VERSION=3.5.0
+ARG ARCANE_CLI_V3_VERSION=3.6.0
 
 # --- 1. Fetch the pinned arcane-cli releases -------------------------------------
 # Arcane v2 and v3 need different CLIs (v3 renamed the API surface), so the image carries the latest of each and

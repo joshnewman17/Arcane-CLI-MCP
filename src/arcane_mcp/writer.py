@@ -1,19 +1,14 @@
 """The server's only non-GET calls to the Arcane REST API, limited to an explicit allowlist.
 
-``ApiClient`` (and ``arcane_api_get``) stays GET-only. Image patching has no arcane-cli commands, so the patch
-tools need four writes; a global secret's value may not go on arcane-cli's command line, where other processes
-could see it, so the one-time page (globalsecret.py) needs two more. Nothing else may be sent:
+``ApiClient`` (and ``arcane_api_get``) stays GET-only. A global secret's value may not go on arcane-cli's command line,
+where other processes could see it, so the one-time page (globalsecret.py) needs two writes. Nothing else may be sent:
 
-=========  =======================================================  ===================  =====================
-Method     Path (v3 spelling; v2 uses /api/environments/{id})      Query                Body
-=========  =======================================================  ===================  =====================
-POST       /api/agents/{env}/images/{sha256:<64 hex>}/patch         none                 ``{"scanId": <id>}``
-POST       /api/agents/{env}/updater/patches/{deploymentId}         ``action`` only      none
-PATCH      /api/agents/{env}/settings                               none                 patching keys only
-PATCH      /api/agents/{env}/jobs/schedules                         none                 the auto-patch cron
-POST       /api/variables                                           none                 one new secret
-PATCH      /api/variables/{id}                                      none                 value, ``isSecret: true``
-=========  =======================================================  ===================  =====================
+=========  =======================  =========================================================================
+Method     Path                     Body
+=========  =======================  =========================================================================
+POST       /api/variables           one new secret (name, value, ``isSecret: true``, agents)
+PATCH      /api/variables/{id}      value, ``isSecret: true``
+=========  =======================  =========================================================================
 
 Every request is checked against ``ALLOWLIST`` (method, routed path, query keys and values, body keys) right
 before it is sent; anything else raises ``WriteRefused`` and is audited as rejected. Writes are refused in
@@ -37,32 +32,10 @@ from .api import ApiClient
 from .caller import effective_readonly, readonly_cause
 
 ENV_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
-IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
-DEPLOYMENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-DECIDE_TIMEOUT_S = 300  # Arcane's UI waits as long: approve/rollback recreate containers before answering
 
 
 class WriteRefused(ValueError):
-    """A write this server doesn't send. Nothing reached Arcane."""
-
-
-def _no_body(body: Any) -> bool:
-    return body is None
-
-
-def _patch_body(body: Any) -> bool:
-    return (isinstance(body, dict) and set(body) <= {"scanId"}
-            and all(isinstance(v, str) and IMAGE_ID.match(v) for v in body.values()))
-
-
-def _settings_body(body: Any) -> bool:
-    return (isinstance(body, dict) and bool(body) and set(body) <= patching.SETTING_KEYS - {patching.SCHEDULE_KEY}
-            and all(isinstance(v, str) and len(v) <= 4096 for v in body.values()))
-
-
-def _schedule_body(body: Any) -> bool:
-    return (isinstance(body, dict) and set(body) == {patching.SCHEDULE_KEY}
-            and isinstance(body[patching.SCHEDULE_KEY], str) and 0 < len(body[patching.SCHEDULE_KEY]) <= 256)
+    """A write this server doesn't send (also raised by patch_cli.py). Nothing reached Arcane."""
 
 
 def _secret_value(value: Any) -> bool:
@@ -93,15 +66,7 @@ class Allowed:
     body: Callable[[Any], bool]
 
 
-_PREFIX = rf"^/api/(?:agents|environments)/(?P<env>{ENV_SEGMENT})"
 ALLOWLIST: tuple[Allowed, ...] = (
-    Allowed("patch_image", "POST", re.compile(_PREFIX + r"/images/(?P<image>sha256:[0-9a-f]{64})/patch$"), {},
-            _patch_body),
-    Allowed("decide_deployment", "POST",
-            re.compile(_PREFIX + r"/updater/patches/(?P<deployment>[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})$"),
-            {"action": frozenset(patching.DEPLOYMENT_ACTIONS)}, _no_body),
-    Allowed("patch_settings", "PATCH", re.compile(_PREFIX + r"/settings$"), {}, _settings_body),
-    Allowed("patch_schedule", "PATCH", re.compile(_PREFIX + r"/jobs/schedules$"), {}, _schedule_body),
     Allowed("create_secret", "POST", re.compile(r"^/api/variables$"), {}, _new_secret_body),
     Allowed("replace_secret", "PATCH", re.compile(rf"^/api/variables/(?!(?:sync|providers)$){ENV_SEGMENT}$"), {},
             _replace_secret_body),
@@ -182,27 +147,6 @@ class ArcaneWriter:
         return out
 
     # -- the allowlisted writes ---------------------------------------------------------------------------------
-
-    def patch_image(self, env: str, image_id: str) -> dict[str, Any]:
-        """Start patching one scanned image from its scan (what Arcane's Security > Patches table does)."""
-        if not IMAGE_ID.match(image_id or ""):
-            raise WriteRefused("image id must be sha256:<64 hex>")
-        return self.send("arcane_patch_image", "POST", f"/api/environments/{env}/images/{image_id}/patch",
-                         body={"scanId": image_id})
-
-    def decide_deployment(self, env: str, deployment_id: str, action: str) -> dict[str, Any]:
-        if not DEPLOYMENT_ID.match(deployment_id or ""):
-            raise WriteRefused("deployment id has characters Arcane never uses")
-        return self.send("arcane_patch_deployment", "POST", f"/api/environments/{env}/updater/patches/{deployment_id}",
-                         query={"action": action}, timeout=DECIDE_TIMEOUT_S)
-
-    def patch_settings(self, env: str, values: dict[str, str]) -> dict[str, Any]:
-        return self.send("arcane_patch_settings", "PATCH", f"/api/environments/{env}/settings", body=dict(values))
-
-    def patch_schedule(self, env: str, cron: str) -> dict[str, Any]:
-        """When the auto-patch job runs. Arcane 3.5 only takes job schedules here, not with the other settings."""
-        return self.send("arcane_patch_settings", "PATCH", f"/api/environments/{env}/jobs/schedules",
-                         body={patching.SCHEDULE_KEY: cron})
 
     def create_secret(self, name: str, value: str, agents: tuple[str, ...]) -> dict[str, Any]:
         """A new global secret, for ``agents`` or (none given) every agent. Callers must not pass on ``error``: it is

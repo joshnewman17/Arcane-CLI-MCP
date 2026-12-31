@@ -1,25 +1,25 @@
-"""The image patching write tools and the allowlisted write client behind them."""
+"""The image patching write tools and the arcane-cli commands behind them."""
 
 import io
 import json
+import subprocess
+from types import SimpleNamespace
 
-import httpx
 import pytest
 from mcp import Client
 
 from arcane_mcp import patching, policy
 from arcane_mcp import server as server_mod
-from arcane_mcp.api import ApiClient
 from arcane_mcp.audit import AuditLog, Redactor
 from arcane_mcp.caller import Caller, bound
-from arcane_mcp.compat import Compat
+from arcane_mcp.cli import CliRunner
 from arcane_mcp.config import write_cli_config
+from arcane_mcp.patch_cli import PatchCliError, check_write
 from arcane_mcp.patch_tools import MAX_PATCH_BATCH, PatchTools, patched_ref, valid_cron
-from arcane_mcp.writer import ALLOWLIST, ArcaneWriter, WriteRefused, check
+from arcane_mcp.writer import WriteRefused
 
 from .conftest import make_settings
 from .test_patching import REAL_FAILURES
-from .test_shaping import cli  # noqa: F401 - fixture
 
 MEALIE = "sha256:" + "a" * 64
 NGINX = "sha256:" + "b" * 64
@@ -52,172 +52,182 @@ DEPLOYMENTS = {"data": [
 ]}
 
 
+IMAGES = {"data": [{"id": MEALIE, "repoTags": ["ghcr.io/mealie-recipes/mealie:nightly"],
+                    "usedBy": [{"name": "mealie"}], "updateInfo": {"hasUpdate": True, "latestVersion": "v3"}}]}
+WRITES = {("images", "patch"), ("updater", "patches", "approve"), ("updater", "patches", "reject"),
+          ("updater", "patches", "rollback"), ("settings", "update"), ("jobs", "schedules", "update")}
+
+
 class FakeArcane:
-    """MockTransport handler: canned GETs, recorded writes, patch records that finish after a few polls."""
+    """subprocess.run stand-in for arcane-cli v3.6: canned reads, recorded writes, patches that finish after a few
+    polls."""
 
     def __init__(self, outcomes=None, polls_until_done=1):
-        self.requests = []
+        self.calls = []  # (args without the global flags, stdin)
         self.outcomes = outcomes or {}  # image id -> ("completed", packages) | ("failed", message)
         self.polls_until_done = polls_until_done
         self.records = {}
         self.polls = 0
         self.settings = json.loads(json.dumps(SETTINGS))
-        self.decide_status = 200
-        self.settings_status = 200
+        self.fail = {}  # command words -> stderr
 
     def writes(self):
-        return [r for r in self.requests if r[0] != "GET"]
+        return [(a, i) for a, i in self.calls if any(tuple(a[:len(w)]) == w for w in WRITES)]
 
-    def __call__(self, request):
-        path = request.url.path
-        body = json.loads(request.content) if request.content else None
-        self.requests.append((request.method, path, dict(request.url.params), body))
-        if request.method == "GET":
-            if path.endswith("/images/patches/targets"):
-                return httpx.Response(200, json=TARGETS)
-            if path.endswith("/images/patches"):
+    def __call__(self, argv, **kw):
+        args = argv[4:]
+        if args[:2] == ["agents", "list"]:
+            return self._ok({"data": [{"id": "0", "name": "homelab"}]})
+        assert args[-3:-1] == ["--agent", "0"] and args[-1] == "--json", args  # never without an agent
+        args = args[:-3]
+        stdin = kw.get("input")
+        assert stdin is not None or kw.get("stdin") is subprocess.DEVNULL
+        self.calls.append((args, json.loads(stdin) if stdin else None))
+        for words, err in self.fail.items():
+            if tuple(args[:len(words)]) == words:
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"  Error  \n\n{err}\n")
+        match args:
+            case ["images", "list", *_]:
+                return self._ok(IMAGES)
+            case ["images", "patches", "targets", *_]:
+                return self._ok(TARGETS)
+            case ["images", "patches", "list", *_]:
                 self.polls += 1
                 data = []
-                for rid, (image_id, rec) in self.records.items():
+                for image_id, rec in self.records.values():
                     if self.polls >= self.polls_until_done:
                         status, extra = self.outcomes.get(image_id, ("completed", 4))
                         rec = {**rec, "status": status, "durationMs": 61000,
                                **({"packagesUpdated": extra} if status == "completed" else {"error": extra})}
                     data.append(rec)
-                return httpx.Response(200, json={"data": data})
-            if path.endswith("/settings"):
-                return httpx.Response(200, json=self.settings)
-            if path.endswith("/updater/patches"):
-                return httpx.Response(200, json=DEPLOYMENTS)
-            return httpx.Response(404)
-        if request.method == "POST" and path.endswith("/patch"):
-            image_id = path.split("/images/")[1].removesuffix("/patch")
-            rid = f"rec-{len(self.records) + 1}"
-            rec = {"id": rid, "status": "patching", "originalImageId": image_id,
-                   "patchedRef": "x:patched"}
-            self.records[rid] = (image_id, rec)
-            return httpx.Response(200, json={"success": True, "data": rec})
-        if request.method == "POST" and "/updater/patches/" in path:
-            return httpx.Response(self.decide_status, json={"success": self.decide_status == 200,
-                                                            "detail": "patch action no longer applies"})
-        if request.method == "PATCH" and path.endswith("/jobs/schedules"):
-            return httpx.Response(200, json={"success": True, "data": body})
-        if request.method == "PATCH" and path.endswith("/settings"):
-            if self.settings_status != 200 or "imageAutoPatchInterval" in body:  # Arcane 3.5 refuses the schedule here
-                return httpx.Response(400 if self.settings_status == 200 else self.settings_status,
-                                      json={"detail": "settings refused"})
-            return httpx.Response(200, json={"settings": [{"key": k, "value": v} for k, v in body.items()]})
-        return httpx.Response(405)
+                return self._ok({"data": data})
+            case ["settings", "list"]:
+                return self._ok(self.settings)
+            case ["updater", "patches", "list"]:
+                return self._ok(DEPLOYMENTS["data"])  # the real command prints the bare list
+            case ["images", "patch", image_id, "--scan"]:
+                rid = f"rec-{len(self.records) + 1}"
+                rec = {"id": rid, "status": "patching", "originalImageId": image_id, "patchedRef": "x:patched"}
+                self.records[rid] = (image_id, rec)
+                return self._ok({"success": True, "data": rec})
+            case ["updater", "patches", _, _, "--force"]:
+                return self._ok({"success": True, "data": {"message": "Patch deployment updated"}})
+            case ["settings", "update", "--file", "-"]:
+                return self._ok({"settings": [{"key": k, "value": v} for k, v in json.loads(stdin).items()]})
+            case ["jobs", "schedules", "update", _]:
+                return self._ok({"success": True, "data": {}})
+        raise AssertionError(f"unexpected command {args}")
+
+    @staticmethod
+    def _ok(data):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(data), stderr="")
 
 
 @pytest.fixture
-def fake():
-    return FakeArcane()
+def settings(tmp_path):
+    s = make_settings(tmp_path, cli_generation="3")
+    write_cli_config(s)
+    return s
 
 
-def build(settings, fake, audit_stream=None, generation=None):
+@pytest.fixture
+def use(monkeypatch):
+    def install(fake):
+        monkeypatch.setattr("arcane_mcp.cli.subprocess.run", fake)
+        return fake
+    return install
+
+
+@pytest.fixture
+def fake(use):
+    return use(FakeArcane())
+
+
+def build(settings, audit_stream=None):
     redactor = Redactor(settings.secrets())
-    audit = AuditLog(None, redactor, audit_stream or io.StringIO())
-    compat = Compat(settings) if generation is None else Compat(settings)
-    api = ApiClient(settings, redactor, audit, transport=httpx.MockTransport(fake), compat=compat)
-    from arcane_mcp.cli import CliRunner
-    runner = CliRunner(settings, redactor, audit, compat=compat)
-    return PatchTools(runner, api, ArcaneWriter(api), redactor, audit, clock=iter(range(0, 10**6, 5)).__next__,
-                      sleep=lambda s: None)
-
-
-IMAGES = {"data": [{"id": MEALIE, "repoTags": ["ghcr.io/mealie-recipes/mealie:nightly"],
-                    "usedBy": [{"name": "mealie"}], "updateInfo": {"hasUpdate": True, "latestVersion": "v3"}}]}
+    runner = CliRunner(settings, redactor, AuditLog(None, redactor, audit_stream or io.StringIO()))
+    return PatchTools(runner, clock=iter(range(0, 10**6, 5)).__next__, sleep=lambda s: None)
 
 
 @pytest.fixture
-def tools(settings, fake, cli):  # noqa: F811
-    cli(responses={("images", "list"): (0, IMAGES, "")})
-    return build(settings, fake)
+def tools(settings, fake):
+    return build(settings)
 
 
 # -- the allowlist ----------------------------------------------------------------------------------------------
 
-ENV = "c7860cdc-226b-41f3-8890-9c52628c4bfb"
+CRON = "--image-auto-patch-interval="
 
 
-@pytest.mark.parametrize("method,path,query,body", [
-    ("POST", f"/api/agents/{ENV}/images/{MEALIE}/patch", None, {"scanId": MEALIE}),
-    ("POST", f"/api/environments/0/images/{MEALIE}/patch", None, {}),
-    ("POST", f"/api/agents/{ENV}/updater/patches/0193f0c2-7b1e", {"action": "approve"}, None),
-    ("POST", "/api/agents/0/updater/patches/d1", {"action": "rollback"}, None),
-    ("PATCH", f"/api/agents/{ENV}/settings", None, {"imageAutoPatchDeploy": "true", "imageAutoPatchApproval": "true"}),
-    ("PATCH", f"/api/agents/{ENV}/jobs/schedules", None, {"imageAutoPatchInterval": "0 3 * * *"}),
+@pytest.mark.parametrize("args,body", [
+    (["images", "patch", MEALIE, "--scan"], None),
+    (["updater", "patches", "approve", "0193f0c2-7b1e", "--force"], None),
+    (["updater", "patches", "rollback", "d1", "--force"], None),
+    (["settings", "update", "--file", "-"], {"imageAutoPatchDeploy": "true", "imageAutoPatchApproval": "true"}),
+    (["jobs", "schedules", "update", CRON + "0 3 * * *"], None),
 ])
-def test_allowlist_accepts_exactly_the_patching_writes(method, path, query, body):
-    assert check(method, path, query, body).method == method
+def test_allowlist_accepts_exactly_the_patching_writes(args, body):
+    check_write(args, body)
 
 
-@pytest.mark.parametrize("method,path,query,body,why", [
-    ("GET", f"/api/agents/{ENV}/settings", None, None, "not one of"),
-    ("DELETE", f"/api/agents/{ENV}/images/{MEALIE}", None, None, "not one of"),
-    ("PUT", f"/api/agents/{ENV}/settings", None, {"imageAutoPatchEnabled": "true"}, "not one of"),
-    ("POST", f"/api/agents/{ENV}/updater/run", None, None, "not one of"),
-    ("POST", f"/api/agents/{ENV}/images/pull", None, {"imageName": "x"}, "not one of"),
-    ("POST", "/api/settings", None, {"imageAutoPatchEnabled": "true"}, "not one of"),
-    ("PATCH", "/api/settings", None, {"imageAutoPatchEnabled": "true"}, "not one of"),
-    ("PATCH", "/api/agents/0/settings/../users", None, {"imageAutoPatchEnabled": "true"}, "never sends"),
-    ("POST", "/api/agents/0/images/nginx:1.27/patch", None, {}, "not one of"),
-    ("POST", f"/api/agents/0/images/{MEALIE}/patch", {"force": "1"}, {}, "query parameter"),
-    ("POST", f"/api/agents/0/images/{MEALIE}/patch", None, {"suffix": "x"}, "body"),
-    ("POST", f"/api/agents/0/images/{MEALIE}/patch", None, {"scanId": "../x"}, "body"),
-    ("POST", "/api/agents/0/updater/patches/d1", {"action": "delete"}, None, "query parameter"),
-    ("POST", "/api/agents/0/updater/patches/d1", None, None, "required"),
-    ("POST", "/api/agents/0/updater/patches/d1", {"action": "approve"}, {"x": 1}, "body"),
-    ("POST", "/api/agents/0/updater/patches/d%2F1", {"action": "approve"}, None, "never sends"),
-    ("PATCH", "/api/agents/0/settings", None, {"authOidcClientSecret": "x"}, "body"),
-    ("PATCH", "/api/agents/0/settings", None, {"imageAutoPatchEnabled": "true", "autoUpdate": "true"}, "body"),
-    ("PATCH", "/api/agents/0/settings", None, {}, "body"),
-    ("PATCH", "/api/agents/0/settings", None, {"imageAutoPatchEnabled": True}, "body"),
-    ("PATCH", "/api/agents/0/settings", None, {"imageAutoPatchInterval": "0 3 * * *"}, "body"),
-    ("PATCH", "/api/agents/0/jobs/schedules", None, {"autoUpdateInterval": "0 3 * * *"}, "body"),
-    ("PATCH", "/api/agents/0/jobs/schedules", None,
-     {"imageAutoPatchInterval": "0 3 * * *", "scheduledPruneInterval": "* * * * *"}, "body"),
-    ("PATCH", "/api/agents/0/jobs/schedules", None, {"imageAutoPatchInterval": ""}, "body"),
-    ("POST", "/api/agents/0/jobs/schedules", None, {"imageAutoPatchInterval": "0 3 * * *"}, "not one of"),
+@pytest.mark.parametrize("args,body", [
+    ([], None),
+    (["images", "patch", "nginx:1.27", "--scan"], None),
+    (["images", "patch", MEALIE], None),
+    (["images", "patch", MEALIE + "\n", "--scan"], None),
+    (["images", "patch", MEALIE, "--scan", "--tag", "latest"], None),
+    (["images", "remove", MEALIE], None),
+    (["updater", "run"], None),
+    (["updater", "patches", "delete", "d1", "--force"], None),
+    (["updater", "patches", "approve", "--agent=other", "--force"], None),
+    (["updater", "patches", "approve", "a/b", "--force"], None),
+    (["updater", "patches", "approve", "d1", "--force"], {"x": "1"}),
+    (["settings", "set", "imageAutoPatchEnabled", "true"], None),
+    (["settings", "update", "--file", "/config/x"], {"imageAutoPatchEnabled": "true"}),
+    (["settings", "update", "--file", "-", "--scope", "manager"], {"imageAutoPatchEnabled": "true"}),
+    (["settings", "update", "--file", "-"], None),
+    (["settings", "update", "--file", "-"], {}),
+    (["settings", "update", "--file", "-"], {"authOidcClientSecret": "x"}),
+    (["settings", "update", "--file", "-"], {"imageAutoPatchEnabled": "true", "autoUpdate": "true"}),
+    (["settings", "update", "--file", "-"], {"imageAutoPatchEnabled": True}),
+    (["settings", "update", "--file", "-"], {"imageAutoPatchInterval": "0 3 * * *"}),
+    (["jobs", "schedules", "update", "--auto-update-interval=0 3 * * *"], None),
+    (["jobs", "schedules", "update", CRON + "0 3 * * *", "--scheduled-prune-interval=* * * * *"], None),
+    (["jobs", "schedules", "update", CRON], None),
 ])
-def test_allowlist_refuses_everything_else(method, path, query, body, why):
-    with pytest.raises(WriteRefused, match=why):
-        check(method, path, query, body)
+def test_allowlist_refuses_everything_else(args, body):
+    with pytest.raises(WriteRefused):
+        check_write(args, body)
 
 
-def test_allowlist_is_exactly_the_documented_writes():
-    assert [(a.method, a.name) for a in ALLOWLIST] == [
-        ("POST", "patch_image"), ("POST", "decide_deployment"), ("PATCH", "patch_settings"),
-        ("PATCH", "patch_schedule"),
-        ("POST", "create_secret"), ("PATCH", "replace_secret")]
-
-
-def test_writer_refuses_before_sending_and_audits(settings, fake, cli):  # noqa: F811
-    cli()
+def test_writes_are_refused_before_running_and_audited(settings, fake):
     stream = io.StringIO()
-    t = build(settings, fake, stream)
+    t = build(settings, stream)
     with pytest.raises(WriteRefused):
-        t.writer.send("x", "DELETE", f"/api/environments/0/images/{MEALIE}")
+        t.cli.write("x", ["images", "remove", MEALIE], "0")
     with pytest.raises(WriteRefused):
-        t.writer.patch_settings("0", {"autoUpdate": "true"})
-    assert fake.requests == []
-    lines = [json.loads(x) for x in stream.getvalue().splitlines()]
-    assert [x["outcome"] for x in lines] == ["rejected", "rejected"]
+        t.cli.update_settings("0", {"autoUpdate": "true"})
+    assert fake.calls == []
+    assert [json.loads(x)["outcome"] for x in stream.getvalue().splitlines()] == ["rejected", "rejected"]
 
 
-def test_writer_refuses_in_read_only_modes(tmp_path, fake, cli):  # noqa: F811
-    cli()
-    ro = make_settings(tmp_path, readonly=True)
+def test_read_only_runs_only_read_only_commands(tools, fake):
+    with pytest.raises(AssertionError):
+        tools.cli.read(["images", "patch", MEALIE], "0")
+    assert fake.calls == []
+
+
+def test_writes_are_refused_in_read_only_modes(tmp_path, fake):
+    ro = make_settings(tmp_path, readonly=True, cli_generation="3")
     write_cli_config(ro)
     with pytest.raises(WriteRefused, match="ARCANE_MCP_READONLY"):
-        build(ro, fake).writer.patch_image("0", MEALIE)
-    rw = make_settings(tmp_path / "rw")
+        build(ro).cli.patch_image("0", MEALIE)
+    rw = make_settings(tmp_path / "rw", cli_generation="3")
     write_cli_config(rw)
-    t = build(rw, fake)
+    t = build(rw)
     with bound(Caller("token:hermes", "token", readonly=True)):
         with pytest.raises(WriteRefused, match="MCP_AUTH_TOKEN_READONLY"):
-            t.writer.patch_image("0", MEALIE)
+            t.cli.patch_image("0", MEALIE)
         # And the tools refuse before planning anything.
         assert t.patch_images(["nginx:1.27"], "0", confirm=True)["blocked"] is True
         assert t.decide("d-pend", "approve", "0", confirm=True)["blocked"] is True
@@ -225,25 +235,45 @@ def test_writer_refuses_in_read_only_modes(tmp_path, fake, cli):  # noqa: F811
     assert fake.writes() == []
 
 
-def test_v3_paths_are_rewritten_and_still_allowlisted(tmp_path, fake, cli):  # noqa: F811
-    cli()
-    s = make_settings(tmp_path, cli_generation="3")
+def test_arcane_v2_has_no_patching(tmp_path, use):
+    s = make_settings(tmp_path, cli_generation="2")
     write_cli_config(s)
-    t = build(s, fake)
-    assert t.writer.patch_image("0", MEALIE)["ok"] is True
-    assert fake.writes()[0][1] == f"/api/agents/0/images/{MEALIE}/patch"
+    fake = use(FakeArcane())
+    t = build(s)
+    with pytest.raises(PatchCliError, match="v3.4 or newer"):
+        t.cli.read(["images", "patches", "list"], "0")
+    with pytest.raises(WriteRefused, match="v3.4 or newer"):
+        t.cli.patch_image("0", MEALIE)
+    assert fake.calls == []
 
 
-def test_writes_are_audited_with_the_caller(settings, fake, cli):  # noqa: F811
-    cli()
+def test_writes_are_audited_with_the_caller(settings, fake):
     stream = io.StringIO()
-    t = build(settings, fake, stream)
+    t = build(settings, stream)
     with bound(Caller("token:hermes", "token")):
         t.change_settings("0", {"enabled": False}, confirm=True)
     lines = [json.loads(x) for x in stream.getvalue().splitlines()]
-    sent = next(x for x in lines if x.get("method") == "PATCH")
-    assert sent["user"] == "token:hermes" and sent["keys"] == ["imageAutoPatchEnabled"] and sent["status"] == 200
-    assert any(x.get("tool") == "arcane_patch_settings" and x.get("outcome") == "ok" for x in lines)
+    sent = next(x for x in lines if x.get("argv", [])[:2] == ["settings", "update"])
+    assert sent["user"] == "token:hermes" and sent["keys"] == ["imageAutoPatchEnabled"] and sent["exit_code"] == 0
+    assert any(x.get("tool") == "arcane_patch_settings" and "keys" in x and "argv" not in x for x in lines)
+
+
+def test_cancelling_a_task_never_kills_a_write(settings, use, monkeypatch):
+    """`tasks/cancel` stops arcane-cli, but Arcane recreates containers inside the approve request."""
+    fake = use(FakeArcane())
+    monkeypatch.setattr("arcane_mcp.cli.tasks_mod.current_job", lambda: object())
+    monkeypatch.setattr("arcane_mcp.cli.tasks_mod.run_cancellable",
+                        lambda *a: pytest.fail("a write must not be cancellable"))
+    assert build(settings).cli.decide_deployment("0", "d-pend", "approve")["ok"] is True
+    assert len(fake.writes()) == 1
+
+
+def test_a_write_that_times_out_says_it_may_still_run(settings, use):
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+    use(slow)
+    r = build(settings).cli.decide_deployment("0", "d-pend", "approve")
+    assert r["ok"] is False and r["timed_out"] is True and "may still be working" in r["error"]
 
 
 # -- arcane_patch_image ---------------------------------------------------------------------------------------
@@ -287,21 +317,20 @@ def test_patch_runs_one_at_a_time_and_waits(tools, fake):
     fake.polls_until_done = 2
     r = tools.patch_images(["ghcr.io/mealie-recipes/mealie:nightly", "nginx:1.27"], "0", confirm=True)
     assert r["ok"] is True and r["counts"] == {"completed": 2, "not_run": 0}
-    assert [w[3] for w in fake.writes()] == [{"scanId": MEALIE}, {"scanId": NGINX}]
+    assert [w[0] for w in fake.writes()] == [["images", "patch", i, "--scan"] for i in (MEALIE, NGINX)]
     assert r["results"][0]["packages"] == 4 and r["results"][0]["duration_s"] == 61
 
 
-def test_patch_stops_at_first_failure_or_continues(settings, cli):  # noqa: F811
-    cli()
-    f = FakeArcane(outcomes={MEALIE: ("failed", REAL_FAILURES["repo_lag"])})
-    t = build(settings, f)
+def test_patch_stops_at_first_failure_or_continues(settings, use):
+    f = use(FakeArcane(outcomes={MEALIE: ("failed", REAL_FAILURES["repo_lag"])}))
+    t = build(settings)
     r = t.patch_images(["ghcr.io/mealie-recipes/mealie:nightly", "nginx:1.27"], "0", confirm=True)
     assert r["ok"] is False and r["stopped"]["reason"] == "failed" and r["not_run"] == ["nginx:1.27"]
     assert r["results"][0]["cause"] == "repo_lag" and r["failure_groups"][0]["cause"] == "repo_lag"
     assert len(f.writes()) == 1
 
-    f = FakeArcane(outcomes={MEALIE: ("failed", REAL_FAILURES["repo_lag"])})
-    t = build(settings, f)
+    f = use(FakeArcane(outcomes={MEALIE: ("failed", REAL_FAILURES["repo_lag"])}))
+    t = build(settings)
     r = t.patch_images(["ghcr.io/mealie-recipes/mealie:nightly", "nginx:1.27"], "0", on_failure="continue",
                        confirm=True)
     assert r["counts"] == {"failed": 1, "completed": 1, "not_run": 0} and len(f.writes()) == 2
@@ -313,10 +342,9 @@ def test_patch_without_wait_submits_all(tools, fake):
     assert fake.polls == 0 and len(fake.writes()) == 2
 
 
-def test_patch_wait_times_out(settings, cli):  # noqa: F811
-    cli()
-    f = FakeArcane(polls_until_done=10**6)
-    r = build(settings, f).patch_images(["nginx:1.27"], "0", confirm=True)
+def test_patch_wait_times_out(settings, use):
+    use(FakeArcane(polls_until_done=10**6))
+    r = build(settings).patch_images(["nginx:1.27"], "0", confirm=True)
     assert r["results"][0]["status"] == "timeout" and r["stopped"]["reason"] == "timeout"
 
 
@@ -328,7 +356,7 @@ def test_decide_preview_and_send(tools, fake):
     assert "Recreates paperless/webserver" in p["effect"] and p["deployment"]["actions"] == ["approve", "reject"]
     r = tools.decide("d-pend", "reject", "0", confirm=True)
     assert r["ok"] is True
-    assert fake.writes() == [("POST", "/api/environments/0/updater/patches/d-pend", {"action": "reject"}, None)]
+    assert fake.writes() == [(["updater", "patches", "reject", "d-pend", "--force"], None)]
 
 
 def test_decide_refuses_actions_that_dont_apply(tools, fake):
@@ -346,7 +374,8 @@ def test_decide_refuses_own_project_except_reject(tools, fake):
 
 
 def test_decide_reports_arcanes_refusal(tools, fake):
-    fake.decide_status = 409
+    fake.fail[("updater", "patches", "rollback")] = (
+        "failed to roll back the patch: request failed with status 409: patch action no longer applies")
     r = tools.decide("d-dep", "rollback", "0", confirm=True)
     assert r["ok"] is False and r["status"] == 409 and "no longer applies" in r["error"]
 
@@ -357,7 +386,7 @@ def test_settings_need_an_explicit_agent(tools, fake):
     for env in (None, "", "   "):
         r = tools.change_settings(env, {"enabled": False}, confirm=True)
         assert "env_id is required" in r["error"]
-    assert fake.requests == []
+    assert fake.calls == []
 
 
 @pytest.mark.parametrize("start,mode", [("require_approval", "patch_only"), ("patch_only", "require_approval"),
@@ -368,7 +397,7 @@ def test_settings_after_verification_writes_both_flags(tools, fake, start, mode)
     fake.settings["settings"] += [{"key": k, "value": v} for k, v in flags.items()]
     r = tools.change_settings("0", {"after_verification": mode}, confirm=True)
     assert r["ok"] is True and r["after"]["after_verification"] == mode
-    sent = fake.writes()[0][3]
+    sent = fake.writes()[0][1]
     assert sent == patching.AFTER_VERIFICATION[mode]
     # Setting the mode it already has sends nothing.
     fake.settings["settings"] += [{"key": k, "value": v} for k, v in sent.items()]
@@ -382,22 +411,21 @@ def test_settings_preview_is_a_diff_and_sends_nothing(tools, fake):
     assert "deployment becomes automatic" in r["reason"]
 
 
-def test_settings_schedule_goes_to_the_job_schedules_endpoint(tools, fake):
+def test_settings_schedule_goes_to_the_job_schedules_command(tools, fake):
     r = tools.change_settings("0", {"schedule": "30 2 * * *"}, confirm=True)
     assert r["ok"] is True and r["after"]["schedule"] == "30 2 * * *"
-    assert [(w[0], w[1].split("/0/")[1], w[3]) for w in fake.writes()] == [
-        ("PATCH", "jobs/schedules", {"imageAutoPatchInterval": "30 2 * * *"})]
+    assert fake.writes() == [(["jobs", "schedules", "update", CRON + "30 2 * * *"], None)]
 
 
 def test_settings_schedule_with_other_changes_is_two_writes(tools, fake):
     r = tools.change_settings("0", {"schedule": "30 2 * * *", "enabled": False}, confirm=True)
     assert r["ok"] is True and "applied" not in r
-    assert [(w[1].split("/0/")[1], w[3]) for w in fake.writes()] == [
-        ("jobs/schedules", {"imageAutoPatchInterval": "30 2 * * *"}), ("settings", {"imageAutoPatchEnabled": "false"})]
+    assert fake.writes() == [(["jobs", "schedules", "update", CRON + "30 2 * * *"], None),
+                             (["settings", "update", "--file", "-"], {"imageAutoPatchEnabled": "false"})]
 
 
 def test_settings_reports_when_only_the_schedule_was_applied(tools, fake):
-    fake.settings_status = 403
+    fake.fail[("settings", "update")] = "failed to update settings: request failed with status 403: forbidden"
     r = tools.change_settings("0", {"schedule": "30 2 * * *", "enabled": False}, confirm=True)
     assert r["ok"] is False and r["applied"] == ["imageAutoPatchInterval"] and "after" not in r
     assert "Only the schedule was changed" in r["message"]
@@ -405,14 +433,14 @@ def test_settings_reports_when_only_the_schedule_was_applied(tools, fake):
 
 def test_settings_project_policies_merge_or_replace(tools, fake):
     tools.change_settings("0", {"project_policies": {"postgres": "disabled", "paperless": None}}, confirm=True)
-    assert fake.writes()[-1][3] == {"imageAutoPatchProjects": '{"postgres":"disabled"}'}
+    assert fake.writes()[-1][1] == {"imageAutoPatchProjects": '{"postgres":"disabled"}'}
     tools.change_settings("0", {"project_policies": {"immich": "automatic"}, "replace_project_policies": False},
                           confirm=True)
-    assert json.loads(fake.writes()[-1][3]["imageAutoPatchProjects"]) == {"immich": "automatic",
+    assert json.loads(fake.writes()[-1][1]["imageAutoPatchProjects"]) == {"immich": "automatic",
                                                                           "paperless": "approval"}
     tools.change_settings("0", {"project_policies": {"immich": "automatic"}, "replace_project_policies": True},
                           confirm=True)
-    assert fake.writes()[-1][3] == {"imageAutoPatchProjects": '{"immich":"automatic"}'}
+    assert fake.writes()[-1][1] == {"imageAutoPatchProjects": '{"immich":"automatic"}'}
 
 
 @pytest.mark.parametrize("changes,error", [
@@ -476,14 +504,10 @@ def anyio_backend():
 
 
 @pytest.mark.anyio
-async def test_tools_are_registered_gated_and_read_only_refused(tmp_path, cli):  # noqa: F811
-    cli()
-    s = make_settings(tmp_path, readonly=True)
+async def test_tools_are_registered_gated_and_read_only_refused(tmp_path, fake):
+    s = make_settings(tmp_path, readonly=True, cli_generation="3")
     write_cli_config(s)
-    fake = FakeArcane()
-    redactor = Redactor(s.secrets())
-    api = ApiClient(s, redactor, AuditLog(None, redactor, io.StringIO()), transport=httpx.MockTransport(fake))
-    async with Client(server_mod.build_server(s, api=api)) as c:
+    async with Client(server_mod.build_server(s)) as c:
         tools = {t.name: t for t in (await c.list_tools()).tools}
         for name in ("arcane_patch_image", "arcane_patch_deployment", "arcane_patch_settings"):
             assert "confirm" in tools[name].input_schema["properties"] and "Example" in tools[name].description

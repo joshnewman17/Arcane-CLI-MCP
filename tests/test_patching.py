@@ -2,17 +2,19 @@
 
 import io
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from arcane_mcp import patching
+from arcane_mcp import patching, policy
 from arcane_mcp.api import ApiClient
 from arcane_mcp.audit import AuditLog, Redactor
+from arcane_mcp.cli import CliRunner
+from arcane_mcp.config import write_cli_config
 from arcane_mcp.screens import patches
 
-from .conftest import API_KEY
-from .test_shaping import cli  # noqa: F401 - fixture
+from .conftest import API_KEY, make_settings
 
 # Messages as Arcane reported them on a real agent (Dec 2026).
 REAL_FAILURES = {
@@ -161,25 +163,11 @@ DEPLOYMENTS = {"success": True, "data": [
 ]}
 
 
-def api_for(settings, routes, seen=None):
-    def handler(request):
-        if seen is not None:
-            seen.append((request.method, request.url.path, dict(request.url.params)))
-        for suffix, body in routes.items():
-            if request.url.path.endswith(suffix):
-                return httpx.Response(200, json=body) if not isinstance(body, int) else httpx.Response(body)
-        return httpx.Response(404, json={"detail": "not found"})
-
-    redactor = Redactor(settings.secrets())
-    return ApiClient(settings, redactor, AuditLog(None, redactor, io.StringIO()),
-                     transport=httpx.MockTransport(handler)), redactor
-
-
 ROUTES = {
-    "/environments/0/jobs": JOBS, "/environments/0/settings": SETTINGS,
-    "/environments/0/images/patches/targets": TARGETS, "/environments/0/images/patches": HISTORY,
-    "/environments/0/updater/patches": DEPLOYMENTS,
-    "/environments/e5c1/settings": {"settings": []}, "/environments/e5c1/updater/patches": {"data": []},
+    ("0", "jobs", "list"): JOBS, ("0", "settings", "list"): SETTINGS,
+    ("0", "images", "patches", "targets"): TARGETS, ("0", "images", "patches", "list"): HISTORY,
+    ("0", "updater", "patches", "list"): DEPLOYMENTS["data"],  # the real command prints the bare list
+    ("e5c1", "settings", "list"): {"settings": []}, ("e5c1", "updater", "patches", "list"): [],
 }
 
 
@@ -194,21 +182,41 @@ IMAGES = {"data": [
 
 
 @pytest.fixture
-def board(settings, runner, cli):  # noqa: F811
-    cli(responses={("images", "list"): (0, IMAGES, "")})
+def board(tmp_path, monkeypatch):
+    """``patches.collect`` against a scripted arcane-cli v3: ``routes`` maps (agent, *command words) to JSON."""
+    settings = make_settings(tmp_path, cli_generation="3")
+    write_cli_config(settings)
 
     def make(routes=None, **kw):
+        table = {("0", "images", "list"): IMAGES, **(routes or ROUTES)}
         seen = []
-        api, redactor = api_for(settings, routes or ROUTES, seen)
-        return patches.collect(runner, api, redactor, **kw), seen
+
+        def run(argv, **_):
+            args = argv[4:]
+            if args[:2] == ["agents", "list"]:
+                return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"data": [
+                    {"id": "0", "name": "homelab"}, {"id": "e5c1", "name": "AWS ARM Micro"}]}))
+            agent = args[args.index("--agent") + 1]
+            seen.append((agent, *args[:args.index("--agent")]))
+            for key, body in table.items():
+                if seen[-1][:len(key)] == key:
+                    return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(body))
+            return SimpleNamespace(returncode=1, stdout="",
+                                   stderr="Error: failed to list: request failed with status 404: x")
+
+        monkeypatch.setattr("arcane_mcp.cli.subprocess.run", run)
+        redactor = Redactor(settings.secrets())
+        runner = CliRunner(settings, redactor, AuditLog(None, redactor, io.StringIO()))
+        return patches.collect(runner, **kw), seen
     return make
 
 
 def test_board_payload(board):
     p, seen = board()
     assert p["ok"] and p["env_name"] == "homelab"
-    # Only GETs, and only under /api/.
-    assert {m for m, _, _ in seen} == {"GET"} and all(path.startswith("/api/environments/") for _, path, _ in seen)
+    # Only read-only commands, each for the one agent.
+    assert {a for a, *_ in seen} == {"0"} and all(
+        policy.evaluate(args, confirm=False, readonly=True).decision is policy.Decision.ALLOW for _, *args in seen)
     assert p["job"]["enabled"] is True and p["job"]["last_run"]["counts"] == {
         "patched": 2, "unchanged": 0, "redeployed": 0, "failed": 7}
     s = p["settings"]
@@ -256,10 +264,10 @@ def test_board_all_agents_and_empty_state(board):
     assert p["all_agents"] is True
     assert [(a["name"], a["after_verification"], a["deployments"]) for a in p["agents"]] == [
         ("homelab", "require_approval", 3), ("AWS ARM Micro", "patch_only", 0)]
-    assert any(path == "/api/environments/e5c1/updater/patches" for _, path, _ in seen)
+    assert ("e5c1", "updater", "patches", "list") in seen
 
-    routes = {**ROUTES, "/environments/0/updater/patches": {"data": []},
-              "/environments/0/settings": {"settings": []}}
+    routes = {**ROUTES, ("0", "updater", "patches", "list"): {"data": []},
+              ("0", "settings", "list"): {"settings": []}}
     p, _ = board(routes)
     assert p["deployments"] == [] and "Patch only" in p["deployments_empty"]
     assert "Patch only" in patches.render_text(p)
@@ -277,7 +285,7 @@ def test_board_image_filter(board):
 
 def test_board_without_patching_support(board):
     """Arcane older than v3.4: no auto-patch job and 404 on the patch endpoints. The board says so."""
-    p, _ = board({"/environments/0/jobs": {"jobs": [{"id": "auto-update"}]}})
+    p, _ = board({("0", "jobs", "list"): {"jobs": [{"id": "auto-update"}]}})
     assert p["ok"] and p["job"] is None and "handoffs" not in p
     joined = " ".join(p["warnings"])
     assert "no Image Auto Patch job" in joined and "HTTP 404" in joined and "v3.4" in joined
@@ -286,7 +294,7 @@ def test_board_without_patching_support(board):
 def test_board_history_fallback_when_job_never_ran(board):
     jobs = {"jobs": [{"id": "auto-patch", "enabled": False, "prerequisites": [
         {"label": "Scheduled image patching enabled", "isMet": False}]}]}
-    p, _ = board({**ROUTES, "/environments/0/jobs": jobs})
+    p, _ = board({**ROUTES, ("0", "jobs", "list"): jobs})
     assert [g["cause"] for g in p["failure_groups"]] == ["repo_lag"]
     assert p["prerequisites"] == [{"label": "Scheduled image patching enabled", "met": False}]
 
@@ -294,7 +302,7 @@ def test_board_history_fallback_when_job_never_ran(board):
 def test_board_flags_containerd_prerequisite(board):
     jobs = json.loads(json.dumps(JOBS))
     jobs["jobs"][1]["lastRun"]["outcome"]["targets"] = [_target("a:1", "failed", REAL_FAILURES["containerd_store"])]
-    p, _ = board({**ROUTES, "/environments/0/jobs": jobs})
+    p, _ = board({**ROUTES, ("0", "jobs", "list"): jobs})
     assert p["prerequisites"][0]["label"] == "Docker containerd image store"
     assert "Missing prerequisite: Docker containerd image store" in patches.render_text(p)
 
@@ -307,7 +315,9 @@ def test_board_unknown_env(board):
 @pytest.mark.parametrize("path", ["/api/environments/0/images/patches", "/api/environments/0/images/patches/targets",
                                   "/api/environments/0/updater/patches", "/api/agents/0/updater/patches"])
 def test_api_get_reaches_patch_endpoints(settings, path):
-    api, _ = api_for(settings, {"/patches": {"data": []}, "/targets": {"data": []}})
+    redactor = Redactor(settings.secrets())
+    api = ApiClient(settings, redactor, AuditLog(None, redactor, io.StringIO()),
+                    transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": []})))
     assert api.get(path, public=True)["ok"] is True
 
 

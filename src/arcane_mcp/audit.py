@@ -73,6 +73,7 @@ SECRET_VALUE_FLAGS = frozenset({
     "--token", "--password", "--passphrase", "--signing-key-passphrase", "--secret-access-key",
     "--aws-secret-access-key", "--recovery-key", "--refresh-token", "--jwt-token",
     "--credential",  # `secrets providers create --credential key=value`
+    "--current", "--new",  # `auth password` (blocked, but the refused command is echoed and audited)
 })
 
 
@@ -93,6 +94,8 @@ def redact_argv(args: list[str], hide_values: bool = False) -> list[str]:
         or (a == "--key" and is_secret_var_name("".join(args[i + 1:i + 2]).strip()))
         for i, a in enumerate(args))
     names = SECRET_VALUE_FLAGS | ({"--value"} if secret_var else set())
+    if args[:2] == ["swarm", "unlock"]:
+        names = names | {"--key"}  # elsewhere `--key` is a variable's name
     out: list[str] = []
     hide_next = False
     for a in args:
