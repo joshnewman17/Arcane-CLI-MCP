@@ -2,11 +2,9 @@
 and the patch tools.
 
 Arcane (v3.4+) patches fixable OS-package CVEs into a ``<tag>-<suffix>`` image with Copacetic and can then deploy
-it, directly or after an approval. arcane-cli has patching commands since v3.6 (``images patch``, ``updater
-patches``), but the tools need the full records (states, causes, exact IDs) and set both "After verification" flags in
-one request. So this server reads the job through
-``jobs list``, the per-agent settings and patch records through ``GET`` on the REST API, and (in the write tools)
-only ever sends the few requests that ``ArcaneWriter`` allows.
+it, directly or after an approval. The board reads and the patch tools write through arcane-cli's own commands
+(``images patch``, ``images patches``, ``updater patches``, ``settings``, ``jobs``; v3.6 and later), see
+``patch_cli.py``.
 
 Everything here is pure: no I/O, so the board, the tools and the tests share one definition of each cause code,
 each "After verification" mode and each deployment action.
@@ -38,7 +36,7 @@ SETTING_DEFAULTS: dict[str, str] = {
     "imagePatchAllPlatforms": "false",
 }
 SETTING_KEYS = frozenset(SETTING_DEFAULTS)
-# Read with the other settings but written through the job schedules endpoint: Arcane 3.5 refuses a settings
+# Read with the other settings but written with `jobs schedules update`: Arcane 3.5 refuses a settings
 # request that contains it, and 3.4 takes it on both.
 SCHEDULE_KEY = "imageAutoPatchInterval"
 

@@ -718,7 +718,7 @@ narrows what is patched.
 with "image patching requires Docker's containerd image store".
 
 **What this server does:** `arcane_check what="patching"` (text or JSON) and `arcane_patch_board` (the same as an
-interactive card) read all of it (GET only) and group failures by cause:
+interactive card) read all of it with read-only commands and group failures by cause:
 `containerd_store`, `local_build`, `digest_pinned`, `unsupported_os`, `repo_lag`, `interrupted`, `timeout`,
 `package_manager`, `other`. The codes are stable, so an agent can act on them without parsing messages. Targets
 with a newer upstream image are marked to update instead (how many CVEs the update clears is unknown until the new
@@ -729,30 +729,30 @@ The board also lists, per deployment and for patchable targets, the exact patch 
 
 Three tools write, each with a dry-run preview first and `confirm=true` (or an approval form) to apply:
 
-| Tool | Sends (and nothing else) | Notes |
+| Tool | Runs (and nothing else) | Notes |
 | --- | --- | --- |
-| `arcane_patch_image` | `POST /api/agents/{id}/images/{sha256}/patch` with `{"scanId": <id>}` | Up to 10 images; only scanned targets; `wait`, `on_failure` |
-| `arcane_patch_deployment` | `POST /api/agents/{id}/updater/patches/{deploymentId}?action=approve\|reject\|rollback` | Only actions valid for the row's state; not for this server's own project |
-| `arcane_patch_settings` | `PATCH /api/agents/{id}/settings` with patching keys only, and `PATCH /api/agents/{id}/jobs/schedules` with `imageAutoPatchInterval` for `schedule` | `env_id` required (Arcane's default is every agent) |
+| `arcane_patch_image` | `images patch <sha256 id> --scan` | Up to 10 images; only scanned targets; `wait`, `on_failure` |
+| `arcane_patch_deployment` | `updater patches approve\|reject\|rollback <deployment id>` | Only actions valid for the row's state; not for this server's own project |
+| `arcane_patch_settings` | `settings update --file -` with patching keys only (sent on stdin), and `jobs schedules update --image-auto-patch-interval` for `schedule` | `env_id` required (Arcane's default is every agent) |
 
-These and the two calls of `arcane_global_secret` (`POST /api/variables` with a new secret, `PATCH /api/variables/{id}`
-with a secret's new value) are the server's only non-GET REST calls. `ArcaneWriter` ([`writer.py`](src/arcane_mcp/writer.py)) checks each
-request against that allowlist (method, path, query and body keys) before sending it, refuses in read-only mode
-(`ARCANE_MCP_READONLY` or a read-only bearer caller) and audits it with the caller. The settings tool uses the REST
-`PATCH` rather than `arcane-cli settings set`, because one request writes both After verification flags at once
-and `settings set` / `settings update` stay blocked in `policy.py` for every key. `jobs run` (for example
-`jobs run auto-patch`, "patch now on the schedule's terms") needs confirm: with automatic deployment it recreates
+The board and these tools use arcane-cli's own patching commands (v3.6 and later). `PatchCli`
+([`patch_cli.py`](src/arcane_mcp/patch_cli.py)) checks each write against that list right before it runs, always names
+the agent, refuses in read-only mode (`ARCANE_MCP_READONLY` or a read-only bearer caller) and audits it with the
+caller. Cancelling a background task doesn't interrupt a write that Arcane is already carrying out. Through
+`arcane_run`, the patch lists are read-only and `images patch` asks first, while `settings set|update` (every key) and
+`updater patches approve|reject|rollback` are blocked: use the tools above, which check the target and protect this
+server's own containers.
+
+The server's only non-GET REST calls are the two of `arcane_global_secret` (`POST /api/variables` with a new secret,
+`PATCH /api/variables/{id}` with a secret's new value), checked by `ArcaneWriter` ([`writer.py`](src/arcane_mcp/writer.py)).
+
+`jobs run` (for example `jobs run auto-patch`, "patch now on the schedule's terms") needs confirm: with automatic deployment it recreates
 workloads. What stays UI-only: Docker's containerd image store, vulnerability scanning settings, and everything
-outside the patching keys. The API key needs `images:patch` (patch now), `image-updates:apply` (deployments) and
+outside the patching keys. The API key needs `images:patch` and `images:read` (patch now), `image-updates:apply` (deployments) and
 `environment-settings:update` (settings; `schedule` needs `jobs:update`) for these tools; without them Arcane answers 403 and refuses that request.
-`environment-settings:update` is not limited to the patching keys on Arcane's side (this server's allowlist is what
+`environment-settings:update` is not limited to the patching keys on Arcane's side (this server's own list is what
 limits it), so leave it off the key if you'd rather change patching settings only in the UI. The board reads with
 `vulnerabilities:list`, `images:list`, `image-updates:read` and `environment-settings:read`.
-
-arcane-cli has patching commands since v3.6 (`images patch`, `images patches`, `updater patches`). The board and the
-patch tools keep using the REST API: they need the full patch records, pick a deployment by its ID, check that the action still
-applies, protect this server's own containers and wait for the result. Through `arcane_run` the lists are
-read-only, `images patch` asks first, and `updater patches approve|reject|rollback` points to `arcane_patch_deployment`.
 
 ## Arcane v2 and v3
 
@@ -803,7 +803,7 @@ with the default `GITHUB_TOKEN` don't trigger CI, so add a `BUMP_TOKEN` secret (
    Review every new path: look for destructive verbs, credential- or settings-related commands (block them),
    and anything that reads a local file, whether as a flag or a positional argument (block it).
 4. Update `policy.py` and the tests, run `pytest`, then push. CI publishes the image, and Arcane picks it up.
-5. Look for image patching commands (`images patch`, `updater patches`, settings for `imageAutoPatch*`). The patch board and the patch tools use the REST API only because the CLI has none; when the CLI gains them, prefer them.
+5. Check that the patching commands in `patch_cli.py` still take the same arguments and print the same JSON (`updater patches list` prints a bare list, the other lists `{"data": [...]}`).
 
 Also check the scan in Arcane afterwards (`images vulnerabilities image ghcr.io/joshnewman17/arcane-cli-mcp:latest`).
 CLI releases are the usual fix for Go standard-library CVEs, since each release is built with a newer Go.
@@ -835,7 +835,7 @@ downloads a bare binary name.
 - Swarm: `arcane_run` can list and, with your confirmation, change services, stacks and nodes (Arcane v3.6). Deploying
   a stack needs a local compose file and a service's command needs `--`, so both are done in the Arcane UI.
 - `--` isn't accepted in `args`: the CLI would read the flags this server adds after it as plain arguments.
-- Webhook creation, and REST writes other than the image patching and global secret calls are out of scope.
+- Webhook creation, and REST writes other than the global secret calls are out of scope.
 - Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
 
 ## Security

@@ -354,10 +354,13 @@ class CliRunner:
                 return f"the MCP server's own container ({target})"
         return None
 
-    def exec(self, argv: list[str], timeout: int) -> tuple[int | None, str, str, bool]:
+    def exec(self, argv: list[str], timeout: int, stdin: str | None = None,
+             cancellable: bool = True) -> tuple[int | None, str, str, bool]:
+        """Run ``argv``. ``stdin`` is text for the command to read; it and ``cancellable=False`` keep the command out
+        of reach of ``tasks/cancel`` (a write that must not be cut off halfway)."""
         if argv and argv[0] == NO_CLI:
             return 127, "", self._compat_error or "no arcane-cli is available for this Arcane server", False
-        if (job := tasks_mod.current_job()) is not None:
+        if cancellable and stdin is None and (job := tasks_mod.current_job()) is not None:
             # A background task's command: same result shape, but tasks/cancel can stop it.
             try:
                 return tasks_mod.run_cancellable(argv, timeout, self.subprocess_env(), job)
@@ -366,7 +369,7 @@ class CliRunner:
         try:
             proc = subprocess.run(
                 argv,
-                stdin=subprocess.DEVNULL,
+                **({"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}),
                 capture_output=True,
                 text=True,
                 timeout=timeout,
