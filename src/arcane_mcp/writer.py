@@ -1,8 +1,9 @@
 """The server's only non-GET calls to the Arcane REST API, limited to an explicit allowlist.
 
-``ApiClient`` (and ``arcane_api_get``) stays GET-only. Image patching has no arcane-cli commands, so the patch
-tools need four writes; a global secret's value may not go on arcane-cli's command line, where other processes
-could see it, so the one-time page (globalsecret.py) needs two more. Nothing else may be sent:
+``ApiClient`` (and ``arcane_api_get``) stays GET-only. The patch tools need four
+writes (patching.py says why they don't use arcane-cli); a global secret's value may not go on arcane-cli's command
+line, where other processes could see it, so the one-time page (globalsecret.py) needs two more. Nothing else may be
+sent:
 
 =========  =======================================================  ===================  =====================
 Method     Path (v3 spelling; v2 uses /api/environments/{id})      Query                Body

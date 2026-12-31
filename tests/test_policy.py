@@ -406,3 +406,156 @@ def test_secrets_never_get_a_root_agent_flag():
 ])
 def test_variable_update_id_is_read_the_way_the_cli_reads_it(tail, expected):
     assert policy.variable_update_id(["variables", "update", *tail]) == expected
+
+
+# --- arcane-cli v3.6 ----------------------------------------------------------------------------
+
+V36_BLOCKED = """
+auth mfa disable;auth mfa status;auth passkeys list;auth profile get;auth profile update;auth avatar upload /data/x;
+auth backdrop download;admin groups members add admins bob;admin groups list;admin ldap sync;admin scim rotate;
+admin scim status;admin branding set logo /data/x;admin notifications email default /data/x;admin diagnostics logs;
+admin diagnostics cmdline;admin diagnostics profile heap;admin backups destinations create;admin backups recovery verify;
+admin backups destinations test d1;agents enrollment create --name x;agents enrollment reveal x;agents mtls bundle a;
+agents snippets a;swarm tokens get;swarm tokens rotate;swarm key get;swarm unlock;swarm init;swarm join 10.0.0.1;
+swarm agents join a;swarm nodes agents deploy n;swarm secrets create s;swarm stacks source shop;
+swarm stacks source shop --path .env;swarm stacks render shop;containers exec web sh;containers attach web;
+containers logs web;projects logs app;swarm services logs web;podman quadlets journal q;activities watch;
+admin events watch;containers stats;containers stats web;system stats;admin diagnostics runtime;
+projects compose app;containers compose web;updater patches approve app/web;updater patches rollback app/web;
+updater patches reject app/web;projects workspace put app /config/arcanecli.yml x;volumes export data;
+images builds workspace put /config/arcanecli.yml x;images builds workspace upload /config/arcanecli.yml;
+images builds workspace download x;images vulnerabilities export;podman quadlets preview /config/arcanecli.yml;
+secrets providers validate /config/arcanecli.yml;plugin install x;plugin call x y;plugin list;plugin signin x
+"""
+V36_READONLY = """
+admin backups destinations list;admin backups browse b1;admin backups policies list;admin events recent;
+containers stats --once;containers stats web --once;system stats --once;system stats --once=true;system df;search nginx;
+ports list;swarm services list;swarm status;images patches targets;updater patches list;projects revisions get a r1;
+projects updates;projects updates --limit 5;projects updates get app;volumes backups contains b1 a.txt;registries tags list r x
+"""
+V36_CONFIRM = """
+images patch nginx:1;projects backups restore app b1;projects workspace delete app conf;swarm services scale web 3;
+swarm services update web --image nginx:2;swarm configs get c;containers top web;podman pods top p;agents sync a;
+images builds workspace cat x;podman quadlets file q;admin events clear;registries tags delete r x 1;jobs runs retry j r;
+containers edit web --env-rm OLD;projects up app --recreate-volumes;projects redeploy app --remove-orphans
+"""
+
+
+def _cases(spec):
+    return [c.split() for c in spec.replace("\n", "").split(";")]
+
+
+@pytest.mark.parametrize("args", _cases(V36_BLOCKED), ids=" ".join)
+def test_v36_blocked(args):
+    assert ev(*args, confirm=True).decision is Decision.BLOCK
+
+
+@pytest.mark.parametrize("args", _cases(V36_READONLY), ids=" ".join)
+def test_v36_read_only(args):
+    assert ev(*args, readonly=True).decision is Decision.ALLOW
+
+
+@pytest.mark.parametrize("args", _cases(V36_CONFIRM), ids=" ".join)
+def test_v36_needs_confirm(args):
+    r = ev(*args)
+    assert r.decision is Decision.NEEDS_CONFIRM and r.reason
+    assert ev(*args, confirm=True).decision is Decision.ALLOW
+    assert ev(*args, readonly=True).decision is Decision.BLOCK
+
+
+def test_deleting_volume_data_is_named_in_the_reason():
+    assert "their data" in ev("projects", "up", "app", "--recreate-volumes").reason
+    assert "volumes" in ev("system", "prune", "--volumes", "all").reason
+    assert "volumes" not in ev("system", "prune", "--volumes=none").reason
+    assert "destroys" in ev("gitops", "create", "--name", "x", "--discover-prune").reason
+    assert ev("projects", "up", "app", "--pull", "always", "--build").decision is Decision.ALLOW
+
+
+def test_registry_check_is_routine_but_not_read_only():
+    assert ev("projects", "updates", "get", "app", "--check").decision is Decision.ALLOW
+    assert ev("projects", "updates", "get", "app", "--check", readonly=True).decision is Decision.BLOCK
+
+
+@pytest.mark.parametrize("args", [
+    ["system", "upgrade", "--check=false"],
+    ["system", "upgrade", "--check", "--check=false"],
+    ["system", "upgrade", "--target", "--check"],  # `--check` is the version here
+    ["containers", "stats", "--once=false"],
+], ids=" ".join)
+def test_a_safety_flag_only_counts_when_it_is_really_set(args):
+    assert ev(*args, confirm=True).decision is Decision.BLOCK
+
+
+def test_dry_run_as_another_flags_value_still_asks():
+    assert ev("podman", "autoupdate", "--authfile", "--dry-run").decision is Decision.NEEDS_CONFIRM
+    assert ev("podman", "autoupdate", "--dry-run").decision is Decision.ALLOW
+
+
+@pytest.mark.parametrize("args", [
+    ["projects", "update", "a", "--override-file", "/config/x"],
+    ["projects", "create", "--name", "a", "--include", "/config"],
+    ["variables", "update", "v1", "--value-file", "/config/x"],
+    ["admin", "backups", "create", "--recovery-key-file", "/config/x"],
+    ["gitops", "create", "--predeploy-env-file", "/config/x"],
+    ["swarm", "services", "create", "w", "--registry-auth-file=/config/x"],
+    ["podman", "pods", "create", "--name", "p", "--label-file", "/config/x"],
+], ids=" ".join)
+def test_v36_local_file_flags_are_rejected(args):
+    with pytest.raises(PolicyError, match="reads a file"):
+        sanitize_args(args)
+
+
+@pytest.mark.parametrize("args, message", [
+    (["admin", "diagnostics", "actors", "--watch"], "interrupted"),
+    (["admin", "diagnostics", "actors", "-w"], "interrupted"),
+    (["swarm", "services", "create", "web", "--", "sleep", "infinity"], "not supported"),
+    (["projects", "restart", "app", "--"], "not supported"),
+], ids=str)
+def test_streaming_flags_and_bare_double_dash_are_rejected(args, message):
+    with pytest.raises(PolicyError, match=message):
+        sanitize_args(args)
+
+
+@pytest.mark.parametrize("args", [
+    ["containers", "edit", "web", "--privileged"],
+    ["containers", "edit", "web", "-v", "/:/host"],
+    ["containers", "edit", "web", "-v/var/run/docker.sock:/s"],
+    ["containers", "edit", "web", "--mount", "type=bind,source=/etc,target=/x"],
+    ["containers", "create", "--mount=type=bind,target=/x,src=/var/run/docker.sock"],
+    ["containers", "create", "--cap-add", "SYS_ADMIN"],
+    ["containers", "create", "--cap-add=cap_sys_admin"],
+    ["podman", "pods", "create", "--name", "p", "-v", "/:/host"],
+    ["podman", "pods", "create", "--name", "p", "--device", "/dev/sda"],
+    ["podman", "pods", "create", "--name", "p", "--pid", "host"],
+    ["podman", "pods", "create", "--name", "p", "--security-opt", "seccomp=unconfined"],
+    ["podman", "pods", "create", "--name", "p", "--hosts-file", "/etc/shadow"],
+    ["podman", "pods", "create", "--name", "p", "--infra-conmon-pidfile", "/srv/x"],
+    ["swarm", "services", "create", "web", "--volume", "/var/run/docker.sock:/s"],
+    ["swarm", "services", "update", "web", "-v", "/:/host"],
+    ["gitops", "update", "s", "--predeploy-mount", "/:/host"],
+    ["volumes", "create", "--name", "v", "--opt", "type=none", "--opt", "o=bind", "--opt", "device=/"],
+], ids=" ".join)
+def test_host_takeover_flags_beyond_containers_create(args):
+    r = ev(*args, confirm=True)
+    assert r.decision is Decision.BLOCK and "control of the Docker host" in r.reason
+
+
+@pytest.mark.parametrize("args", [
+    ["containers", "edit", "web", "--mount", "type=bind,source=/mnt/user/appdata,target=/config"],
+    ["containers", "edit", "web", "-v", "appdata:/config", "--cap-add", "NET_ADMIN", "-eTZ=UTC"],
+    ["podman", "pods", "create", "-n", "p", "--device", "/dev/dri", "--hosts-file", "image"],
+    ["volumes", "create", "--name", "v", "--opt", "device=:/export/media", "--opt", "type=nfs"],
+], ids=" ".join)
+def test_ordinary_container_settings_only_ask(args):
+    assert ev(*args).decision is Decision.NEEDS_CONFIRM
+
+
+@pytest.mark.parametrize("args", [
+    ["projects", "workspace", "rename", "app", ".env", "notes.txt"],
+    ["volumes", "workspace", "move", "data", "app/.env", "public"],
+    ["images", "builds", "workspace", "cat", "app/.env"],
+    ["images", "builds", "workspace", "rename", ".env.prod", "x"],
+], ids=" ".join)
+def test_env_files_cannot_be_renamed_and_then_read(args):
+    r = ev(*args, confirm=True)
+    assert r.decision is Decision.BLOCK and ".env" in r.reason

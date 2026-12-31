@@ -71,20 +71,27 @@ Arcane instance (LAN)
 - **Confirmation only via `confirm=true`.** `--yes`, `-y`, `--force` (and `-f` where it means force),
   `--json` and `--output` are stripped from `args`. The server appends `--json`, plus `--yes` only when
   `confirm=true`.
-- **Blocked entirely, even with `confirm=true`:** `auth login/logout/refresh/password/api-keys/federated/oidc`,
+- **Blocked entirely, even with `confirm=true`:** `auth *` other than `auth me`,
   `self-update *`, `system upgrade` (but `--check` / `--status` are allowed), `generate *`,
-  `admin users|roles|federated|oidc|api-keys`, `admin backups restore|recovery`, `admin backups s3 create|update`,
+  `admin users|groups|roles|federated|oidc|ldap|scim|api-keys`, `admin backups restore|recovery`,
+  `admin backups destinations create|update|test` (`s3` on Arcane v2), agent enrollment tokens and certificates
+  (`agents enrollment|mtls|snippets`), Swarm keys and tokens (`swarm init|join|unlock|tokens|key`), plugins (`plugin *`),
+  commands inside containers (`containers exec|attach`), logs (`arcane_logs` has its own switches),
   `environments create|update|switch`, global secrets (`secrets create|update`, `variables create|update --secret`),
   secret providers and saved Git credentials, settings and notification-settings writes, `config set|show|init|backup`,
   and commands that read or write the MCP container's own filesystem (`images upload|export`,
-  `projects export|import`, `* workspace download|put`, `volumes backups download|upload`, `templates download`).
-- **Host-level container settings are blocked too, even with `confirm=true`:** `containers create` with
-  `--privileged`, or a `-v/--volume` of the Docker (or Podman/containerd) socket, `/`, or a system path such as
+  `projects export|import`, `* workspace download|put`, `volumes export`, `volumes backups download|upload`,
+  `images vulnerabilities export`, `templates download`), or that never end (`activities watch`; `containers stats` and
+  `system stats` need `--once`).
+- **Host-level container settings are blocked too, even with `confirm=true`:** `containers create|edit`,
+  `podman pods create`, `swarm services create|update` and `gitops create|update|import` (`--predeploy-mount`) with
+  `--privileged`, a dangerous `--cap-add`, or a `-v/--volume/--mount` of the Docker (or Podman/containerd) socket, `/`, or a system path such as
   `/etc`, `/root`, `/proc`, `/var/lib/docker` or `~/.ssh`. These give a container control of the Docker host,
   so they're done in the Arcane UI. Ordinary bind mounts (appdata, media, `/etc/localtime`) are fine.
 - **Everything else that changes something needs `confirm=true` (default deny).** Only the read-only
   allowlist below and a short routine list run without it: `containers start|stop|restart|pause|unpause|update|
-  redeploy`, `projects up|redeploy|restart|pull|upgrade`, `images pull`, `images updates check`,
+  redeploy`, `projects up|redeploy|restart|pull|upgrade` (`up|redeploy` ask first with `--recreate-volumes`, which
+  deletes volume data, or `--remove-orphans`), `images pull`, `images updates check`,
   `images vulnerabilities scan`, `activities cancel` and `system convert`. Without `confirm`,
   nothing runs and the result is `{ok:false, needs_confirmation:true, command}`, with a specific reason for
   removals (`projects destroy|down`, prunes, deletes, `containers kill`, ...). `gitops sync|create|import|update|resolve`
@@ -742,10 +749,10 @@ outside the patching keys. The API key needs `images:patch` (patch now), `image-
 limits it), so leave it off the key if you'd rather change patching settings only in the UI. The board reads with
 `vulnerabilities:list`, `images:list`, `image-updates:read` and `environment-settings:read`.
 
-arcane-cli has no patching commands (checked on v3.5.0 in December 2026), so the board reads the
-REST API. v3.5 can set the auto-patch schedule (`jobs schedules update --image-auto-patch-interval`);
-`arcane_patch_settings` sends the same request itself. On each CLI bump, check
-for native patch commands and prefer them over the REST calls when they appear.
+arcane-cli has patching commands since v3.6 (`images patch`, `images patches`, `updater patches`). The board and the
+patch tools keep using the REST API: they need the full patch records, pick a deployment by its ID, check that the action still
+applies, protect this server's own containers and wait for the result. Through `arcane_run` the lists are
+read-only, `images patch` asks first, and `updater patches approve|reject|rollback` points to `arcane_patch_deployment`.
 
 ## Arcane v2 and v3
 
@@ -811,7 +818,7 @@ downloads a bare binary name.
 
 - Podman commands that take a local file (`kube play|down`, `quadlets install`) and podman secret
   create/update are blocked. Use the Arcane UI for those.
-- `plugin build` (Arcane v3.5) is blocked: it compiles and runs local code. `arcane_api_get` also refuses plugins' own
+- `plugin *` is blocked: plugins are third-party code that runs inside Arcane and on every agent. `arcane_api_get` also refuses plugins' own
   pages and routes (`/api/plugins/<id>/...`).
 - Saved Git credentials (`repos credentials create|update`) and external secret providers
   (`secrets providers create|update|test`, Arcane v3.4) are blocked too: they carry credentials. Listing both works.
@@ -825,7 +832,10 @@ downloads a bare binary name.
 - Project archives (`projects export|import`, Arcane v3.2) are blocked: they read or write a tar.gz on the MCP
   container's own disk. Export and import projects in the Arcane UI; to move a project to another agent, use
   `projects copy|move` (with `--volumes` for its data), see [`arcane-project-migrate`](skills/arcane-project-migrate/SKILL.md).
-- Swarm workflows, webhook creation, and REST writes other than the image patching and global secret calls are out of scope.
+- Swarm: `arcane_run` can list and, with your confirmation, change services, stacks and nodes (Arcane v3.6). Deploying
+  a stack needs a local compose file and a service's command needs `--`, so both are done in the Arcane UI.
+- `--` isn't accepted in `args`: the CLI would read the flags this server adds after it as plain arguments.
+- Webhook creation, and REST writes other than the image patching and global secret calls are out of scope.
 - Re-check `/healthz` and a `containers list` after any CLI bump. The JSON shapes can change.
 
 ## Security

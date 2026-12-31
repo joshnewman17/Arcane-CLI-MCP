@@ -73,7 +73,9 @@ def test_routine_operations_run_without_confirm(args):
 @pytest.mark.parametrize(
     "args",
     [["environments", "create", "--name", "x"], ["environments", "update", "1"], ["environments", "switch", "1"],
-     ["admin", "backups", "s3", "create"], ["admin", "backups", "s3", "update", "1"]],
+     ["admin", "backups", "s3", "create"], ["admin", "backups", "s3", "update", "1"],
+     ["admin", "backups", "destinations", "create"], ["admin", "backups", "destinations", "update", "1"],
+     ["admin", "backups", "destinations", "test", "1"]],
     ids=lambda a: " ".join(a),
 )
 def test_newly_blocked(args):

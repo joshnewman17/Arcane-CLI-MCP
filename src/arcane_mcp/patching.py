@@ -2,7 +2,9 @@
 and the patch tools.
 
 Arcane (v3.4+) patches fixable OS-package CVEs into a ``<tag>-<suffix>`` image with Copacetic and can then deploy
-it, directly or after an approval. arcane-cli has no patching commands, so this server reads the job through
+it, directly or after an approval. arcane-cli has patching commands since v3.6 (``images patch``, ``updater
+patches``), but the tools need the full records (states, causes, exact IDs) and set both "After verification" flags in
+one request. So this server reads the job through
 ``jobs list``, the per-agent settings and patch records through ``GET`` on the REST API, and (in the write tools)
 only ever sends the few requests that ``ArcaneWriter`` allows.
 

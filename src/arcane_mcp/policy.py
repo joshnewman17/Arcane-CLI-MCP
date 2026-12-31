@@ -18,7 +18,7 @@ Evaluation order (first match wins):
    command needs ``confirm=true`` (default deny); ``CONFIRM`` only supplies a
    more specific reason for some of them.
 
-Verified against ``arcane-cli`` v2.17.x and v3.5.x ``--help`` (see ``compat.py``: the MCP server drives
+Verified against ``arcane-cli`` v2.17.x and v3.6.x ``--help`` (see ``compat.py``: the MCP server drives
 whichever matches the Arcane server, so the tables below hold both generations' commands). Re-check this file
 when you bump either pinned CLI version; ``tests/test_policy.py`` covers every rule.
 """
@@ -43,10 +43,10 @@ def _p(spec: str) -> Path:
 class Rule:
     prefix: Path
     reason: str = ""
-    # The rule does not apply when any of these flags is present
+    # The rule does not apply when any of these flags is set
     # (e.g. ``system upgrade --check`` is allowed).
     unless_flags: tuple[str, ...] = ()
-    # For READONLY rules: the rule only applies when one of these flags is present.
+    # For READONLY rules: the rule only applies when one of these flags is set.
     requires_flags: tuple[str, ...] = ()
 
 
@@ -79,6 +79,12 @@ _LOCAL_FS = (
     "This command reads or writes files on the MCP server's own filesystem, "
     "which holds no user files and does hold credentials. Use the Arcane web UI."
 )
+_LOGS = "Logs go through arcane_logs, which applies LOGS_ENABLED, LOGS_EXCLUDE and log redaction."
+_LOGS_UI = f"These logs can't be filtered by LOGS_EXCLUDE or this server's log redaction. {_UI}"
+_STREAMS = "It runs until it is interrupted, which a tool call can't do."
+_ONCE = f"{_STREAMS} Add `--once` to get one sample."
+_SWARM_KEYS = f"Swarm join tokens and unlock keys are credentials. {_UI}"
+_IDENTITY = f"User, group and sign-in management is out of scope. {_UI}"
 
 # --- 1. Blocked entirely -----------------------------------------------------
 BLOCKED: tuple[Rule, ...] = (
@@ -90,11 +96,27 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("auth api-keys"), f"API key management is out of scope. {_UI}"),
     Rule(_p("auth federated"), "Federated credential exchange is not exposed."),
     Rule(_p("auth oidc"), "OIDC login is not exposed."),
+    # arcane-cli v3.6: the API key owner's own account.
+    Rule(_p("auth mfa"), _IDENTITY),
+    Rule(_p("auth passkeys"), _IDENTITY),
+    Rule(_p("auth profile"), _IDENTITY),
+    Rule(_p("auth avatar"), _LOCAL_FS),
+    Rule(_p("auth backdrop"), _LOCAL_FS),
     Rule(_p("admin users"), f"User management is out of scope. {_UI}"),
     Rule(_p("admin roles"), f"Role management is out of scope. {_UI}"),
     Rule(_p("admin federated"), f"Federated credential management is out of scope. {_UI}"),
     Rule(_p("admin oidc"), f"OIDC management is out of scope. {_UI}"),
     Rule(_p("admin api-keys"), f"API key management is out of scope. {_UI}"),
+    # arcane-cli v3.6: group membership grants roles, and LDAP/SCIM create users and groups.
+    Rule(_p("admin groups"), _IDENTITY),
+    Rule(_p("admin ldap"), _IDENTITY),
+    Rule(_p("admin scim"), _IDENTITY),
+    Rule(_p("admin branding"), _LOCAL_FS),
+    Rule(_p("admin notifications email"), _LOCAL_FS),
+    # The server process's log, start command and memory can hold credentials; a profile is also a local file.
+    Rule(_p("admin diagnostics logs"), _LOGS_UI),
+    Rule(_p("admin diagnostics cmdline"), f"The server's command line can hold credentials. {_UI}"),
+    Rule(_p("admin diagnostics profile"), _LOCAL_FS),
     Rule(_p("admin backups restore"), f"Restoring an Arcane backup is too destructive for automation. {_UI}"),
     Rule(_p("admin backups recovery"), f"Backup recovery keys are credentials. {_UI}"),
     Rule(_p("admin notifications settings set"), f"Settings management is out of scope. {_UI}"),
@@ -121,8 +143,54 @@ BLOCKED: tuple[Rule, ...] = (
     # Arcane v3 renamed environments to agents.
     Rule(_p("agents create"), f"Adding Docker hosts is out of scope. {_UI}"),
     Rule(_p("agents update"), f"Changing a Docker host connection is out of scope. {_UI}"),
+    # Enrollment tokens and mTLS files let a host join Arcane as an agent. `snippets` creates a token too.
+    Rule(_p("agents enrollment"), f"Agent enrollment tokens are credentials. {_UI}"),
+    Rule(_p("agents mtls"), f"Agent certificates are credentials. {_UI}"),
+    Rule(_p("agents snippets"), f"Agent enrollment tokens are credentials. {_UI}"),
     Rule(_p("admin backups s3 create"), f"Backup storage credentials are out of scope. {_UI}"),
     Rule(_p("admin backups s3 update"), f"Backup storage credentials are out of scope. {_UI}"),
+    # `admin backups s3` is `admin backups destinations` since arcane-cli v3.6. `test` can also send a saved
+    # destination's secret to another address.
+    Rule(_p("admin backups destinations create"), f"Backup storage credentials are out of scope. {_UI}"),
+    Rule(_p("admin backups destinations update"), f"Backup storage credentials are out of scope. {_UI}"),
+    Rule(_p("admin backups destinations test"), f"Backup storage credentials are out of scope. {_UI}"),
+    # Docker Swarm (arcane-cli v3.6): what prints or takes a join token, unlock key or enrollment token.
+    Rule(_p("swarm tokens"), _SWARM_KEYS),
+    Rule(_p("swarm key"), _SWARM_KEYS),
+    Rule(_p("swarm unlock"), _SWARM_KEYS),
+    Rule(_p("swarm init"), _SWARM_KEYS),
+    Rule(_p("swarm join"), _SWARM_KEYS),
+    Rule(_p("swarm agents join"), f"Adding hosts to a swarm is out of scope. {_UI}"),
+    Rule(_p("swarm nodes agents deploy"), f"Agent enrollment tokens are credentials. {_UI}"),
+    Rule(_p("swarm secrets create"), f"Secret values can't be passed safely through MCP. {_UI}"),
+    # These print a stack's saved files, or its compose file with every variable filled in.
+    Rule(_p("swarm stacks source"), f"A stack's saved files include its .env and secret files. {_UI}"),
+    Rule(_p("swarm stacks render"), f"The rendered file has the values of the stack's .env filled in. {_UI}"),
+    # Arbitrary commands and interactive or endless sessions (arcane-cli v3.6).
+    Rule(_p("containers exec"), f"Running commands inside containers is not exposed. {_UI}"),
+    Rule(_p("containers attach"), f"Interactive sessions are not exposed. {_UI}"),
+    Rule(_p("activities watch"), f"{_STREAMS} Use `activities list` or `activities get`."),
+    Rule(_p("admin events watch"), f"{_STREAMS} Use `admin events recent` or `admin events list`."),
+    Rule(_p("containers stats"), _ONCE, unless_flags=("--once",)),
+    Rule(_p("system stats"), _ONCE, unless_flags=("--once",)),
+    Rule(_p("admin diagnostics connections"), _ONCE, unless_flags=("--once",)),
+    Rule(_p("admin diagnostics database"), _ONCE, unless_flags=("--once",)),
+    Rule(_p("admin diagnostics runtime"), _ONCE, unless_flags=("--once",)),
+    # Logs have their own tool, with its own switches and stronger redaction.
+    Rule(_p("containers logs"), _LOGS),
+    Rule(_p("projects logs"), _LOGS),
+    Rule(_p("swarm services logs"), _LOGS_UI),
+    Rule(_p("podman quadlets journal"), _LOGS_UI),
+    # These would skip what a dedicated tool checks or withholds.
+    Rule(_p("projects compose"), "Use arcane_project_compose to read a project's compose file. It never returns the "
+                                 ".env."),
+    Rule(_p("containers compose"), "The file would hold every environment value in plain text. Use "
+                                   "arcane_container_convert, which moves the values into a .env on the server."),
+    Rule(_p("updater patches approve"), "Use arcane_patch_deployment, which checks the deployment and protects this "
+                                        "server's own containers."),
+    Rule(_p("updater patches reject"), "Use arcane_patch_deployment."),
+    Rule(_p("updater patches rollback"), "Use arcane_patch_deployment, which checks the deployment and protects this "
+                                         "server's own containers."),
     # Local filesystem of the MCP container.
     Rule(_p("images upload"), _LOCAL_FS),
     Rule(_p("images export"), _LOCAL_FS),
@@ -135,9 +203,19 @@ BLOCKED: tuple[Rule, ...] = (
     Rule(_p("volumes backups download"), _LOCAL_FS),
     Rule(_p("volumes backups upload"), _LOCAL_FS),
     Rule(_p("templates download"), _LOCAL_FS),
-    # arcane-cli v3.5: compiles a local directory of Go code, runs it here and writes a zip.
-    Rule(_p("plugin"), "Building Arcane plugins compiles and runs local code, which this server never does. "
-                       "Run `arcane-cli plugin build` on your own machine."),
+    # arcane-cli v3.6. Each takes a local file as a plain argument, which the flag checks can't see.
+    Rule(_p("projects workspace put"), "This command reads a file from the MCP server's own filesystem. Use "
+                                       "arcane_project_file to write a file into a project's folder."),
+    Rule(_p("images builds workspace put"), _LOCAL_FS),
+    Rule(_p("images builds workspace upload"), _LOCAL_FS),
+    Rule(_p("images builds workspace download"), _LOCAL_FS),
+    Rule(_p("images vulnerabilities export"), f"{_LOCAL_FS} `images vulnerabilities list` shows the same rows."),
+    Rule(_p("volumes export"), _LOCAL_FS),
+    Rule(_p("podman quadlets preview"), _LOCAL_FS),
+    Rule(_p("secrets providers validate"), _LOCAL_FS),
+    # `build` compiles and runs local Go code. Since arcane-cli v3.6 the group also installs and calls plugins:
+    # third-party code on the manager and every agent, which can use Arcane's API or replace its sign-in page.
+    Rule(_p("plugin"), f"Plugins are third-party code that runs inside Arcane and on every agent. {_UI}"),
     Rule(_p("podman kube play"), _LOCAL_FS),
     Rule(_p("podman kube down"), _LOCAL_FS),
     Rule(_p("podman quadlets install"), _LOCAL_FS),
@@ -145,7 +223,7 @@ BLOCKED: tuple[Rule, ...] = (
     # so through MCP these could only create empty secrets.
     Rule(_p("podman secrets create"), f"Secret values can't be passed safely through MCP. {_UI}"),
     Rule(_p("podman secrets update"), f"Secret values can't be passed safely through MCP. {_UI}"),
-    # arcane-cli v3.4: saved Git credentials are read as JSON from stdin, which is never connected.
+    # Saved Git credentials come from stdin (never connected) or, since arcane-cli v3.6, from local files.
     Rule(_p("repos credentials create"), f"Git credentials can't be passed safely through MCP. {_UI}"),
     Rule(_p("repos credentials update"), f"Git credentials can't be passed safely through MCP. {_UI}"),
     # Global secrets: the value would pass through the chat. `variables create|update` can set them too, see
@@ -167,6 +245,7 @@ READONLY: tuple[Rule, ...] = tuple(
         "activities get", "activities list",
         "admin backups discover", "admin backups list", "admin backups policies",
         "admin backups s3 get", "admin backups s3 list",
+        "admin backups destinations get", "admin backups destinations list",
         "admin events list", "admin events stats", "admin notifications settings get",
         "auth me",
         "config path", "config test",
@@ -202,11 +281,47 @@ READONLY: tuple[Rule, ...] = tuple(
         "webhooks list",
         "podman status", "podman pods list", "podman pods inspect", "podman quadlets list", "podman quadlets get",
         "podman secrets list", "podman secrets inspect", "podman kube generate",
+        # arcane-cli v3.6
+        "admin backups browse", "admin backups get", "admin backups history", "admin backups options",
+        "admin backups policies list", "admin backups projects options", "admin backups projects policies list",
+        "admin backups stats", "admin backups volumes options", "admin backups volumes policies list",
+        "admin diagnostics actors", "admin diagnostics goroutines", "admin events recent",
+        "containers metrics",
+        "gitops revision",
+        "images builds workspace list", "images patches list", "images patches targets",
+        "images updates get", "images updates notes",
+        "images vulnerabilities get", "images vulnerabilities images", "images vulnerabilities overview",
+        "images vulnerabilities scans",
+        "jobs get", "jobs runs get", "jobs runs list",
+        "podman info", "podman pods stats",
+        "ports list",
+        "projects backups get", "projects backups list", "projects backups options",
+        "projects backups policies list", "projects directories", "projects jobs", "projects metrics",
+        "projects references", "projects revisions get", "projects revisions list", "projects services",
+        "projects workspace list",
+        "registries repositories list", "registries tags list", "registries tools",
+        "search",
+        "secrets providers get",
+        "settings categories", "settings search",
+        "swarm agents list", "swarm configs list", "swarm info", "swarm nodes get", "swarm nodes list",
+        "swarm nodes tasks", "swarm secrets get", "swarm secrets list", "swarm services get",
+        "swarm services list", "swarm services tasks", "swarm stacks get", "swarm stacks list",
+        "swarm stacks services", "swarm stacks tasks", "swarm status", "swarm tasks list",
+        "system df", "system metrics", "system temperatures",
+        "updater overview", "updater patches list",
+        "volumes backups browse", "volumes backups contains", "volumes backups get",
     )
 ) + (
     Rule(_p("system upgrade"), requires_flags=("--check", "--status")),
     Rule(_p("variables sync"), requires_flags=("--status",)),
     Rule(_p("podman autoupdate"), requires_flags=("--dry-run",)),
+    Rule(_p("containers stats"), requires_flags=("--once",)),
+    Rule(_p("system stats"), requires_flags=("--once",)),
+    Rule(_p("admin diagnostics connections"), requires_flags=("--once",)),
+    Rule(_p("admin diagnostics database"), requires_flags=("--once",)),
+    Rule(_p("admin diagnostics runtime"), requires_flags=("--once",)),
+    # `--check` asks the registries and stores the answer, like `images updates check` (routine, not read-only).
+    Rule(_p("projects updates get"), unless_flags=("--check",)),
 )
 
 # --- 4. Routine changes that run without confirm=true ---------------------------
@@ -220,9 +335,19 @@ ROUTINE: frozenset[Path] = frozenset(
         "containers update", "containers redeploy",
         "projects up", "projects redeploy", "projects restart", "projects pull", "projects upgrade",
         "images pull", "images updates check", "images vulnerabilities scan",
-        "activities cancel", "system convert",
+        "activities cancel", "system convert", "projects updates get",
     )
 )
+# Flags that take a routine command off that list, because they delete something (arcane-cli v3.6).
+_REDEPLOY_DELETES = {
+    "--recreate-volumes": "Deletes and recreates the project's volumes whose configuration changed, with all "
+                          "their data.",
+    "--remove-orphans": "Also removes the containers of services that are no longer in the compose file.",
+}
+ROUTINE_UNLESS: dict[Path, dict[str, str]] = {
+    _p("projects up"): _REDEPLOY_DELETES,
+    _p("projects redeploy"): _REDEPLOY_DELETES,
+}
 
 # --- 5. Specific reasons for confirm=true ----------------------------------------
 # Default reason for commands that change something and aren't listed here.
@@ -277,6 +402,47 @@ CONFIRM: tuple[Rule, ...] = (
     Rule(_p("secrets providers refresh"), "Fetches the provider's secrets now and sends them to every agent, "
                                           "replacing the current values."),
     Rule(_p("repos credentials delete"), "Deletes a saved Git credential."),
+    # arcane-cli v3.6
+    Rule(_p("images patch"), "Builds a patched copy of the image under a new tag; an image that already has that tag "
+                             "loses it. arcane_patch_image does the same and also checks the image and waits."),
+    Rule(_p("containers top"), "Prints the command line of every process, which can hold credentials that redaction may "
+                               "not recognise."),
+    Rule(_p("podman pods top"), "Prints the command line of every process, which can hold credentials that redaction "
+                                "may not recognise."),
+    Rule(_p("images builds workspace cat"), "Prints a file from the build workspace, which can hold credentials that "
+                                            "redaction may not recognise."),
+    Rule(_p("podman quadlets file"), "Prints a quadlet file, whose environment can hold credentials that redaction may "
+                                     "not recognise."),
+    Rule(_p("swarm configs get"), "Prints a swarm config's content, which can hold credentials that redaction may not "
+                                  "recognise."),
+    Rule(_p("admin events clear"), "Deletes every stored event of every agent."),
+    Rule(_p("admin backups destinations delete"), "Deletes a saved backup destination (what is stored there stays)."),
+    Rule(_p("agents sync"), "Sends Arcane's registry logins, backup destinations and Git repositories to the agent."),
+    Rule(_p("images vulnerabilities bulk ignore"), "Hides every vulnerability that matches the filters."),
+    Rule(_p("jobs runs retry"), "Runs the job again now. Depending on the job that applies updates, prunes, or "
+                                "recreates workloads."),
+    Rule(_p("projects backups restore"), "Stops the project and overwrites its files and volume data from a backup."),
+    Rule(_p("projects backups create"), "Stores a copy of the project's files (its .env included) and volume data; "
+                                        "with --stop-containers it stops the project meanwhile."),
+    Rule(_p("projects backups clone"), "Creates a new project, with new volumes, from a backup."),
+    Rule(_p("projects revisions restore"), "Replaces the project's compose files with an earlier version."),
+    Rule(_p("projects workspace delete"), "Deletes a file or folder from the project's folder."),
+    Rule(_p("volumes workspace delete"), "Deletes a file or folder from the volume."),
+    Rule(_p("volumes workspace restore"), "Overwrites a file in the volume with the one from a backup, while its "
+                                          "containers keep running."),
+    Rule(_p("podman pods prune"), "Deletes every stopped pod and its containers."),
+    Rule(_p("podman pods kill"), "Signals every container in the pod; by default kills them at once."),
+    Rule(_p("registries tags delete"), "Deletes the image behind the tag from the registry itself, with every other "
+                                       "tag of the same image."),
+    Rule(_p("templates registries create"), "Adds a template registry: a place Arcane downloads community templates "
+                                            "(third-party compose files) from."),
+    Rule(_p("swarm leave"), "Takes the agent's host out of its swarm."),
+    Rule(_p("swarm nodes delete"), "Removes a node from the swarm."),
+    Rule(_p("swarm nodes drain"), "Moves every task off the node."),
+    Rule(_p("swarm nodes promote"), "Makes the node a swarm manager, with control of the whole swarm."),
+    Rule(_p("swarm services delete"), "Deletes the service and stops its tasks."),
+    Rule(_p("swarm stacks delete"), "Deletes the stack and its saved files."),
+    Rule(_p("swarm stacks down"), "Removes the stack from the swarm; its saved files stay."),
     Rule(_p("gitops sync"), _GITOPS_SYNC),
     Rule(_p("gitops create"), _GITOPS),
     Rule(_p("gitops import"), _GITOPS),
@@ -296,6 +462,10 @@ LONG_RUNNING: frozenset[Path] = frozenset(
         "images pull", "images build",
         "containers update", "containers redeploy",
         "updater run", "gitops sync", "system prune", "images vulnerabilities scan", "podman autoupdate",
+        "projects backups create", "projects backups restore", "projects backups clone",
+        "admin backups projects run", "admin backups volumes run",
+        "swarm services redeploy", "swarm services rollback", "swarm services scale",
+        "swarm stacks up", "swarm stacks redeploy",
     )
 )
 
@@ -308,7 +478,7 @@ SELF_MUTATING: frozenset[Path] = frozenset(
         "containers delete", "containers pause", "containers edit",
         "projects redeploy", "projects down", "projects up", "projects pull", "projects restart",
         "projects destroy", "projects upgrade", "projects archive", "projects build",
-        "projects copy", "projects move",
+        "projects copy", "projects move", "projects backups create", "projects backups restore",
     )
 )
 # Environment-wide commands that would also take the MCP server down with everything else.
@@ -321,76 +491,143 @@ NON_ENV_GROUPS = frozenset({"auth", "config", "version", "completion", "self-upd
 NON_ENV_GROUPS_V3 = NON_ENV_GROUPS | {"agents", "admin", "registries", "repos", "secrets", "templates",
                                        "variables"}
 
-# Every command path in arcane-cli v2.17.x and v3.5.x (tests/fixtures/cli-commands-v{2,3}.txt).
+# Every command path in arcane-cli v2.17.x and v3.6.x (tests/fixtures/cli-commands-v{2,3}.txt).
 # Used to work out where the command path ends and positional arguments begin.
 KNOWN_COMMANDS: frozenset[Path] = frozenset(
     _p(s)
     for s in """
-activities;activities cancel;activities clear;activities get;activities list;admin;admin api-keys;
-admin api-keys create;admin api-keys delete;admin api-keys get;admin api-keys list;admin api-keys update;
-admin backups;admin backups create;admin backups delete;admin backups discover;admin backups list;
-admin backups policies;admin backups policies update;admin backups recovery;admin backups recovery generate;
-admin backups recovery set;admin backups restore;admin backups s3;admin backups s3 create;
+activities;activities cancel;activities clear;activities get;activities list;activities watch;admin;
+admin api-keys;admin api-keys create;admin api-keys delete;admin api-keys get;admin api-keys list;
+admin api-keys update;admin backups;admin backups browse;admin backups create;admin backups delete;
+admin backups destinations;admin backups destinations create;admin backups destinations delete;
+admin backups destinations get;admin backups destinations list;admin backups destinations test;
+admin backups destinations update;admin backups discover;admin backups get;admin backups history;
+admin backups list;admin backups options;admin backups policies;admin backups policies create;
+admin backups policies delete;admin backups policies list;admin backups policies update;
+admin backups projects;admin backups projects discover;admin backups projects options;
+admin backups projects policies;admin backups projects policies create;admin backups projects policies delete;
+admin backups projects policies list;admin backups projects policies update;admin backups projects run;
+admin backups recovery;admin backups recovery generate;admin backups recovery set;
+admin backups recovery verify;admin backups restore;admin backups s3;admin backups s3 create;
 admin backups s3 delete;admin backups s3 get;admin backups s3 list;admin backups s3 test;
-admin backups s3 update;admin backups upload;admin events;admin events delete;admin events list;
-admin events stats;admin federated;admin federated create;admin federated delete;admin federated get;
-admin federated list;admin federated update;admin notifications;admin notifications settings;
+admin backups s3 update;admin backups stats;admin backups upload;admin backups volumes;
+admin backups volumes options;admin backups volumes policies;admin backups volumes policies create;
+admin backups volumes policies delete;admin backups volumes policies list;
+admin backups volumes policies update;admin backups volumes run;admin branding;admin branding get;
+admin branding list;admin branding remove;admin branding set;admin diagnostics;admin diagnostics actors;
+admin diagnostics cmdline;admin diagnostics connections;admin diagnostics database;
+admin diagnostics goroutines;admin diagnostics leaks;admin diagnostics logs;admin diagnostics profile;
+admin diagnostics runtime;admin events;admin events clear;admin events delete;admin events list;
+admin events recent;admin events stats;admin events watch;admin federated;admin federated create;
+admin federated delete;admin federated get;admin federated list;admin federated update;admin groups;
+admin groups create;admin groups delete;admin groups get;admin groups list;admin groups mappings;
+admin groups mappings create;admin groups mappings delete;admin groups mappings list;admin groups members;
+admin groups members add;admin groups members list;admin groups members remove;admin groups roles;
+admin groups roles add;admin groups roles list;admin groups roles remove;admin groups update;admin ldap;
+admin ldap sync;admin notifications;admin notifications email;admin notifications email default;
+admin notifications email preview;admin notifications push;admin notifications push delete;
+admin notifications push status;admin notifications push test;admin notifications settings;
 admin notifications settings delete;admin notifications settings get;admin notifications settings set;
 admin notifications test;admin oidc;admin oidc create;admin oidc delete;admin oidc list;admin oidc update;
 admin roles;admin roles assign;admin roles assignments;admin roles create;admin roles delete;admin roles get;
-admin roles list;admin roles permissions;admin roles update;admin users;admin users create;
-admin users delete;admin users get;admin users list;admin users update;auth;auth api-keys;
-auth api-keys create;auth api-keys delete;auth api-keys list;auth federated;auth login;auth logout;auth me;
-auth oidc;auth password;auth refresh;config;config backup;config init;config path;config set;config show;
-config test;containers;containers auto-update;containers commit;containers counts;containers create;
-containers delete;containers edit;containers get;containers kill;containers list;containers pause;
-containers redeploy;containers restart;containers start;containers stop;containers unpause;
-agents;agents create;agents delete;agents get;agents list;agents test;agents tunnel;agents tunnel restart;
-agents update;agents version;gitops history;gitops preview;gitops resolve;settings set;
+admin roles list;admin roles permissions;admin roles update;admin scim;admin scim revoke;admin scim rotate;
+admin scim status;admin users;admin users avatar;admin users create;admin users delete;admin users get;
+admin users list;admin users password;admin users update;agents;agents create;agents delete;agents enrollment;
+agents enrollment create;agents enrollment delete;agents enrollment list;agents enrollment reveal;agents get;
+agents list;agents mtls;agents mtls bundle;agents mtls ca;agents mtls file;agents snippets;agents sync;
+agents test;agents tunnel;agents tunnel restart;agents update;agents version;auth;auth api-keys;
+auth api-keys create;auth api-keys delete;auth api-keys list;auth avatar;auth avatar delete;
+auth avatar download;auth avatar upload;auth backdrop;auth backdrop delete;auth backdrop download;
+auth backdrop upload;auth federated;auth login;auth logout;auth me;auth mfa;auth mfa disable;auth mfa enable;
+auth mfa recovery;auth mfa status;auth oidc;auth oidc config;auth passkeys;auth passkeys delete;
+auth passkeys list;auth passkeys rename;auth passkeys status;auth password;auth profile;auth profile get;
+auth profile update;auth refresh;config;config backup;config init;config path;config set;config show;
+config test;containers;containers attach;containers auto-update;containers commit;containers compose;
+containers counts;containers create;containers delete;containers edit;containers exec;containers get;
+containers kill;containers list;containers logs;containers metrics;containers pause;containers redeploy;
+containers restart;containers start;containers stats;containers stop;containers top;containers unpause;
 containers update;containers updates;doctor;environments;environments create;environments delete;
 environments get;environments list;environments switch;environments test;environments update;
-environments version;generate;generate apikey;generate mtls;generate secret;generate tls;gitops;
-gitops create;gitops delete;gitops files;gitops get;gitops import;gitops list;gitops status;gitops sync;
-gitops update;images;images attestations;images build;images builds;images builds get;images counts;
-images export;images get;images history;images list;images prune;images pull;images remove;images search;
-images tag;images updates;images updates check;images updates summary;images upload;images vulnerabilities;
-images vulnerabilities ignore;images vulnerabilities ignored;images vulnerabilities image;
-images vulnerabilities list;images vulnerabilities scan;images vulnerabilities status;
-images vulnerabilities summary;images vulnerabilities unignore;jobs;jobs list;jobs run;jobs schedules;
-jobs schedules get;jobs schedules update;networks;networks connect;networks counts;networks create;
-networks delete;networks disconnect;networks get;networks list;networks prune;networks topology;projects;
-projects archive;projects build;projects counts;projects create;projects destroy;projects down;
-projects copy;projects export;projects get;projects import;projects list;projects move;projects pull;projects redeploy;projects restart;
-projects run-job;projects tag;projects tags;
-projects unarchive;projects up;projects update;projects updates;projects upgrade;projects workspace;
-projects workspace cat;projects workspace download;projects workspace update;registries;registries create;
-registries delete;registries get;registries list;registries test;registries update;registries usage;repos;
-repos branches;repos create;repos credentials;repos credentials create;repos credentials delete;
-repos credentials list;repos credentials public-key;repos credentials update;
-repos delete;repos files;repos get;repos list;repos test;repos update;
-secrets;secrets create;secrets delete;secrets list;secrets providers;secrets providers create;
-secrets providers delete;secrets providers list;secrets providers presets;secrets providers refresh;
-secrets providers test;secrets providers update;secrets update;
-self-update;self-update channel;self-update channel next;self-update channel stable;self-update run;
-settings;settings list;settings public;settings update;system;system containers;system containers start;
-system containers stop;system convert;system info;system prune;system upgrade;templates;templates content;
-templates create;templates default;templates default save;templates delete;templates download;
-templates fetch;templates get;templates list;templates registries;templates registries delete;
-templates registries update;templates update;updater;updater history;updater run;updater status;variables;
-variables create;variables delete;variables list;variables sync;variables update;version;volumes;
-volumes backups;volumes backups create;volumes backups delete;volumes backups download;
-volumes backups files;volumes backups list;volumes backups policy;volumes backups policy update;
-volumes backups restore;volumes backups upload;volumes counts;volumes create;volumes delete;volumes get;
-volumes list;volumes prune;volumes rename;volumes sizes;volumes usage;volumes workspace;
-volumes workspace cat;volumes workspace download;volumes workspace put;webhooks;webhooks create;
-webhooks delete;webhooks list;webhooks trigger;webhooks update;
-plugin;plugin build;
-podman;podman autoupdate;podman kube;podman kube down;podman kube generate;podman kube play;podman pods;
-podman pods create;podman pods delete;podman pods inspect;podman pods list;podman pods restart;podman pods start;
-podman pods stop;podman quadlets;podman quadlets delete;podman quadlets get;podman quadlets install;
-podman quadlets list;podman quadlets restart;podman quadlets start;podman quadlets stop;podman secrets;
+environments version;generate;generate apikey;generate mtls;generate secret;generate tls;gitops;gitops create;
+gitops delete;gitops files;gitops get;gitops history;gitops import;gitops list;gitops preview;gitops resolve;
+gitops revision;gitops status;gitops sync;gitops update;images;images attestations;images build;images builds;
+images builds get;images builds workspace;images builds workspace cat;images builds workspace delete;
+images builds workspace download;images builds workspace list;images builds workspace mkdir;
+images builds workspace move;images builds workspace put;images builds workspace rename;
+images builds workspace upload;images counts;images export;images get;images history;images list;images patch;
+images patches;images patches list;images patches targets;images prune;images pull;images remove;
+images search;images tag;images untag;images updates;images updates check;images updates get;
+images updates notes;images updates summary;images upload;images vulnerabilities;images vulnerabilities bulk;
+images vulnerabilities bulk ignore;images vulnerabilities bulk unignore;images vulnerabilities export;
+images vulnerabilities get;images vulnerabilities ignore;images vulnerabilities ignored;
+images vulnerabilities image;images vulnerabilities images;images vulnerabilities list;
+images vulnerabilities overview;images vulnerabilities scan;images vulnerabilities scans;
+images vulnerabilities status;images vulnerabilities summary;images vulnerabilities unignore;jobs;jobs get;
+jobs list;jobs restart;jobs run;jobs runs;jobs runs acknowledge;jobs runs cancel;jobs runs get;jobs runs list;
+jobs runs retry;jobs schedules;jobs schedules get;jobs schedules update;networks;networks connect;
+networks counts;networks create;networks delete;networks disconnect;networks get;networks list;networks prune;
+networks topology;plugin;plugin build;plugin call;plugin get;plugin import;plugin install;plugin list;
+plugin page;plugin registries;plugin registries add;plugin registries disable;plugin registries enable;
+plugin registries list;plugin registries remove;plugin signin;plugin store;plugin uninstall;podman;
+podman autoupdate;podman info;podman kube;podman kube down;podman kube generate;podman kube play;podman pods;
+podman pods create;podman pods delete;podman pods inspect;podman pods kill;podman pods list;podman pods pause;
+podman pods prune;podman pods restart;podman pods start;podman pods stats;podman pods stop;podman pods top;
+podman pods unpause;podman quadlets;podman quadlets delete;podman quadlets file;podman quadlets get;
+podman quadlets install;podman quadlets journal;podman quadlets list;podman quadlets preview;
+podman quadlets restart;podman quadlets start;podman quadlets stop;podman quadlets update;podman secrets;
 podman secrets create;podman secrets delete;podman secrets inspect;podman secrets list;podman secrets update;
-podman status
+podman status;ports;ports list;projects;projects archive;projects backups;projects backups clone;
+projects backups create;projects backups delete;projects backups get;projects backups list;
+projects backups options;projects backups policies;projects backups policies create;
+projects backups policies delete;projects backups policies list;projects backups policies update;
+projects backups restore;projects build;projects compose;projects copy;projects counts;projects create;
+projects destroy;projects directories;projects down;projects export;projects get;projects import;
+projects jobs;projects list;projects logs;projects metrics;projects move;projects pull;projects redeploy;
+projects references;projects restart;projects revisions;projects revisions get;projects revisions list;
+projects revisions restore;projects run-job;projects services;projects tag;projects tags;projects unarchive;
+projects up;projects update;projects updates;projects updates get;projects upgrade;projects workspace;
+projects workspace cat;projects workspace delete;projects workspace download;projects workspace list;
+projects workspace mkdir;projects workspace move;projects workspace put;projects workspace rename;
+projects workspace update;registries;registries create;registries delete;registries get;registries list;
+registries repositories;registries repositories list;registries tags;registries tags delete;
+registries tags list;registries test;registries tools;registries update;registries usage;repos;repos branches;
+repos create;repos credentials;repos credentials create;repos credentials delete;repos credentials list;
+repos credentials public-key;repos credentials update;repos delete;repos files;repos get;repos list;
+repos test;repos update;search;secrets;secrets create;secrets delete;secrets list;secrets providers;
+secrets providers create;secrets providers delete;secrets providers get;secrets providers list;
+secrets providers presets;secrets providers refresh;secrets providers test;secrets providers update;
+secrets providers validate;secrets update;self-update;self-update channel;self-update channel next;
+self-update channel stable;self-update run;settings;settings categories;settings list;settings public;
+settings search;settings set;settings update;swarm;swarm agents;swarm agents join;swarm agents list;
+swarm configs;swarm configs create;swarm configs delete;swarm configs get;swarm configs list;
+swarm configs update;swarm info;swarm init;swarm join;swarm key;swarm key get;swarm key rotate;swarm leave;
+swarm nodes;swarm nodes activate;swarm nodes agents;swarm nodes agents attach;swarm nodes agents delete;
+swarm nodes agents deploy;swarm nodes agents detach;swarm nodes agents reconcile;swarm nodes delete;
+swarm nodes demote;swarm nodes drain;swarm nodes get;swarm nodes list;swarm nodes pause;swarm nodes promote;
+swarm nodes tasks;swarm nodes update;swarm secrets;swarm secrets create;swarm secrets delete;
+swarm secrets get;swarm secrets list;swarm secrets update;swarm services;swarm services create;
+swarm services delete;swarm services get;swarm services list;swarm services logs;swarm services redeploy;
+swarm services rollback;swarm services scale;swarm services tasks;swarm services update;swarm stacks;
+swarm stacks delete;swarm stacks deploy;swarm stacks down;swarm stacks get;swarm stacks list;
+swarm stacks redeploy;swarm stacks render;swarm stacks services;swarm stacks source;swarm stacks tasks;
+swarm stacks up;swarm stacks update;swarm status;swarm tasks;swarm tasks list;swarm tokens;swarm tokens get;
+swarm tokens rotate;swarm unlock;swarm update;system;system containers;system containers start;
+system containers stop;system convert;system df;system info;system metrics;system prune;system stats;
+system temperatures;system upgrade;system upgrade progress;templates;templates content;templates create;
+templates default;templates default save;templates delete;templates download;templates fetch;templates get;
+templates list;templates registries;templates registries create;templates registries delete;
+templates registries update;templates update;updater;updater history;updater overview;updater patches;
+updater patches approve;updater patches list;updater patches reject;updater patches rollback;updater run;
+updater status;variables;variables create;variables delete;variables list;variables sync;variables update;
+version;volumes;volumes backups;volumes backups browse;volumes backups contains;volumes backups create;
+volumes backups delete;volumes backups discover;volumes backups download;volumes backups files;
+volumes backups get;volumes backups list;volumes backups policy;volumes backups policy create;
+volumes backups policy delete;volumes backups policy update;volumes backups restore;volumes backups upload;
+volumes counts;volumes create;volumes delete;volumes export;volumes get;volumes list;volumes prune;
+volumes rename;volumes sizes;volumes usage;volumes workspace;volumes workspace cat;volumes workspace delete;
+volumes workspace download;volumes workspace mkdir;volumes workspace move;volumes workspace put;
+volumes workspace rename;volumes workspace restore;webhooks;webhooks create;webhooks delete;webhooks list;
+webhooks trigger;webhooks update
 """.replace("\n", "").split(";")
     if s.strip()
 )
@@ -399,7 +636,8 @@ podman status
 GROUPS: frozenset[Path] = frozenset(c[:-1] for c in KNOWN_COMMANDS if len(c) > 1)
 # Groups that also run on their own with positional arguments or value flags. After any other group, the
 # next word must be one of its subcommands, so an alias or a flag placed early can't change which command runs.
-RUNNABLE_GROUPS: frozenset[Path] = frozenset({_p("images builds"), _p("volumes backups policy")})
+RUNNABLE_GROUPS: frozenset[Path] = frozenset({_p("images builds"), _p("projects updates"),
+                                              _p("volumes backups policy")})
 
 # --- Argument sanitisation tables ---------------------------------------------
 
@@ -424,8 +662,23 @@ FORCE_SHORT_F: frozenset[Path] = frozenset(
         "templates delete", "variables delete", "webhooks delete", "environments delete",
         "agents delete", "gitops resolve",
         "volumes backups delete", "admin backups delete", "admin backups s3 delete",
+        "admin backups destinations delete",
         "templates registries delete", "projects move",
         "repos credentials delete", "secrets delete", "secrets providers delete",
+        # arcane-cli v3.6
+        "admin backups policies delete", "admin backups projects policies delete",
+        "admin backups volumes policies delete", "admin events clear", "admin notifications push delete",
+        "images builds workspace delete", "images vulnerabilities bulk ignore",
+        "images vulnerabilities bulk unignore", "images vulnerabilities unignore", "networks disconnect",
+        "podman pods kill", "podman pods prune", "projects backups delete",
+        "projects backups policies delete", "projects backups restore", "projects redeploy",
+        "projects revisions restore", "projects up", "projects workspace delete", "registries tags delete",
+        "swarm configs delete", "swarm nodes agents attach", "swarm nodes agents delete",
+        "swarm nodes agents detach", "swarm nodes delete", "swarm nodes demote", "swarm nodes drain",
+        "swarm secrets delete", "swarm services delete", "swarm services redeploy",
+        "swarm services rollback", "swarm stacks delete", "swarm stacks down", "swarm stacks redeploy",
+        "volumes backups policy delete", "volumes backups restore", "volumes rename",
+        "volumes workspace delete", "volumes workspace restore",
     )
 )
 # Where a dedicated tool replaces a command's local-file flags.
@@ -455,8 +708,14 @@ LOCAL_FILE_FLAGS = frozenset(
      # `repos create/update`: paths of SSH and OpenPGP key files the CLI reads and uploads.
      "--ssh-key", "--signing-key",
      # `secrets providers create/update/test`.
-     "--credentials-file", "--definition-file"}
+     "--credentials-file", "--definition-file",
+     # arcane-cli v3.6 (`--include` and `--override*` read local compose files; `--download` writes a folder).
+     "--override-file", "--override", "--include", "--value-file", "--password-file", "--recovery-key-file",
+     "--recovery-file", "--ssh-key-passphrase-file", "--signing-key-passphrase-file", "--predeploy-env-file",
+     "--registry-auth-file", "--label-file", "--body-file", "--preferences", "--output-file", "--download"}
 )
+# Flags that keep a command running until it is interrupted.
+STREAM_FLAGS = frozenset({"--follow", "--watch", "-w"})
 
 MAX_ARGS = 64
 MAX_ARG_LEN = 4096
@@ -541,6 +800,29 @@ def _matches(path: Path, rule: Rule) -> bool:
 
 def _has_flag(args: list[str], names: tuple[str, ...]) -> bool:
     return any(_flag_name(a) in names for a in args)
+
+
+# Boolean flags that can stand right before another flag. Any other flag without a `=value` may take the next token
+# as its value: in `system upgrade --target --check`, `--check` is a version, not a flag.
+_BOOL_FLAGS = frozenset({"--all", "--check", "--status", "--once", "--dry-run", "--no-color", "--rollback",
+                         "--tls-verify", "--help", "-h", "-a"})
+
+
+def _flag_on(args: list[str], names: tuple[str, ...]) -> bool:
+    """Whether one of these boolean flags is certainly set. Used where a flag makes a command *safer*, so anything
+    unclear (``--check=false``, or a flag that may be another flag's value) counts as not set."""
+    found = False
+    for i, tok in enumerate(args):
+        if _flag_name(tok) not in names:
+            continue
+        value = _inline_value(tok)
+        before = args[i - 1] if i else ""
+        if value is not None and value.strip().lower() not in _BOOL_TRUE:
+            return False
+        if before.startswith("-") and _inline_value(before) is None and before not in _BOOL_FLAGS:
+            return False
+        found = True
+    return found
 
 
 def check_command_shape(args: list[str]) -> None:
@@ -628,6 +910,12 @@ def sanitize_args(args: list[str]) -> tuple[list[str], list[str]]:
                 f"`{name}` reads a file from the MCP server's filesystem, which is not supported. "
                 + _FILE_FLAG_ALTERNATIVES.get(path, "Use the Arcane web UI for operations that need local files.")
             )
+        if name in STREAM_FLAGS:
+            raise PolicyError(f"`{name}` keeps the command running until it is interrupted, which a tool call can't do.")
+        if tok == "--":
+            # The server appends its own flags (`--agent`, `--json`), and after `--` the CLI would read them as
+            # arguments: the command would run on every agent, or as part of a service's command line.
+            raise PolicyError("`--` is not supported in args.")
         if name in STRIP_FLAGS or name in STRIP_DIAGNOSTIC_FLAGS:
             stripped.append(tok)
             i += 1
@@ -649,50 +937,89 @@ def sanitize_args(args: list[str]) -> tuple[list[str], list[str]]:
     return clean, stripped
 
 
-# Short flags of ``containers create`` that take a value, so ``-eKEY`` is a value, not a bundle of short flags.
-_SHORT_WITH_VALUE = frozenset({"-e", "-l", "-p", "-v"})
+# Short flags of the commands below that take a value, so ``-eKEY`` is a value, not a bundle of short flags.
+_SHORT_WITH_VALUE = frozenset({"-e", "-l", "-p", "-v", "-m", "-n"})
 
 _BOOL_FALSE = {"false", "0", "f"}
+_BOOL_TRUE = {"true", "1", "t"}
 # Commands whose flags can create a container with host-level settings.
-_CONTAINER_SPEC_COMMANDS: frozenset[Path] = frozenset({_p("containers create")})
+_CONTAINER_SPEC_COMMANDS: frozenset[Path] = frozenset({
+    _p("containers create"),
+    # arcane-cli v3.6: `edit` takes the same flags, and `podman pods create` works (it crashed on start before).
+    _p("containers edit"), _p("podman pods create"), _p("swarm services create"), _p("swarm services update"),
+    # `--predeploy-mount`: the container a sync runs its pre-deploy script in.
+    _p("gitops create"), _p("gitops update"), _p("gitops import"),
+    # `--opt type=none --opt o=bind --opt device=/`: a named volume that is really a host path.
+    _p("volumes create"),
+})
+_MOUNT_SOURCES = frozenset({"source", "src"})
+
+
+def _takeover_flag(name: str, value: str) -> str | None:
+    """Why one flag (with its value) of a container spec command hands over the Docker host, or None."""
+    value = value.strip()
+    if name in ("-v", "--volume", "--predeploy-mount"):
+        return hostsafety.dangerous_mount(value.split(":", 1)[0])
+    if name == "--mount":
+        parts = (part.partition("=") for part in value.replace('"', "").split(","))
+        return next((r for key, _, source in parts if key.strip().lower() in _MOUNT_SOURCES
+                     and (r := hostsafety.dangerous_mount(source))), None)
+    if name == "--opt" and value.partition("=")[0].strip().lower() == "device":
+        return hostsafety.dangerous_mount(value.partition("=")[2])
+    if name == "--cap-add" and any(hostsafety.dangerous_cap(cap) for cap in value.split(",")):
+        return f"adds the capability {value}"
+    if name == "--device":
+        return hostsafety.dangerous_device(value)
+    if name in ("--pid", "--userns") and value.lower().startswith(("host", "ns:")):
+        return f"shares the host's namespace ({name} {value})"
+    if name == "--security-opt" and hostsafety.unconfined(value):
+        return f"turns off a security profile ({value})"
+    if name == "--hosts-file" and value.startswith(("/", "~", ".")):
+        return hostsafety.dangerous_mount(value)
+    if name == "--infra-conmon-pidfile":
+        return "writes a file to a path on the host"
+    return None
 
 
 def host_takeover(path: Path, args: list[str]) -> str | None:
     """Why a command's flags would give a container control of the Docker host, or None."""
     if path not in _CONTAINER_SPEC_COMMANDS:
         return None
-    i = len(path)
-    while i < len(args):
-        tok = args[i]
+    rest = args[len(path):]
+    for i, tok in enumerate(rest):
         name = _flag_name(tok)
         value = _inline_value(tok)
         if name == "--privileged":
             if value is None or value.strip().lower() not in _BOOL_FALSE:
                 return "runs the container in privileged mode"
-        elif name in ("-v", "--volume"):
-            if value is None and i + 1 < len(args):
-                i += 1
-                value = args[i]
-            reason = hostsafety.dangerous_mount((value or "").split(":", 1)[0])
+        elif name:
+            if value is None:
+                value = rest[i + 1] if i + 1 < len(rest) else ""
+            reason = _takeover_flag(name, value)
             if reason:
                 return reason
-        i += 1
     return None
 
 
-# Commands that print a file by path (`<project|volume> <path>`).
-_FILE_READ_COMMANDS: frozenset[Path] = frozenset({_p("projects workspace cat"), _p("volumes workspace cat")})
+# Commands that print a file by path, or rename or move one (after which its new name no longer says it is a `.env`),
+# with the number of arguments before the paths (`<project|volume> <path>`).
+_FILE_READ_COMMANDS: dict[Path, int] = {
+    _p("projects workspace cat"): 1, _p("projects workspace move"): 1, _p("projects workspace rename"): 1,
+    _p("volumes workspace cat"): 1, _p("volumes workspace move"): 1, _p("volumes workspace rename"): 1,
+    _p("images builds workspace cat"): 0, _p("images builds workspace move"): 0,
+    _p("images builds workspace rename"): 0,
+}
 _ENV_NAME = re.compile(r"(?i)^(?:\.env(?:\..*)?|.*\.env)$")
 
 
 def env_file_read(path: Path, args: list[str]) -> str | None:
-    """The `.env` file a file-printing command would read, or None.
+    """The `.env` file a command would print, rename or move, or None.
 
     Arcane v3 refuses project configuration files itself; this also covers v2 and volumes.
     """
     if path not in _FILE_READ_COMMANDS:
         return None
-    for target in positionals(args, path)[1:]:
+    for target in positionals(args, path)[_FILE_READ_COMMANDS[path]:]:
         name = target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
         if _ENV_NAME.match(name.strip()):
             return target
@@ -773,6 +1100,14 @@ def _confirm_reason(path: Path, args: list[str]) -> str:
         modes = [m.strip().lower() for m in _flag_values(args, "--mode")]
         if any(m in {"backup", "bidirectional"} for m in modes):
             return _GITOPS_PUSH
+    if path in _GITOPS_PUSH_PATHS and _has_flag(args, ("--discover-prune",)):
+        return (f"{_GITOPS if path[-1] == 'create' else _GITOPS_UPDATE} With --discover-prune it also destroys a "
+                "managed project or stack when its compose file disappears from the repository.")
+    deletes = [why for flag, why in ROUTINE_UNLESS.get(path, {}).items() if _has_flag(args, (flag,))]
+    if deletes:
+        return " ".join(deletes)
+    if path == _p("system prune") and any(v.strip().lower() != "none" for v in _flag_values(args, "--volumes")):
+        return "Removes unused Docker resources, including unused volumes and all their data."
     reason = next((r.reason for r in CONFIRM if _matches(path, r)), None)
     if reason is None:
         reason = "This command removes data." if path[-1] in CONFIRM_VERBS else CONFIRM_DEFAULT_REASON
@@ -792,7 +1127,7 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
     is_help = _has_flag(clean, ("--help", "-h"))
 
     for rule in BLOCKED:
-        if _matches(path, rule) and not (rule.unless_flags and _has_flag(clean, rule.unless_flags)):
+        if _matches(path, rule) and not (rule.unless_flags and _flag_on(clean, rule.unless_flags)):
             return result(Decision.BLOCK, f"`{' '.join(path)}` is blocked: {rule.reason}")
 
     if is_help:
@@ -827,7 +1162,8 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
         )
 
     read_only_ok = any(
-        path == rule.prefix and (not rule.requires_flags or _has_flag(clean, rule.requires_flags))
+        path == rule.prefix and (not rule.requires_flags or _flag_on(clean, rule.requires_flags))
+        and not _has_flag(clean, rule.unless_flags)
         for rule in READONLY
     )
     if readonly:
@@ -838,7 +1174,7 @@ def evaluate(args: list[str], *, confirm: bool, readonly: bool) -> PolicyResult:
             )
         return result(Decision.ALLOW)
 
-    if read_only_ok or path in ROUTINE:
+    if read_only_ok or (path in ROUTINE and not _has_flag(clean, tuple(ROUTINE_UNLESS.get(path, ())))):
         return result(Decision.ALLOW)
     if not confirm:
         return result(Decision.NEEDS_CONFIRM, _confirm_reason(path, clean))
