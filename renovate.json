@@ -24,6 +24,19 @@
   ],
   "packageRules": [
     {
+      "description": "Automerge minor and patch dev tools and GitHub Actions once tests pass",
+      "matchDepTypes": [
+        "action",
+        "project.optional-dependencies"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "automerge": true,
+      "minimumReleaseAge": "3 days"
+    },
+    {
       "description": "arcane-cli bumps change the command tree and need a policy review, so never auto-merge",
       "matchDepNames": [
         "getarcaneapp/arcane"
@@ -51,5 +64,6 @@
       "groupName": "arcane-cli v3",
       "commitMessageSuffix": "(v3)"
     }
-  ]
+  ],
+  "platformAutomerge": false
 }
