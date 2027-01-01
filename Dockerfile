@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.29
 
-ARG PYTHON_VERSION=3.12
+ARG PYTHON_VERSION=3.15
 # The one place the CLI versions are set; the stages below redeclare them without a value to use these.
 # renovate: datasource=github-releases depName=getarcaneapp/arcane extractVersion=^v(?<version>.+)$ versioning=regex:^(?<major>2)\.(?<minor>\d+)\.(?<patch>\d+)$
 ARG ARCANE_CLI_V2_VERSION=2.17.3
